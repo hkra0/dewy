@@ -21,9 +21,12 @@ from core.logic.sensor_aggregator import aggregator
 from core.logic.soil_abc import run_abc_calibration
 from core.logic.watering import check_auto_watering, clean_soil_anomalies
 
-NORMAL_INTERVAL_SEC = 600    # 正常模式：每 10 分钟一轮
-POWER_SAVE_INTERVAL_SEC = 3600  # 省电模式：每小时一轮
-ABC_HOUR = 3                 # 每天此时刻之后执行一次土壤 ABC 校准，避开浇水/拍照高峰
+NORMAL_INTERVAL_SEC = 600          # 正常模式：每 10 分钟归档一轮
+POWER_SAVE_INTERVAL_SEC = 3600     # 省电模式：每小时归档一轮
+LIGHT_CHECK_INTERVAL_SEC = 60      # 正常模式：每分钟对齐整分检查一次灯控
+LIGHT_POWER_SAVE_INTERVAL_SEC = 600  # 省电模式：每 10 分钟检查一次灯控
+LIGHT_REPUBLISH_INTERVAL_SEC = 600   # 状态未变时每 10 分钟重发一次 MQTT 保活
+ABC_HOUR = 3                       # 每天此时刻之后执行一次土壤 ABC 校准，避开浇水/拍照高峰
 
 
 def _prune_if_new_day(now, last_prune_date):
@@ -98,14 +101,38 @@ def _collect_node_data(now):
     return node_data_to_save
 
 
-def _sleep_until_next_slot():
+def _sleep_until_next_slot(align_interval=None, margin_sec=0.0):
     """休眠到下一个对齐时刻。"""
     now = datetime.now()
     seconds_passed = now.minute * 60 + now.second + now.microsecond / 1_000_000
 
-    align_interval = POWER_SAVE_INTERVAL_SEC if state.power_save_mode else NORMAL_INTERVAL_SEC
-    sleep_sec = align_interval - (seconds_passed % align_interval)
+    if align_interval is None:
+        align_interval = POWER_SAVE_INTERVAL_SEC if state.power_save_mode else NORMAL_INTERVAL_SEC
+    sleep_sec = align_interval - (seconds_passed % align_interval) + margin_sec
     time.sleep(max(0.1, sleep_sec))
+
+
+def light_scheduler():
+    """独立的分钟级灯控调度循环，避免 10 分钟归档周期把开/关灯推迟最多 10 分钟。"""
+    last_republish = None
+    while True:
+        try:
+            if state.global_mqtt_client:
+                now = datetime.now()
+                mono = time.monotonic()
+                force_republish = (
+                    last_republish is None
+                    or (mono - last_republish) >= LIGHT_REPUBLISH_INTERVAL_SEC
+                )
+                apply_light_schedule(now, force_republish=force_republish)
+                if force_republish:
+                    last_republish = mono
+        except Exception:
+            logger.exception("灯控调度本轮失败，将在下一轮重试")
+
+        interval = LIGHT_POWER_SAVE_INTERVAL_SEC if state.power_save_mode else LIGHT_CHECK_INTERVAL_SEC
+        # 加 0.2s 余量，避免 sleep 提前几毫秒唤醒时 now.minute 还没跨入整分
+        _sleep_until_next_slot(align_interval=interval, margin_sec=0.2)
 
 
 def background_logger():
@@ -115,8 +142,6 @@ def background_logger():
     while True:
         try:
             now = datetime.now()
-
-            apply_light_schedule(now)
 
             node_data_to_save = _collect_node_data(now)
             db.insert_node_data(node_data_to_save)

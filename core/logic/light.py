@@ -14,7 +14,7 @@ import math
 import time
 import urllib.error
 import urllib.request
-from datetime import timedelta
+from datetime import date, datetime, timedelta
 
 import core.state as state
 import core.config as config
@@ -92,6 +92,62 @@ def capture_light_node():
     return state.hardware_manager.camera_node_id() or "main"
 
 
+def _compute_sun_times_minutes(target_date, lat_f, lng_f, utc_offset_hours):
+    """NOAA 标准太阳算法，返回本地时间的 (日出分钟数, 日落分钟数)；极昼/极夜返回 None。"""
+    y, m, day = target_date.year, target_date.month, target_date.day
+    if m <= 2:
+        y -= 1
+        m += 12
+    a = y // 100
+    b = 2 - a + a // 4
+    jd_utc0 = int(365.25 * (y + 4716)) + int(30.6001 * (m + 1)) + day + b - 1524.5
+    jd_noon = jd_utc0 + (12.0 - utc_offset_hours) / 24.0
+    t = (jd_noon - 2451545.0) / 36525.0
+
+    geom_mean_long = (280.46646 + t * (36000.76983 + 0.0003032 * t)) % 360.0
+    geom_mean_anom = 357.52911 + t * (35999.05029 - 0.0001537 * t)
+    eccent = 0.016708634 - t * (0.000042037 + 0.0000001267 * t)
+
+    anom_rad = math.radians(geom_mean_anom)
+    sun_eq_ctr = (
+        math.sin(anom_rad) * (1.914602 - t * (0.004817 + 0.000014 * t))
+        + math.sin(2 * anom_rad) * (0.019993 - 0.000101 * t)
+        + math.sin(3 * anom_rad) * 0.000289
+    )
+    sun_true_long = geom_mean_long + sun_eq_ctr
+    omega = 125.04 - 1934.136 * t
+    sun_app_long = sun_true_long - 0.00569 - 0.00478 * math.sin(math.radians(omega))
+
+    mean_obliq = 23.0 + (26.0 + (21.448 - t * (46.815 + t * (0.00059 - t * 0.001813))) / 60.0) / 60.0
+    obliq_corr = mean_obliq + 0.00256 * math.cos(math.radians(omega))
+
+    decl_rad = math.asin(math.sin(math.radians(obliq_corr)) * math.sin(math.radians(sun_app_long)))
+
+    var_y = math.tan(math.radians(obliq_corr / 2.0)) ** 2
+    long_rad = math.radians(geom_mean_long)
+    eq_of_time = 4.0 * math.degrees(
+        var_y * math.sin(2 * long_rad)
+        - 2 * eccent * math.sin(anom_rad)
+        + 4 * eccent * var_y * math.sin(anom_rad) * math.cos(2 * long_rad)
+        - 0.5 * var_y * var_y * math.sin(4 * long_rad)
+        - 1.25 * eccent * eccent * math.sin(2 * anom_rad)
+    )
+
+    lat_rad = math.radians(lat_f)
+    denom = math.cos(lat_rad) * math.cos(decl_rad)
+    if denom == 0:
+        return None
+    cos_ha = (math.cos(math.radians(90.833)) - math.sin(lat_rad) * math.sin(decl_rad)) / denom
+    if cos_ha > 1.0 or cos_ha < -1.0:
+        return None
+    ha_deg = math.degrees(math.acos(cos_ha))
+
+    solar_noon_min = 720.0 - 4.0 * lng_f - eq_of_time + utc_offset_hours * 60.0
+    sr_min = round(solar_noon_min - ha_deg * 4.0) % 1440
+    ss_min = round(solar_noon_min + ha_deg * 4.0) % 1440
+    return sr_min, ss_min
+
+
 def get_effective_light_times(node_id="main"):
     """返回该节点当天生效的 (开灯分钟数, 关灯分钟数)。任何异常都退回默认时段。"""
     cfg = light_config(node_id)
@@ -116,24 +172,16 @@ def get_effective_light_times(node_id="main"):
             else: return DEFAULT_ON_MINUTES, DEFAULT_OFF_MINUTES
         try:
             lat_f, lng_f = float(lat), float(lng)
-            from datetime import date
-            N = date.today().timetuple().tm_yday
-            B = math.radians((360 / 365) * (N - 81))
-            decl = 23.45 * math.sin(B)
-            cos_ha = (math.cos(math.radians(90.8333)) - (math.sin(math.radians(lat_f)) * math.sin(math.radians(decl)))) / (math.cos(math.radians(lat_f)) * math.cos(math.radians(decl)))
-            if cos_ha > 1 or cos_ha < -1:
+            offset_td = datetime.now().astimezone().utcoffset()
+            utc_offset = offset_td.total_seconds() / 3600.0 if offset_td is not None else 0.0
+            sun_times = _compute_sun_times_minutes(date.today(), lat_f, lng_f, utc_offset)
+            if sun_times is None:
                 # 极昼/极夜：该纬度当天没有日出或日落
                 logger.info("当前纬度 %.2f 今日无日出/日落，使用默认时段", lat_f)
                 return DEFAULT_ON_MINUTES, DEFAULT_OFF_MINUTES
-            ha = math.degrees(math.acos(cos_ha))
-            eot = 9.87 * math.sin(2 * B) - 7.53 * math.cos(B) - 1.5 * math.sin(B)
-            solar_noon_utc = 12 - (lng_f / 15) - (eot / 60)
-            is_dst = time.daylight and time.localtime().tm_isdst > 0
-            utc_offset = - (time.altzone if is_dst else time.timezone) / 3600
-            sr_local = (solar_noon_utc - (ha / 15) + utc_offset) % 24
-            ss_local = (solar_noon_utc + (ha / 15) + utc_offset) % 24
-            on_time = int(sr_local * 60) + int(cfg.get("sun_on_offset", 0))
-            off_time = int(ss_local * 60) + int(cfg.get("sun_off_offset", 0))
+            sr_min, ss_min = sun_times
+            on_time = (sr_min + int(cfg.get("sun_on_offset", 0))) % 1440
+            off_time = (ss_min + int(cfg.get("sun_off_offset", 0))) % 1440
             return on_time, off_time
         except (TypeError, ValueError, ZeroDivisionError) as e:
             logger.error("日出日落推算失败 (lat=%r lng=%r)，退回默认时段: %s", lat, lng, e)
@@ -190,23 +238,24 @@ def fill_light_for_capture(duration):
         return False
 
 
-def apply_light_schedule(now):
-    """按当前时刻推进一次所有节点的灯控状态机。由 background_logger 每轮调用。
+def apply_light_schedule(now, force_republish=True):
+    """按当前时刻推进一次所有节点的灯控状态机。
 
-    每轮都重发一次 MQTT 指令（而非只在状态变化时发），
-    这样继电器掉电重启后能在下一轮自动恢复到正确状态。
+    由 light_scheduler 每分钟调用：状态切换或手动覆盖到期时立刻下发，
+    并按固定周期（force_republish=True，默认每 10 分钟）重发一次 MQTT 指令，
+    确保继电器掉电重启后能自动恢复到正确状态。
     节点之间互相隔离：一盏灯的配置出错不该让另一盏停摆。
     """
     if not state.global_mqtt_client:
         return
     for node_id in light_nodes():
         try:
-            _apply_node_schedule(node_id, now)
+            _apply_node_schedule(node_id, now, force_republish=force_republish)
         except Exception:
             logger.exception("节点 %s 的定时灯控失败", node_id)
 
 
-def _apply_node_schedule(node_id, now):
+def _apply_node_schedule(node_id, now, force_republish=True):
     if not light_config(node_id).get("enabled", True):
         return
 
@@ -229,15 +278,17 @@ def _apply_node_schedule(node_id, now):
             desired = "ON" if is_light_time else "OFF"
             set_light(node_id, desired == "ON")
             ls["status"] = desired
-        else:
-            # 覆盖期内：维持用户选定的状态
+        elif force_republish:
+            # 覆盖期内：周期性重发以维持用户选定的状态
             set_light(node_id, ls["status"] == "ON")
 
     if not ls["manual_override"]:
         desired = "ON" if is_light_time else "OFF"
+        changed = ls["status"] != desired
 
-        if ls["status"] != desired:
+        if changed:
             logger.info("💡 节点 %s 定时灯控: %s", node_id, desired)
             ls["status"] = desired
 
-        set_light(node_id, desired == "ON")
+        if changed or force_republish:
+            set_light(node_id, desired == "ON")

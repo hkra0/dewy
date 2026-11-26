@@ -38,7 +38,7 @@ from core.logic.watering import (
 )
 from core.logic.photo import daily_photo_capture, cleanup_old_photos
 from core.logic.node_config import push_node_settings
-from core.logic.scheduler import background_logger
+from core.logic.scheduler import background_logger, light_scheduler
 
 __all__ = [
     "is_wifi_connected", "get_system_stats", "get_free_disk_gb",
@@ -50,5 +50,5 @@ __all__ = [
     "watering_safety_status", "watering_block_reason", "set_manual_emergency_stop",
     "daily_photo_capture", "cleanup_old_photos",
     "push_node_settings",
-    "background_logger",
+    "background_logger", "light_scheduler",
 ]

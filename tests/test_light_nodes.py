@@ -9,7 +9,7 @@ import importlib.util
 import json
 import pathlib
 import unittest
-from datetime import datetime
+from datetime import date, datetime
 from unittest.mock import MagicMock, patch
 
 import core.config as config   # 桩
@@ -172,6 +172,64 @@ class ApplyLightScheduleTest(unittest.TestCase):
         self.hm.trigger_actuator.side_effect = trigger
         light.apply_light_schedule(datetime(2026, 10, 26, 12, 0))
         self.assertEqual(state.lights["aqua"]["status"], "ON")
+
+    def test_minute_check_only_publishes_on_state_change_or_override_expiry(self):
+        # 首轮同步后，状态未变且 force_republish=False 时不重复发 MQTT
+        light.apply_light_schedule(datetime(2026, 10, 26, 7, 39), force_republish=True)
+        self.hm.trigger_actuator.reset_mock()
+
+        light.apply_light_schedule(datetime(2026, 10, 26, 7, 40), force_republish=False)
+        self.hm.trigger_actuator.assert_not_called()
+
+        # 到 aqua 的 10:00 开灯整分：即使 force_republish=False 也立刻只给 aqua 发指令
+        light.apply_light_schedule(datetime(2026, 10, 26, 10, 0), force_republish=False)
+        self.assertEqual(self.commands(), {"aqua": True})
+        self.assertEqual(state.lights["aqua"]["status"], "ON")
+
+    def test_manual_override_expiry_publishes_immediately_without_force_republish(self):
+        light.light_state("main").update(
+            status="OFF", manual_override=True,
+            manual_override_until=datetime(2026, 10, 26, 12, 0),
+        )
+        light.light_state("aqua").update(status="ON")
+
+        # 覆盖期内不重发
+        light.apply_light_schedule(datetime(2026, 10, 26, 11, 59), force_republish=False)
+        self.hm.trigger_actuator.assert_not_called()
+
+        # 覆盖到期整分立刻恢复并只下发一次
+        light.apply_light_schedule(datetime(2026, 10, 26, 12, 0), force_republish=False)
+        self.assertEqual(self.commands(), {"main": True})
+        self.assertFalse(state.lights["main"]["manual_override"])
+        self.assertEqual(state.lights["main"]["status"], "ON")
+
+
+class SunTimesCalculationTest(unittest.TestCase):
+    """NOAA 日出日落计算精度与边界情况。"""
+
+    def test_chengdu_nov27_sunrise_and_sunset(self):
+        # 2026-11-27 成都 (30.67°N, 104.06°E, UTC+8)：实际日出 ~07:40，日落 ~18:03
+        sr, ss = light._compute_sun_times_minutes(date(2026, 11, 27), 30.67, 104.06, 8.0)
+        self.assertEqual((sr // 60, sr % 60), (7, 40))
+        self.assertEqual((ss // 60, ss % 60), (18, 3))
+
+    def test_polar_night_returns_none(self):
+        # 北极圈内冬至无日出
+        self.assertIsNone(light._compute_sun_times_minutes(date(2026, 12, 21), 78.22, 15.63, 1.0))
+
+    def test_sun_offsets_wrap_within_day(self):
+        config.global_config = {"auto_light": {
+            "main": {
+                "enabled": True, "mode": "sun", "lat": "30.67", "lng": "104.06",
+                "sun_on_offset": -10, "sun_off_offset": 15, "actuator_id": "light",
+            }
+        }}
+        with patch("core.logic.light.date") as mock_date, \
+             patch("core.logic.light._compute_sun_times_minutes", return_value=(460, 1083)):
+            mock_date.today.return_value = date(2026, 11, 27)
+            on_m, off_m = light.get_effective_light_times("main")
+        self.assertEqual((on_m, off_m), (450, 1098))
+        config.global_config = {}
 
 
 if __name__ == "__main__":
