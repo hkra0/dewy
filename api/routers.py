@@ -14,6 +14,7 @@ from pydantic import BaseModel
 import core.state as state
 import core.config as config
 import core.database as db
+from core.logic.feeding import send_feeding_action
 from core.logic.node_config import config_status
 from core.logic import (
     trigger_watering,
@@ -88,6 +89,11 @@ class EmergencyStopRequest(BaseModel):
 
 class LightRequest(BaseModel):
     node_id: str = "main"
+
+
+class FeedingRequest(BaseModel):
+    node_id: str = "aqua"
+    action: str
 
 # 允许发给前端的节点字段。白名单而非黑名单：hardware_config 的节点段里还放着
 # ESP32 的构建参数（wifi_password、mqtt_host…），逐个去黑名单迟早漏一个，
@@ -454,6 +460,22 @@ def toggle_manual_light(req: Optional[LightRequest] = None):
         return {"status": "success"}
     else:
         raise HTTPException(status_code=500, detail="Hardware error or light relay not configured")
+
+
+@router.post("/api/feeding")
+def control_feeding(req: FeedingRequest):
+    """远程记录喂食或撤销当日已喂食/跳过记录，转发给 ESP32 节点状态机执行。"""
+    try:
+        return send_feeding_action(req.node_id, req.action)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except RuntimeError as exc:
+        msg = str(exc)
+        if msg == "MQTT not connected":
+            raise HTTPException(status_code=500, detail=msg)
+        raise HTTPException(status_code=409, detail=msg)
 
 @router.post("/api/photo/retake")
 def retake_daily_photo(force: bool = False):

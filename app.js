@@ -20,7 +20,7 @@ import {
     parseURLAndNavigate,
     initHistoryNav,
 } from './js/navigation.js';
-import { triggerWatering, toggleLight, toggleSoilView } from './js/dashboard.js';
+import { triggerWatering, toggleLight, toggleSoilView, toggleFeeding } from './js/dashboard.js';
 import { fetchHDImage, closeHD, initModalDismiss } from './js/camera.js';
 import { initKeyboardActivation } from './js/ui.js';
 import { toggleLightMode, toggleSettingsGroup, retakeTodayPhoto, togglePumpEmergencyStop } from './js/settings.js';
@@ -55,6 +55,7 @@ Object.assign(window, {
     togglePumpEmergencyStop,
     triggerWatering,
     toggleLight,          // 由 dashboard.js 生成的卡片 HTML 内联调用
+    toggleFeeding,        // 点击鱼缸喂食卡片记录喂食 / 撤销当日喂食或跳过
     toggleSoilView,       // 点击土壤湿度卡片翻转百分比/原始 ADC
     fetchAllData,
     fetchHDImage,

@@ -11,13 +11,22 @@ static FeedingState view;
 static uint32_t checkpoint=0;
 static float saved_score=0;
 static bool legacy_pending=false;
+static char pending_cmd[16]="";
 static void save_state() {
     auto& r=policy.state;
-    StaticJsonDocument<512> d;
+    StaticJsonDocument<768> d;
     d["version"]=2; d["score"]=r.score; d["evaluated"]=r.evaluated;
     d["action_date"]=r.action_date; d["next_date"]=r.next_date;
     d["fed_utc"]=r.fed_utc; d["action"]=int(r.action); d["due"]=r.due;
     d["legacy_pending"]=legacy_pending;
+    d["has_before"]=policy.hasBefore;
+    if(policy.hasBefore) {
+        auto b=d.createNestedObject("before");
+        b["score"]=policy.before.score; b["evaluated"]=policy.before.evaluated;
+        b["action_date"]=policy.before.action_date; b["next_date"]=policy.before.next_date;
+        b["fed_utc"]=policy.before.fed_utc; b["action"]=int(policy.before.action);
+        b["due"]=policy.before.due;
+    }
     String json; serializeJson(d,json);
     Preferences p; p.begin("feed_st",false); p.putString("v2",json); p.end();
     policy.dirty=false; checkpoint=millis(); saved_score=r.score;
@@ -25,7 +34,7 @@ static void save_state() {
 void feeding_init() {
     pinMode(TOUCH_PIN,INPUT);
     Preferences p; p.begin("feed_st",true); String json=p.getString("v2",""); p.end();
-    StaticJsonDocument<512> d;
+    StaticJsonDocument<768> d;
     if(!deserializeJson(d,json) && d["version"]==2) {
         auto& r=policy.state;
         r.score=d["score"] | 0.f; r.evaluated=d["evaluated"] | 0;
@@ -33,6 +42,17 @@ void feeding_init() {
         r.fed_utc=d["fed_utc"].as<int64_t>(); r.action=aqua::Action(d["action"] | 0);
         r.due=d["due"] | false; saved_score=r.score;
         legacy_pending=d["legacy_pending"] | false;
+        policy.hasBefore=d["has_before"] | false;
+        if(policy.hasBefore && d["before"].is<JsonObject>()) {
+            JsonObject b=d["before"].as<JsonObject>();
+            policy.before.score=b["score"] | 0.f; policy.before.evaluated=b["evaluated"] | 0;
+            policy.before.action_date=b["action_date"] | 0; policy.before.next_date=b["next_date"] | 0;
+            policy.before.fed_utc=b["fed_utc"].as<int64_t>();
+            policy.before.action=aqua::Action(b["action"] | 0);
+            policy.before.due=b["due"] | false;
+        } else {
+            policy.hasBefore=false;
+        }
     } else {
         // A yearless legacy record cannot establish a real feeding timestamp.
         // Suppress one day's reminder conservatively, retaining the original keys.
@@ -42,6 +62,11 @@ void feeding_init() {
         save_state();
     }
     temperature_alarm_init();
+}
+void feeding_remote_command(const char* action) {
+    if(!action || !action[0]) return;
+    strncpy(pending_cmd,action,sizeof(pending_cmd)-1);
+    pending_cmd[sizeof(pending_cmd)-1]='\0';
 }
 FeedingState feeding_get_state() { return view; }
 void feeding_update(const aqua::Sample& s) {
@@ -62,8 +87,16 @@ void feeding_update(const aqua::Sample& s) {
     } else if(gesture==aqua::Touch::Long && policy.prompting(rtConfig,n,s)) {
         policy.skip(rtConfig,n);
     } else if(gesture==aqua::Touch::Short) {
-        if(n.date && n.date>=policy.state.evaluated && n.date>policy.state.action_date && policy.allowed(rtConfig,s)) policy.feed(n);
+        if(policy.canFeed(rtConfig,n,s)) policy.feed(n);
         else led_trigger_temp_flash(s.value,s.valid);
+    }
+    if(pending_cmd[0]) {
+        if(strcmp(pending_cmd,"feed")==0) {
+            if(policy.canFeed(rtConfig,n,s)) policy.feed(n);
+        } else if(strcmp(pending_cmd,"undo")==0) {
+            if(policy.undoToday(rtConfig,n)) policy.tick(rtConfig,n,s);
+        }
+        pending_cmd[0]='\0';
     }
     if(policy.dirty || (uint32_t(n.ms-checkpoint)>=1800000 && policy.state.score!=saved_score)) save_state();
     temperature_alarm_save();

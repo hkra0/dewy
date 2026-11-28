@@ -174,4 +174,79 @@ assert.match(element('dynamic-cards').innerHTML, /该喂食了[\s\S]*上次 昨�
     assert.equal(fmt(2.25, 100), '≈ 每 2 天');
     assert.equal(fmt(0.75, 100), '≈ 每 5.5 天');
 }
-console.log('PASS: boolean/select serialization, retained settings, bilingual status, metadata filtering, legacy card, presets');
+
+// 喂食卡片交互：有 water key 且节点支持 feeding 时，点击可记录喂食、点击可撤销当日已喂食/跳过
+{
+    let lastReq = null;
+    const toasts = [];
+    context.nodeCaps = () => ({ feeding: true });
+    context.showToast = (msg, type) => toasts.push({ msg, type });
+    context.setTimeout = (fn) => fn();
+
+    // 1. 该喂食了 -> 可点击记录
+    context.fixture = { feeding_state: 'due', fed: 0, feeding_score: 100, feeding_threshold: 100 };
+    vm.runInContext('renderDynamicCards(fixture, {})', context);
+    let html = element('dynamic-cards').innerHTML;
+    assert.match(html, /id="feeding-card"/);
+    assert.match(html, /data-feeding-action="feed"/);
+    assert.match(html, /点击记录喂食/);
+
+    element('feeding-card').dataset = { feedingAction: 'feed', feedingStatus: 'due' };
+    context.apiWaterPost = async (path, body) => {
+        lastReq = { path, body };
+        return {
+            ok: true,
+            json: async () => ({
+                status: 'success',
+                confirmed: true,
+                snapshot: { feeding_state: 'fed', fed: 1, fed_time: `${day(0)} 08:30`, feeding_score: 0 },
+            }),
+        };
+    };
+    await vm.runInContext('toggleFeeding()', context);
+    assert.equal(lastReq.path, '/api/feeding');
+    assert.equal(lastReq.body.node_id, 'tank');
+    assert.equal(lastReq.body.action, 'feed');
+    assert.equal(toasts.at(-1).msg, '已记录喂食');
+    html = element('dynamic-cards').innerHTML;
+    assert.match(html, />已喂食</);
+    assert.match(html, /data-feeding-action="undo"/);
+    assert.match(html, /点击撤销/);
+
+    // 2. 已跳过 -> 点击撤销
+    context.fixture = { feeding_state: 'skipped', fed: 0, skipped: 1, feeding_score: 100, feeding_threshold: 100 };
+    vm.runInContext('renderDynamicCards(fixture, {})', context);
+    html = element('dynamic-cards').innerHTML;
+    assert.match(html, /data-feeding-action="undo"/);
+    assert.match(html, /点击撤销/);
+
+    element('feeding-card').dataset = { feedingAction: 'undo', feedingStatus: 'skipped' };
+    context.apiWaterPost = async (path, body) => {
+        lastReq = { path, body };
+        return {
+            ok: true,
+            json: async () => ({
+                status: 'success',
+                confirmed: true,
+                snapshot: { feeding_state: 'due', fed: 0, skipped: 0, feeding_score: 100 },
+            }),
+        };
+    };
+    await vm.runInContext('toggleFeeding()', context);
+    assert.equal(lastReq.path, '/api/feeding');
+    assert.equal(lastReq.body.node_id, 'tank');
+    assert.equal(lastReq.body.action, 'undo');
+    assert.equal(toasts.at(-1).msg, '已撤销跳过记录');
+    assert.match(element('dynamic-cards').innerHTML, /该喂食了/);
+
+    // 3. 节点离线 / 仅 viewer key -> 不可点击
+    context.fixture = { feeding_state: 'due', stale: true, fed: 0 };
+    vm.runInContext('renderDynamicCards(fixture, {})', context);
+    assert.doesNotMatch(element('dynamic-cards').innerHTML, /id="feeding-card"/);
+
+    context.getWaterKey = () => '';
+    context.fixture = { feeding_state: 'due', fed: 0 };
+    vm.runInContext('renderDynamicCards(fixture, {})', context);
+    assert.doesNotMatch(element('dynamic-cards').innerHTML, /id="feeding-card"/);
+}
+console.log('PASS: boolean/select serialization, retained settings, bilingual status, metadata filtering, legacy card, presets, feeding click/undo');

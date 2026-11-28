@@ -11,11 +11,12 @@
 
 import core.config as config
 import core.state as state
+from core.logic.feeding import has_feeding_control
 from core.logic.light import light_nodes
 
 
 def node_capabilities(node_id):
-    """返回 {camera, daily_photo, pump, light, soil_calibration}，值都是 bool。
+    """返回 {camera, daily_photo, pump, light, soil_calibration, node_settings, maintenance, feeding}，值都是 bool。
 
     `camera` 与 `daily_photo` 是两件事，**不要合并**：
     前者是"这个节点有没有相机"，管实时预览与高清抓拍；后者还叠加了
@@ -41,4 +42,5 @@ def node_capabilities(node_id):
         "soil_calibration": bool(hm.calibratable_sensors(node_id)),
         "node_settings": has_node_settings,
         "maintenance": bool(hm.mqtt_nodes.get(node_id, {}).get("config_topic")),
+        "feeding": has_feeding_control(node_id),
     }

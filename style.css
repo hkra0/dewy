@@ -218,6 +218,31 @@ body {
     color: var(--text-main);
 }
 
+.card-interactive {
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+}
+
+.card-interactive:hover {
+    border-color: var(--accent);
+}
+
+.card-interactive:active {
+    transform: scale(0.985);
+}
+
+.card-interactive.is-busy {
+    opacity: 0.65;
+    pointer-events: none;
+}
+
+.card-hint {
+    margin-top: 6px;
+    font-size: 11px;
+    color: var(--text-muted);
+    opacity: 0.78;
+}
+
 .full-width {
     grid-column: span 2;
 }

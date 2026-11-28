@@ -11,4 +11,5 @@ struct FeedingState {
 };
 void feeding_init();
 void feeding_update(const aqua::Sample& sample);
+void feeding_remote_command(const char* action);
 FeedingState feeding_get_state();

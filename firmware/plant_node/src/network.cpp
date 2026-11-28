@@ -41,7 +41,7 @@ public:
 static BudgetWiFiClient espClient;
 static PubSubClient client(espClient);
 struct Message { char text[2048]; };
-static QueueHandle_t configIn, configOut, dataOut;
+static QueueHandle_t configIn, configOut, dataOut, feedingIn;
 static bool enqueue(QueueHandle_t q,const String& text) {
     if(text.length()>=sizeof(Message::text)) { RemoteSerial.println("MQTT JSON too large"); return false; }
     Message m{}; text.toCharArray(m.text,sizeof(m.text)); return xQueueOverwrite(q,&m)==pdPASS;
@@ -50,6 +50,17 @@ void network_publish_config_state() { enqueue(configOut,config_to_json()); }
 static void callback(char* topic,byte* payload,unsigned length) {
     if(String(topic)==String(MQTT_CONFIG_TOPIC)+"/maintenance/set") {
         maintenance_command(payload,length); return;
+    }
+    if(String(topic)==String(MQTT_CONFIG_TOPIC)+"/feeding/set") {
+        StaticJsonDocument<128> doc;
+        if(!deserializeJson(doc,payload,length)) {
+            const char* act=doc["action"] | "";
+            if(strcmp(act,"feed")==0 || strcmp(act,"undo")==0) {
+                char cmd[16]{}; strncpy(cmd,act,sizeof(cmd)-1);
+                xQueueOverwrite(feedingIn,cmd);
+            }
+        }
+        return;
     }
     if(length>=sizeof(Message::text)) return;
     Message m{}; memcpy(m.text,payload,length); xQueueOverwrite(configIn,&m);
@@ -87,6 +98,7 @@ static void network_task(void*) {
                     client.setServer(ip,1883);
                     if(client.connect(MQTT_CLIENT_ID)) {
                         client.subscribe((String(MQTT_CONFIG_TOPIC)+"/set").c_str());
+                        client.subscribe((String(MQTT_CONFIG_TOPIC)+"/feeding/set").c_str());
                         client.subscribe((String(MQTT_CONFIG_TOPIC)+"/maintenance/set").c_str(),1);
                         maintenance_connected();
                         Message request{}; xQueueOverwrite(configIn,&request);
@@ -108,7 +120,7 @@ void network_init() {
     maintenance_set_transport([](const char* topic,const char* text,bool retain) {
         return client.publish(topic,text,retain);
     });
-    configIn=xQueueCreate(1,sizeof(Message)); configOut=xQueueCreate(1,sizeof(Message)); dataOut=xQueueCreate(1,sizeof(Message));
+    configIn=xQueueCreate(1,sizeof(Message)); configOut=xQueueCreate(1,sizeof(Message)); dataOut=xQueueCreate(1,sizeof(Message)); feedingIn=xQueueCreate(1,16);
     network_publish_config_state();
     // OTA command verification + chunk decoding + signed ACK have nested frames.
     xTaskCreate(network_task,"mqtt",16384,nullptr,1,nullptr);
@@ -118,6 +130,10 @@ void network_loop() {
     if(xQueueReceive(configIn,&m,0)==pdPASS) {
         if(m.text[0]) config_apply(m.text);
         network_publish_config_state();
+    }
+    char cmd[16]{};
+    if(xQueueReceive(feedingIn,cmd,0)==pdPASS) {
+        feeding_remote_command(cmd);
     }
 }
 bool network_publish_data(const SensorReadings& s,const FeedingState& f) {

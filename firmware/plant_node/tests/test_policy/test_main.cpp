@@ -197,6 +197,42 @@ void ota_trial_requires_stability_and_live_main_loop() {
     health.started=0xfffffff0u; health.lastLoop=30000-16;
     TEST_ASSERT_TRUE(health.ready(30000-16));
 }
+void remote_feed_and_same_day_undo() {
+    Config c; c.low_alarm_enabled=false; Feeding f; auto s=good(22);
+    f.state.score=105; f.state.fed_utc=999;
+    f.tick(c,at(0),s);
+    TEST_ASSERT_TRUE(f.canFeed(c,at(0),s));
+    TEST_ASSERT_FALSE(f.canFeed(c,at(0),good(8)));
+    f.sample(c,at(0),s);
+    f.feed(at(0));
+    TEST_ASSERT_EQUAL_STRING("fed",f.status(c,at(0),s));
+    TEST_ASSERT_FALSE(f.canFeed(c,at(60),s));
+    // Same-day undo works long after the 10-second touch window.
+    f.sample(c,at(5),s);
+    TEST_ASSERT_FALSE(f.canUndo(3600000));
+    TEST_ASSERT_TRUE(f.canUndoToday(at(3600)));
+    TEST_ASSERT_TRUE(f.undoToday(c,at(3600)));
+    TEST_ASSERT_EQUAL_INT64(999,f.state.fed_utc);
+    TEST_ASSERT_FLOAT_WITHIN(.001,105+5.f*5/3600,f.state.score);
+    TEST_ASSERT_EQUAL_STRING("due",f.status(c,at(3600),s));
+    // Auto-skip after end_hour can also be undone without immediately re-skipping.
+    f.tick(c,at(14*3600),s);
+    TEST_ASSERT_EQUAL_STRING("skipped",f.status(c,at(14*3600),s));
+    TEST_ASSERT_TRUE(f.undoToday(c,at(14*3600+60)));
+    f.tick(c,at(14*3600+60),s);
+    TEST_ASSERT_EQUAL_STRING("waiting",f.status(c,at(14*3600+60),s));
+    // Cannot undo yesterday's record.
+    f.feed(at(0));
+    TEST_ASSERT_FALSE(f.canUndoToday(at(86400)));
+    TEST_ASSERT_FALSE(f.undoToday(c,at(86400)));
+    // Fallback undo when upgraded from old NVS without `before`.
+    Feeding legacy; legacy.state.action=Action::Fed; legacy.state.action_date=at(0).date;
+    legacy.state.next_date=at(0).tomorrow; legacy.state.fed_utc=at(0).utc; legacy.hasBefore=false;
+    TEST_ASSERT_TRUE(legacy.undoToday(c,at(100)));
+    legacy.tick(c,at(100),s);
+    TEST_ASSERT_EQUAL_INT64(0,legacy.state.fed_utc);
+    TEST_ASSERT_EQUAL_STRING("due",legacy.status(c,at(100),s));
+}
 int main() {
     UNITY_BEGIN();
     RUN_TEST(cool_third_morning); RUN_TEST(warm_next_morning); RUN_TEST(skip_dates_and_auto_skip);
@@ -204,6 +240,6 @@ int main() {
     RUN_TEST(alarm_hysteresis_silence_priority); RUN_TEST(temperature_window_and_gap);
     RUN_TEST(release_only_gestures_and_rollover); RUN_TEST(restart_year_and_clock_correction); RUN_TEST(config_constraints); RUN_TEST(legacy_migration_is_always_valid); RUN_TEST(probe_quality_cache_and_first_sample);
     RUN_TEST(config_protocol_is_atomic_and_replay_stable); RUN_TEST(active_alarm_pause_and_low_alarm);
-    RUN_TEST(ota_trial_requires_stability_and_live_main_loop);
+    RUN_TEST(ota_trial_requires_stability_and_live_main_loop); RUN_TEST(remote_feed_and_same_day_undo);
     return UNITY_END();
 }

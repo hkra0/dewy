@@ -8,9 +8,11 @@ import { switchHistType } from './navigation.js';
 import { fetchAllData } from './refresh.js';
 
 let lightToggleInProgress = false;
+let feedingActionInProgress = false;
 
-// 最近一帧的节点读数，供 toggleSoilView 就地翻转卡片而无需重新拉取。
+// 最近一帧的节点读数，供 toggleSoilView 与喂食操作后就地刷新卡片而无需重新拉取。
 let _lastNodeData = null;
+let _lastGlobalData = null;
 
 /** 数值格式化：null/undefined -> "--"，数值最多一位小数（fmtNum），再拼上单位。 */
 function formatVal(v, unit) {
@@ -100,6 +102,7 @@ export function renderDynamicCards(nodeData, globalData) {
     }
 
     _lastNodeData = nodeData;
+    _lastGlobalData = globalData;
 
     const caps = nodeCaps();
     let html = '';
@@ -176,7 +179,18 @@ export function renderDynamicCards(nodeData, globalData) {
         }
         const color = status === 'fed' ? 'var(--accent)' : (status === 'due' ? 'var(--danger)' : 'var(--text-muted)');
         const subtitle = parts.length ? `<div class="card-subtitle">${escapeHtml(parts.join(' · '))}</div>` : '';
-        html += `<div class="card"><div class="card-title">${escapeHtml(metricLabel('fed'))}</div><div class="card-value" style="color: ${color};">${escapeHtml(t('feeding_' + status))}</div>${subtitle}</div>`;
+        const canControl = !!getWaterKey() && !!caps.feeding;
+        const action = (status === 'due' || status === 'waiting')
+            ? 'feed'
+            : ((status === 'fed' || status === 'skipped') ? 'undo' : null);
+        const interactive = canControl && !!action;
+        const hint = interactive
+            ? `<div class="card-hint">${escapeHtml(t(action === 'feed' ? 'feeding_tap_record' : 'feeding_tap_undo'))}</div>`
+            : '';
+        const cardAttrs = interactive
+            ? `class="card card-interactive" id="feeding-card" role="button" tabindex="0" data-feeding-action="${action}" data-feeding-status="${escapeHtml(status)}" onclick="toggleFeeding()"`
+            : `class="card"`;
+        html += `<div ${cardAttrs}><div class="card-title">${escapeHtml(metricLabel('fed'))}</div><div class="card-value" style="color: ${color};">${escapeHtml(t('feeding_' + status))}</div>${subtitle}${hint}</div>`;
     } else if (nodeData.fed !== undefined) {
         const isFed = nodeData.fed >= 1;
         const isSkipped = nodeData.skipped >= 1;
@@ -361,4 +375,48 @@ export async function toggleLight() {
 
     // 1s debounce
     setTimeout(() => { lightToggleInProgress = false; }, 1000);
+}
+
+export async function toggleFeeding() {
+    if (feedingActionInProgress) return;
+    if (!getWaterKey()) return;
+    const card = document.getElementById('feeding-card');
+    if (!card) return;
+    const action = card.dataset?.feedingAction;
+    const prevStatus = card.dataset?.feedingStatus;
+    if (action !== 'feed' && action !== 'undo') return;
+
+    feedingActionInProgress = true;
+    card.classList.add('is-busy');
+    const nodeId = state.currentDevice;
+
+    try {
+        const res = await apiWaterPost('/api/feeding', { node_id: nodeId, action });
+        if (!res.ok) {
+            let detail = '';
+            try { detail = (await res.json())?.detail || ''; } catch {}
+            if (res.status === 409 && /offline/i.test(detail)) throw new Error('offline');
+            throw new Error('fail');
+        }
+        const body = await res.json();
+        if (body.confirmed) {
+            const msgKey = action === 'feed'
+                ? 'feeding_recorded'
+                : (prevStatus === 'skipped' ? 'feeding_skip_undone' : 'feeding_undone');
+            showToast(t(msgKey), 'success');
+            if (body.snapshot && state.currentDevice === nodeId) {
+                const nextNode = { ...(_lastNodeData || {}), ...body.snapshot };
+                renderDynamicCards(nextNode, _lastGlobalData || {});
+            }
+        } else {
+            showToast(t('feeding_sent'), 'info');
+            setTimeout(() => fetchAllData(true), 1500);
+        }
+    } catch (e) {
+        showToast(e.message === 'offline' ? t('feeding_offline') : t('feeding_fail'), 'error');
+    } finally {
+        const currentCard = document.getElementById('feeding-card');
+        if (currentCard) currentCard.classList.remove('is-busy');
+        setTimeout(() => { feedingActionInProgress = false; }, 600);
+    }
 }

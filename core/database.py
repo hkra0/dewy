@@ -362,6 +362,17 @@ def query_today_first_fed_time(node_id):
     return rows[0][0] if rows else None
 
 
+def clear_today_feeding_metrics(node_id):
+    """清除指定节点今日已归档的 fed / skipped 指标，供撤销今日喂食/跳过记录时保持历史图表一致。"""
+    with get_conn() as conn:
+        conn.execute(
+            """UPDATE node_metrics SET value = 0.0
+               WHERE node_id = ? AND key IN ('fed', 'skipped') AND value > 0
+                 AND date(timestamp, 'localtime') = date('now', 'localtime')""",
+            (node_id,),
+        )
+
+
 def query_latest_metrics(node_id):
     """该节点每个额外指标的最新值，返回 {key: value}。"""
     rows = query('''

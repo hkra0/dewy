@@ -189,12 +189,20 @@ class Feeding {
     uint32_t lastSample=0, undoAt=0;
     bool haveSample=false, previousAllowed=false, undoAvailable=false;
     float previousRate=0;
-    FeedRecord before;
 public:
     FeedRecord state;
+    FeedRecord before;
+    bool hasBefore=false;
     bool dirty=false;
     bool allowed(const Config& c,const Sample& s) const {
         return s.valid && s.pause==Sample::Running && s.age<=MAX_SAMPLE_GAP && c.feedAllowed(s.value);
+    }
+    bool canFeed(const Config& c,const Time& n,const Sample& s) const {
+        return n.date && n.date>=state.evaluated && n.date>state.action_date && allowed(c,s);
+    }
+    bool canUndoToday(const Time& n) const {
+        return n.date && state.action_date==n.date &&
+            (state.action==Action::Fed || state.action==Action::Skipped);
     }
     void sample(const Config& c,const Time& n,const Sample& s) {
         if(!s.fresh) { if(!s.valid) haveSample=false; return; }
@@ -203,12 +211,14 @@ public:
         if(haveSample && elapsed<=MAX_SAMPLE_GAP && ok && previousAllowed) {
             float gain=previousRate*elapsed/3600000.f;
             state.score=std::min(c.score_cap,state.score+gain);
-            if(undoAvailable) before.score=std::min(c.score_cap,before.score+gain);
+            if(undoAvailable || (hasBefore && (!n.date || state.action_date==n.date)))
+                before.score=std::min(c.score_cap,before.score+gain);
         }
         haveSample=true; lastSample=n.ms; previousRate=c.rate(s.value); previousAllowed=ok;
     }
     void tick(const Config& c,const Time& n,const Sample& s) {
         if(!n.date) return;
+        if(hasBefore && state.action_date && n.date>state.action_date) { hasBefore=false; dirty=true; }
         if(state.due && n.date>state.evaluated) { state.due=false; dirty=true; }
         if(n.hour>=c.end_hour && state.due) { skip(c,n,false); return; }
         if(n.hour<c.start_hour || n.hour>=c.end_hour || !allowed(c,s)) return;
@@ -223,19 +233,34 @@ public:
     }
     bool canUndo(uint32_t ms) const { return undoAvailable && uint32_t(ms-undoAt)<=10000; }
     void feed(const Time& n) {
-        before=state; undoAt=n.ms; undoAvailable=true;
+        before=state; hasBefore=true; undoAt=n.ms; undoAvailable=true;
         state.score=0; state.fed_utc=n.utc; state.action=Action::Fed;
         state.action_date=n.date; state.next_date=n.tomorrow; state.due=false; dirty=true;
     }
     void skip(const Config& c,const Time& n,bool manual=true) {
-        if(manual) { before=state; undoAt=n.ms; undoAvailable=true; }
+        before=state; hasBefore=true;
+        if(manual) { undoAt=n.ms; undoAvailable=true; }
         else undoAvailable=false;
         if(c.skip_cycle) state.score=0;
         state.action=Action::Skipped; state.action_date=n.date;
         state.next_date=n.tomorrow; state.due=false; dirty=true;
     }
     void undo(const Time& n) {
-        if(canUndo(n.ms)) { state=before; undoAvailable=false; dirty=true; }
+        if(canUndo(n.ms)) { state=before; undoAvailable=false; hasBefore=false; dirty=true; }
+    }
+    bool undoToday(const Config& c,const Time& n) {
+        if(!canUndoToday(n)) return false;
+        if(hasBefore) {
+            state=before;
+            hasBefore=false;
+        } else {
+            if(state.action==Action::Fed) state.fed_utc=0;
+            state.action=Action::Waiting; state.action_date=0;
+            state.next_date=0; state.evaluated=0; state.due=false;
+        }
+        if(n.hour>=c.end_hour) state.due=false;
+        undoAvailable=false; dirty=true;
+        return true;
     }
     const char* status(const Config& c,const Time& n,const Sample& s) const {
         if(!s.valid || s.pause==Sample::Fault) return "probe_fault";
