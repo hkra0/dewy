@@ -29,7 +29,7 @@ void loop() {
     feeding_update(policySample);
     auto f=feeding_get_state();
     led_update(!f.prompting,water.value,water.valid);
-    String status=String(f.status)+"|"+f.fed_time+"|"+String(f.next_date);
+    String status=String(f.status)+"|"+f.fed_time+"|"+String(f.next_date)+"|"+String(f.meals_fed)+"|"+String(f.meals_skipped)+"|"+String(f.meals_target)+"|"+f.next_meal_time;
     for(int i=0;i<aqua::AlarmCount;i++) {
         auto& e=temperature_alarms.events[i];
         status+=String(e.active)+String(e.acknowledged)+String(e.silenced)+String(e.id);

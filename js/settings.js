@@ -337,13 +337,18 @@ function nodeRow(fields, values) {
 
 function presetPicker(group, presets) {
     const ids = Object.keys(presets).filter(id => (presets[id].group || '') === group);
-    if (!ids.length) return '';
+    if (!ids.length) return { html: '', showIf: null };
     const id = `cfg-nsp-${escapeHtml(group)}`;
+    const firstShowIf = presets[ids[0]].show_if || null;
+    const sharedShowIf = firstShowIf && ids.every(p => JSON.stringify(presets[p].show_if || null) === JSON.stringify(firstShowIf))
+        ? firstShowIf : null;
+    const showIfAttr = sharedShowIf ? ` data-show-if="${escapeHtml(JSON.stringify(sharedShowIf))}"` : '';
     const options = [`<option value="">${escapeHtml(t('preset_custom'))}</option>`]
         .concat(ids.map(p => `<option value="${escapeHtml(p)}">${escapeHtml(tf('preset_' + p, p))}</option>`));
-    return `<div class="ns-item"><div class="form-row"><label for="${id}">${escapeHtml(t('preset_label'))}</label>`
+    const html = `<div class="ns-item"${showIfAttr}><div class="form-row"><label for="${id}">${escapeHtml(t('preset_label'))}</label>`
         + `<select id="${id}" class="form-select" data-preset-group="${escapeHtml(group)}">${options.join('')}</select></div>`
         + `<div class="form-desc" data-preset-desc="${id}"></div></div>`;
+    return { html, showIf: sharedShowIf };
 }
 
 function nodeFieldMatches(key, want) {
@@ -409,8 +414,23 @@ export function renderNodeSettings(schema, values, defaultTitle, presets = {}) {
     }
     const cards = [...groups].map(([g, rows], i, all) => {
         const title = g ? tf('cfg_group_' + g, g) : defaultTitle;
-        const main = [], advanced = [];
-        for (const fields of rows.values()) (fields[0][1].advanced ? advanced : main).push(nodeRow(fields, values));
+        const mainEntries = [], advanced = [];
+        for (const fields of rows.values()) {
+            const rendered = nodeRow(fields, values);
+            if (fields[0][1].advanced) advanced.push(rendered);
+            else mainEntries.push({ keys: fields.map(([k]) => k), html: rendered });
+        }
+        const picker = presetPicker(g, presets);
+        const main = mainEntries.map(e => e.html);
+        let topPicker = '';
+        if (picker.html) {
+            const condKeys = picker.showIf ? Object.keys(picker.showIf) : [];
+            const idx = condKeys.length
+                ? mainEntries.findIndex(e => e.keys.some(k => condKeys.includes(k)))
+                : -1;
+            if (idx >= 0) main.splice(idx + 1, 0, picker.html);
+            else topPicker = picker.html;
+        }
         main.push(periodSummary([...rows.values()].flat()));
         const adv = advanced.length
             ? `<details class="form-advanced"><summary>${escapeHtml(t('settings_advanced'))}</summary><div class="form-group">${advanced.join('')}</div></details>`
@@ -418,7 +438,7 @@ export function renderNodeSettings(schema, values, defaultTitle, presets = {}) {
         // 同步状态只放一处：最后一张卡片底部
         const status = i === all.length - 1 ? '<p id="node-config-status" class="card-subtitle" aria-live="polite"></p>' : '';
         return `<div class="card full-width form-card"><div class="form-card-head"><span>${escapeHtml(title)}</span></div>`
-            + `<div class="form-body">${presetPicker(g, presets)}${main.join('')}${adv}${status}</div></div>`;
+            + `<div class="form-body">${topPicker}${main.join('')}${adv}${status}</div></div>`;
     });
     return cards.join('');
 }
@@ -434,7 +454,8 @@ export function applyNodeSettingsVisibility(root) {
         let cond = {};
         try { cond = JSON.parse(item.dataset.showIf); } catch (e) { /* 坏的元数据：照常显示 */ }
         const ok = Object.entries(cond).every(([k, want]) =>
-            (Array.isArray(want) ? want : [want]).some(w => String(w) === String(current(k))));
+            (Array.isArray(want) ? want : [want]).some(w =>
+                typeof w === 'number' ? parseFloat(current(k)) === w : String(w) === String(current(k))));
         item.classList.toggle('hidden', !ok);
     });
     // 折叠区里的项全被条件藏起来时，连"高级"标题一起收起

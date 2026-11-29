@@ -21,6 +21,8 @@ inline std::string config_values(const Config& c) {
     doc["temp_change_threshold"]=c.change_threshold;
     doc["temp_change_minutes"]=c.change_minutes;
     doc["skip_cycle"]=c.skip_cycle;
+    doc["feed_interval_days"]=c.interval_days;
+    doc["feed_meals_per_day"]=c.meals_per_day;
     doc["feeding_mode"]=c.accumulation ? "temperature_accumulation" : "daily";
     std::string text; serializeJson(doc,text); return text;
 }
@@ -93,6 +95,14 @@ inline bool parse_config(const std::string& text,const Config& base,Config& out,
     if(doc.containsKey("skip_cycle")) {
         if(!doc["skip_cycle"].is<bool>()) { error="skip_cycle"; return false; }
         c.skip_cycle=doc["skip_cycle"].as<bool>();
+    }
+    if(doc.containsKey("feed_interval_days")) {
+        if(!doc["feed_interval_days"].is<int>() || !std::isfinite(doc["feed_interval_days"].as<double>()) || doc["feed_interval_days"].as<double>()<1 || doc["feed_interval_days"].as<double>()>14) { error="feed_interval_days"; return false; }
+        c.interval_days=doc["feed_interval_days"].as<int>();
+    }
+    if(doc.containsKey("feed_meals_per_day")) {
+        if(!doc["feed_meals_per_day"].is<int>() || !std::isfinite(doc["feed_meals_per_day"].as<double>()) || doc["feed_meals_per_day"].as<double>()<1 || doc["feed_meals_per_day"].as<double>()>4) { error="feed_meals_per_day"; return false; }
+        c.meals_per_day=doc["feed_meals_per_day"].as<int>();
     }
     if(doc.containsKey("feeding_mode")) {
         const char* mode=doc["feeding_mode"].as<const char*>();

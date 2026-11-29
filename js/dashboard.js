@@ -169,11 +169,24 @@ export function renderDynamicCards(nodeData, globalData) {
     if (nodeData.feeding_state) {
         const status = nodeData.stale ? 'stale' : nodeData.feeding_state;
         const parts = [];
-        if (nodeData.fed_time) {
+        const mealsTarget = nodeData.meals_target > 1 ? nodeData.meals_target : 1;
+        const mealsFed = nodeData.meals_fed || 0;
+        const mealsDone = mealsFed + (nodeData.meals_skipped || 0);
+        if (mealsTarget > 1) {
+            if (status === 'due') {
+                parts.push(t('feeding_meal_due', { n: Math.min(mealsTarget, mealsDone + 1), total: mealsTarget }));
+            } else if (status === 'waiting') {
+                if (mealsDone > 0) parts.push(t('feeding_meal_progress', { fed: mealsFed, total: mealsTarget }));
+                if (nodeData.next_meal_time) parts.push(t('feeding_next_meal', { time: nodeData.next_meal_time }));
+            } else if (status === 'fed' || status === 'skipped') {
+                parts.push(t('feeding_meal_progress', { fed: mealsFed, total: mealsTarget }));
+            }
+        }
+        if (nodeData.fed_time && (mealsTarget <= 1 || status === 'fed')) {
             const when = fedWhen(nodeData.fed_time);
             parts.push(status === 'fed' ? when : t('last_fed', { when }));
         }
-        if (status !== 'fed' && status !== 'skipped' && Number.isFinite(nodeData.feeding_score)) {
+        if (mealsTarget <= 1 && status !== 'fed' && status !== 'skipped' && Number.isFinite(nodeData.feeding_score)) {
             const threshold = nodeData.feeding_threshold > 0 ? nodeData.feeding_threshold : 100;
             parts.push(t('feeding_progress', { pct: Math.min(100, Math.round(nodeData.feeding_score / threshold * 100)) }));
         }

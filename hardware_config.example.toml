@@ -228,6 +228,28 @@ default = "daily"
 options = ["daily", "temperature_accumulation"]
 group = "feeding"
 
+[nodes.aqua.settings_schema.feed_interval_days]
+type = "number"
+label = "cfg_feed_interval_days"
+default = 1
+min = 1
+max = 14
+step = 1
+unit = "d"
+group = "feeding"
+show_if = { feeding_mode = "daily" }
+
+[nodes.aqua.settings_schema.feed_meals_per_day]
+type = "number"
+label = "cfg_feed_meals_per_day"
+default = 1
+min = 1
+max = 4
+step = 1
+unit = "×"
+group = "feeding"
+show_if = { feeding_mode = "daily", feed_interval_days = 1 }
+
 [nodes.aqua.settings_schema.feed_start_hour]
 type = "number"
 label = "cfg_feed_start_hour"
@@ -365,16 +387,15 @@ advanced = true
 
 [nodes.aqua.settings_presets.goldfish_koi]
 group = "feeding"
-values = { feeding_mode = "temperature_accumulation", feed_min_temp = 10, feed_threshold = 100, skip_cycle = false, feed_rate_1 = 1.5, feed_rate_2 = 2.25, feed_rate_3 = 4.6, feed_rate_4 = 5, feed_score_cap = 120 }
+show_if = { feeding_mode = "temperature_accumulation" }
+values = { feeding_mode = "temperature_accumulation", feed_min_temp = 10, feed_threshold = 100, skip_cycle = false, feed_rate_1 = 0.9, feed_rate_2 = 1.5, feed_rate_3 = 2.3, feed_rate_4 = 5, feed_score_cap = 120 }
 
 [nodes.aqua.settings_presets.goldfish_diet]
 group = "feeding"
-values = { feeding_mode = "temperature_accumulation", feed_min_temp = 10, feed_threshold = 100, skip_cycle = false, feed_rate_1 = 0.75, feed_rate_2 = 1.1, feed_rate_3 = 2.3, feed_rate_4 = 2.3, feed_score_cap = 120 }
+show_if = { feeding_mode = "temperature_accumulation" }
+values = { feeding_mode = "temperature_accumulation", feed_min_temp = 10, feed_threshold = 100, skip_cycle = false, feed_rate_1 = 0.65, feed_rate_2 = 1.0, feed_rate_3 = 1.5, feed_rate_4 = 2.3, feed_score_cap = 120 }
 
 [nodes.aqua.settings_presets.small_temperate]
 group = "feeding"
-values = { feeding_mode = "temperature_accumulation", feed_min_temp = 10, feed_threshold = 100, skip_cycle = false, feed_rate_1 = 1, feed_rate_2 = 2, feed_rate_3 = 5, feed_rate_4 = 5, feed_score_cap = 120 }
-
-[nodes.aqua.settings_presets.tropical]
-group = "feeding"
-values = { feeding_mode = "daily" }
+show_if = { feeding_mode = "temperature_accumulation" }
+values = { feeding_mode = "temperature_accumulation", feed_min_temp = 10, feed_threshold = 100, skip_cycle = false, feed_rate_1 = 1.1, feed_rate_2 = 2.25, feed_rate_3 = 4.6, feed_rate_4 = 5, feed_score_cap = 120 }

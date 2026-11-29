@@ -239,6 +239,46 @@ void remote_feed_and_same_day_undo() {
     TEST_ASSERT_EQUAL_INT64(0,legacy.state.fed_utc);
     TEST_ASSERT_EQUAL_STRING("due",legacy.status(c,at(100),s));
 }
+void fixed_interval_days_and_multi_meal() {
+    TEST_ASSERT_EQUAL(20270102, add_days(20261231, 2));
+    TEST_ASSERT_EQUAL(20280301, add_days(20280228, 2));
+    // Every 2 days fixed interval
+    Config c; c.low_alarm_enabled=false; c.accumulation=false; c.interval_days=2;
+    Feeding f; auto s=good(22);
+    f.tick(c,at(0),s); TEST_ASSERT_TRUE(f.state.due);
+    f.feed(c,at(0)); TEST_ASSERT_EQUAL(20260103, f.state.next_date);
+    f.tick(c,at(86400),s); TEST_ASSERT_FALSE(f.state.due);
+    f.tick(c,at(172800),s); TEST_ASSERT_TRUE(f.state.due);
+    // 3 meals per day within 07:00-21:00 -> 07:00 (420), 11:40 (700), 16:20 (980)
+    Config m; m.low_alarm_enabled=false; m.accumulation=false; m.interval_days=1; m.meals_per_day=3;
+    Feeding mf;
+    Time t1=at(0); t1.hour=7; t1.minute=0;
+    mf.tick(m,t1,s); TEST_ASSERT_EQUAL_STRING("due",mf.status(m,t1,s));
+    mf.feed(m,t1); TEST_ASSERT_EQUAL(1,mf.state.meals_fed);
+    TEST_ASSERT_EQUAL_STRING("waiting",mf.status(m,t1,s));
+    TEST_ASSERT_EQUAL(700,mf.nextMealMinute(m,t1));
+    Time t2=t1; t2.hour=11; t2.minute=39;
+    mf.tick(m,t2,s); TEST_ASSERT_EQUAL_STRING("waiting",mf.status(m,t2,s));
+    t2.minute=40;
+    mf.tick(m,t2,s); TEST_ASSERT_EQUAL_STRING("due",mf.status(m,t2,s));
+    mf.skip(m,t2); TEST_ASSERT_EQUAL(1,mf.state.meals_skipped);
+    TEST_ASSERT_EQUAL(980,mf.nextMealMinute(m,t2));
+    Time t3=t1; t3.hour=16; t3.minute=20;
+    mf.tick(m,t3,s); TEST_ASSERT_EQUAL_STRING("due",mf.status(m,t3,s));
+    mf.feed(m,t3); TEST_ASSERT_EQUAL_STRING("fed",mf.status(m,t3,s));
+    TEST_ASSERT_EQUAL(2,mf.state.meals_fed);
+    // Undo rolls back meal 3 only
+    TEST_ASSERT_TRUE(mf.undoToday(m,t3));
+    TEST_ASSERT_EQUAL(1,mf.state.meals_fed);
+    TEST_ASSERT_EQUAL(1,mf.state.meals_skipped);
+    TEST_ASSERT_EQUAL_STRING("due",mf.status(m,t3,s));
+    // Protocol validation
+    Config out; std::string err;
+    TEST_ASSERT_TRUE(parse_config("{\"feed_interval_days\":3,\"feed_meals_per_day\":2}",Config{},out,err));
+    TEST_ASSERT_EQUAL(3,out.interval_days); TEST_ASSERT_EQUAL(2,out.meals_per_day);
+    TEST_ASSERT_FALSE(parse_config("{\"feed_interval_days\":15}",Config{},out,err));
+    TEST_ASSERT_FALSE(parse_config("{\"feed_meals_per_day\":5}",Config{},out,err));
+}
 int main() {
     UNITY_BEGIN();
     RUN_TEST(cool_third_morning); RUN_TEST(warm_next_morning); RUN_TEST(skip_dates_and_auto_skip);
@@ -247,5 +287,6 @@ int main() {
     RUN_TEST(release_only_gestures_and_rollover); RUN_TEST(restart_year_and_clock_correction); RUN_TEST(config_constraints); RUN_TEST(legacy_migration_is_always_valid); RUN_TEST(probe_quality_cache_and_first_sample);
     RUN_TEST(config_protocol_is_atomic_and_replay_stable); RUN_TEST(active_alarm_pause_and_low_alarm);
     RUN_TEST(ota_trial_requires_stability_and_live_main_loop); RUN_TEST(remote_feed_and_same_day_undo);
+    RUN_TEST(fixed_interval_days_and_multi_meal);
     return UNITY_END();
 }

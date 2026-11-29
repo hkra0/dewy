@@ -8,6 +8,8 @@ struct FeedingState {
     float score=0;
     int next_date=0;
     bool prompting=false;
+    int meals_fed=0, meals_skipped=0, meals_target=1;
+    String next_meal_time;
 };
 void feeding_init();
 void feeding_update(const aqua::Sample& sample);

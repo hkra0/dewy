@@ -100,7 +100,7 @@ assert.match(element('dynamic-cards').innerHTML, /该喂食了[\s\S]*上次 昨�
     }, { temp_alarm_low: 10, temp_alarm_high: 30, feeding_mode: 'daily' }, 'tank 设置');
     assert.equal((html.match(/class="card full-width form-card"/g) || []).length, 2);
     assert.match(html, /水温报警[\s\S]*报警范围[\s\S]*value="10"[\s\S]*~[\s\S]*value="30"/);
-    assert.match(html, /喂食提醒[\s\S]*每天在提醒时段内提醒一次/);
+    assert.match(html, /喂食提醒[\s\S]*按固定天数在提醒时段内提醒/);
     assert.match(html, /data-show-if="\{&quot;feeding_mode&quot;:&quot;temperature_accumulation&quot;\}"/);
     assert.match(html, /<details class="form-advanced"><summary>高级<\/summary>[\s\S]*cfg-ns-feed_rate_1/);
     assert.equal((html.match(/id="node-config-status"/g) || []).length, 1);
@@ -278,5 +278,20 @@ assert.match(element('dynamic-cards').innerHTML, /该喂食了[\s\S]*上次 昨�
     context.fixture = { feeding_state: 'due', fed: 0 };
     vm.runInContext('renderDynamicCards(fixture, {})', context);
     assert.doesNotMatch(element('dynamic-cards').innerHTML, /id="feeding-card"/);
+
+    // 4. 多顿模式卡片副标题 + 条件预设排在提醒模式下方
+    context.fixture = { feeding_state: 'waiting', fed: 1, meals_fed: 1, meals_skipped: 0, meals_target: 3, next_meal_time: '14:00' };
+    vm.runInContext('renderDynamicCards(fixture, {})', context);
+    assert.match(element('dynamic-cards').innerHTML, /已喂 1\/3 顿 · 下顿 14:00/);
+
+    const condPresets = {
+        koi: { group: 'feeding', show_if: { feeding_mode: 'temperature_accumulation' }, values: { feeding_mode: 'temperature_accumulation' } },
+    };
+    const placed = vm.runInContext('renderNodeSettings', context)({
+        feeding_mode: { type: 'select', options: ['daily', 'temperature_accumulation'], group: 'feeding' },
+        feed_interval_days: { type: 'number', group: 'feeding', show_if: { feeding_mode: 'daily' } },
+    }, { feeding_mode: 'daily', feed_interval_days: 2 }, 'tank 设置', condPresets);
+    assert.ok(placed.indexOf('cfg-ns-feeding_mode') < placed.indexOf('data-preset-group="feeding"'));
+    assert.match(placed, /data-show-if="\{&quot;feeding_mode&quot;:&quot;temperature_accumulation&quot;\}"[\s\S]*data-preset-group="feeding"/);
 }
 console.log('PASS: boolean/select serialization, retained settings, bilingual status, metadata filtering, legacy card, presets, feeding click/undo');

@@ -14,10 +14,11 @@ static bool legacy_pending=false;
 static char pending_cmd[16]="";
 static void save_state() {
     auto& r=policy.state;
-    StaticJsonDocument<768> d;
+    StaticJsonDocument<1024> d;
     d["version"]=2; d["score"]=r.score; d["evaluated"]=r.evaluated;
     d["action_date"]=r.action_date; d["next_date"]=r.next_date;
     d["fed_utc"]=r.fed_utc; d["action"]=int(r.action); d["due"]=r.due;
+    d["meals_fed"]=r.meals_fed; d["meals_skipped"]=r.meals_skipped;
     d["legacy_pending"]=legacy_pending;
     d["has_before"]=policy.hasBefore;
     if(policy.hasBefore) {
@@ -26,6 +27,7 @@ static void save_state() {
         b["action_date"]=policy.before.action_date; b["next_date"]=policy.before.next_date;
         b["fed_utc"]=policy.before.fed_utc; b["action"]=int(policy.before.action);
         b["due"]=policy.before.due;
+        b["meals_fed"]=policy.before.meals_fed; b["meals_skipped"]=policy.before.meals_skipped;
     }
     String json; serializeJson(d,json);
     Preferences p; p.begin("feed_st",false); p.putString("v2",json); p.end();
@@ -34,13 +36,15 @@ static void save_state() {
 void feeding_init() {
     pinMode(TOUCH_PIN,INPUT);
     Preferences p; p.begin("feed_st",true); String json=p.getString("v2",""); p.end();
-    StaticJsonDocument<768> d;
+    StaticJsonDocument<1024> d;
     if(!deserializeJson(d,json) && d["version"]==2) {
         auto& r=policy.state;
         r.score=d["score"] | 0.f; r.evaluated=d["evaluated"] | 0;
         r.action_date=d["action_date"] | 0; r.next_date=d["next_date"] | 0;
         r.fed_utc=d["fed_utc"].as<int64_t>(); r.action=aqua::Action(d["action"] | 0);
         r.due=d["due"] | false; saved_score=r.score;
+        r.meals_fed=d["meals_fed"] | (r.action==aqua::Action::Fed ? 1 : 0);
+        r.meals_skipped=d["meals_skipped"] | (r.action==aqua::Action::Skipped ? 1 : 0);
         legacy_pending=d["legacy_pending"] | false;
         policy.hasBefore=d["has_before"] | false;
         if(policy.hasBefore && d["before"].is<JsonObject>()) {
@@ -50,6 +54,8 @@ void feeding_init() {
             policy.before.fed_utc=b["fed_utc"].as<int64_t>();
             policy.before.action=aqua::Action(b["action"] | 0);
             policy.before.due=b["due"] | false;
+            policy.before.meals_fed=b["meals_fed"] | 0;
+            policy.before.meals_skipped=b["meals_skipped"] | 0;
         } else {
             policy.hasBefore=false;
         }
@@ -87,12 +93,12 @@ void feeding_update(const aqua::Sample& s) {
     } else if(gesture==aqua::Touch::Long && policy.prompting(rtConfig,n,s)) {
         policy.skip(rtConfig,n);
     } else if(gesture==aqua::Touch::Short) {
-        if(policy.canFeed(rtConfig,n,s)) policy.feed(n);
+        if(policy.canFeed(rtConfig,n,s)) policy.feed(rtConfig,n);
         else led_trigger_temp_flash(s.value,s.valid);
     }
     if(pending_cmd[0]) {
         if(strcmp(pending_cmd,"feed")==0) {
-            if(policy.canFeed(rtConfig,n,s)) policy.feed(n);
+            if(policy.canFeed(rtConfig,n,s)) policy.feed(rtConfig,n);
         } else if(strcmp(pending_cmd,"skip")==0) {
             if(policy.prompting(rtConfig,n,s)) policy.skip(rtConfig,n);
         } else if(strcmp(pending_cmd,"undo")==0) {
@@ -104,7 +110,17 @@ void feeding_update(const aqua::Sample& s) {
     temperature_alarm_save();
     view.status=policy.status(rtConfig,n,s); view.score=policy.state.score;
     view.next_date=policy.state.next_date; view.prompting=policy.prompting(rtConfig,n,s);
-    view.is_fed=n.date && policy.state.action_date==n.date && policy.state.action==aqua::Action::Fed;
+    view.meals_target=rtConfig.effectiveMeals();
+    view.meals_fed=(n.date && policy.state.action_date==n.date) ? policy.state.meals_fed : 0;
+    view.meals_skipped=(n.date && policy.state.action_date==n.date) ? policy.state.meals_skipped : 0;
+    int nextMin=policy.nextMealMinute(rtConfig,n);
+    if(nextMin>=0) {
+        char buf[8]; snprintf(buf,sizeof(buf),"%02d:%02d",nextMin/60,nextMin%60);
+        view.next_meal_time=buf;
+    } else {
+        view.next_meal_time="";
+    }
+    view.is_fed=n.date && policy.state.action_date==n.date && (view.meals_fed>0 || policy.state.action==aqua::Action::Fed);
     view.fed_time="";
     if(policy.state.fed_utc) {
         time_t epoch=policy.state.fed_utc; tm t; localtime_r(&epoch,&t);

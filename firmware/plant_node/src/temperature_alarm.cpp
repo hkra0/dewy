@@ -10,7 +10,7 @@ aqua::Time local_time_now() {
     if(epoch<1704067200) return n;
     n.utc=epoch;
     tm t; localtime_r(&epoch,&t);
-    n.date=(t.tm_year+1900)*10000+(t.tm_mon+1)*100+t.tm_mday; n.hour=t.tm_hour;
+    n.date=(t.tm_year+1900)*10000+(t.tm_mon+1)*100+t.tm_mday; n.hour=t.tm_hour; n.minute=t.tm_min;
     t.tm_mday++; t.tm_hour=12; mktime(&t);
     n.tomorrow=(t.tm_year+1900)*10000+(t.tm_mon+1)*100+t.tm_mday;
     return n;

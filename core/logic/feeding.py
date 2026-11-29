@@ -33,12 +33,25 @@ def has_feeding_control(node_id):
     return "feeding_state" in latest or "fed" in latest
 
 
-def _matches_action(snapshot, action):
+def _matches_action(snapshot, action, prev_snapshot=None):
+    prev = prev_snapshot or {}
     status = snapshot.get("feeding_state")
     if action == "feed":
-        return status == "fed" or (status is None and snapshot.get("fed") == 1)
+        return (
+            status == "fed"
+            or (snapshot.get("meals_fed", 0) or 0) > (prev.get("meals_fed", 0) or 0)
+            or (status is None and snapshot.get("fed") == 1)
+        )
     if action == "skip":
-        return status == "skipped" or (status is None and snapshot.get("skipped") == 1)
+        return (
+            status == "skipped"
+            or (snapshot.get("meals_skipped", 0) or 0) > (prev.get("meals_skipped", 0) or 0)
+            or (status is None and snapshot.get("skipped") == 1)
+        )
+    prev_done = (prev.get("meals_fed", 0) or 0) + (prev.get("meals_skipped", 0) or 0)
+    cur_done = (snapshot.get("meals_fed", 0) or 0) + (snapshot.get("meals_skipped", 0) or 0)
+    if prev_done > 0 and cur_done < prev_done:
+        return True
     return status not in ("fed", "skipped") and snapshot.get("fed", 0) == 0 and snapshot.get("skipped", 0) == 0
 
 
@@ -90,11 +103,12 @@ def send_feeding_action(node_id, action, wait_timeout=DEFAULT_WAIT_TIMEOUT):
     client.publish(topic, json.dumps({"action": action}), retain=False)
     logger.info("📤 已发送喂食指令到 %s: %s", topic, action)
 
+    prev_snapshot = dict(snapshot)
     confirmed = False
     deadline = time.monotonic() + max(0.0, float(wait_timeout))
     while True:
         cur = node_snapshot(info)
-        if (info.get("received_at") or 0) > prev_received and _matches_action(cur, action):
+        if (info.get("received_at") or 0) > prev_received and _matches_action(cur, action, prev_snapshot):
             confirmed = True
             snapshot = cur
             break
@@ -103,7 +117,7 @@ def send_feeding_action(node_id, action, wait_timeout=DEFAULT_WAIT_TIMEOUT):
             break
         time.sleep(0.05)
 
-    if action == "undo" and confirmed:
+    if action == "undo" and confirmed and snapshot.get("fed", 0) == 0 and snapshot.get("skipped", 0) == 0:
         try:
             db.clear_today_feeding_metrics(node_id)
         except Exception:

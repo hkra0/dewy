@@ -2,6 +2,7 @@
 SNAPSHOT_METADATA = frozenset({
     "data_version", "water_temp_valid", "water_temp_age", "feeding_state",
     "next_prompt_date", "alarms", "time_valid", "fed_time", "received_at", "stale",
+    "meals_fed", "meals_skipped", "meals_target", "next_meal_time",
 })
 METRIC_METADATA = {
     "fed": {"aggregation": "latest"},

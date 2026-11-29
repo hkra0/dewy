@@ -147,6 +147,8 @@ bool network_publish_data(const SensorReadings& s,const FeedingState& f) {
     doc["fed"]=f.is_fed ? 1 : 0;
     if(f.fed_time.length()) doc["fed_time"]=f.fed_time; else doc["fed_time"]=nullptr;
     doc["feeding_state"]=f.status; doc["feeding_score"]=f.score;
+    doc["meals_fed"]=f.meals_fed; doc["meals_skipped"]=f.meals_skipped; doc["meals_target"]=f.meals_target;
+    if(f.next_meal_time.length()) doc["next_meal_time"]=f.next_meal_time; else doc["next_meal_time"]=nullptr;
     if(f.next_date) doc["next_prompt_date"]=f.next_date; else doc["next_prompt_date"]=nullptr;
     doc["time_valid"]=bool(local_time_now().date);
     auto alarms=doc.createNestedArray("alarms");
