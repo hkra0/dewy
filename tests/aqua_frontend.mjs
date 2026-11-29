@@ -279,10 +279,11 @@ assert.match(element('dynamic-cards').innerHTML, /该喂食了[\s\S]*上次 昨�
     vm.runInContext('renderDynamicCards(fixture, {})', context);
     assert.doesNotMatch(element('dynamic-cards').innerHTML, /id="feeding-card"/);
 
-    // 4. 多顿模式卡片副标题 + 条件预设排在提醒模式下方
+    // 4. 多顿模式卡片副标题 + 不应把 meals_* 渲染成额外指标卡片 + 条件预设排在提醒模式下方
     context.fixture = { feeding_state: 'waiting', fed: 1, meals_fed: 1, meals_skipped: 0, meals_target: 3, next_meal_time: '14:00' };
     vm.runInContext('renderDynamicCards(fixture, {})', context);
     assert.match(element('dynamic-cards').innerHTML, /已喂 1\/3 顿 · 下顿 14:00/);
+    assert.doesNotMatch(element('dynamic-cards').innerHTML, /meals fed|meals skipped|meals target/);
 
     const condPresets = {
         koi: { group: 'feeding', show_if: { feeding_mode: 'temperature_accumulation' }, values: { feeding_mode: 'temperature_accumulation' } },
