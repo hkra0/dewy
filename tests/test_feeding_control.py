@@ -138,9 +138,32 @@ class FeedingControlTest(unittest.TestCase):
         self.assertEqual(dict(today_vals), {"fed": 0.0, "skipped": 0.0})
         self.assertEqual(past_vals, [("fed", 1.0)])
 
+    def test_skip_command_publishes_and_confirms(self):
+        now = time.time()
+        update_node_snapshot(
+            "aqua",
+            {"data_version": 2, "water_temp": 22.0, "water_temp_valid": True, "feeding_state": "due", "fed": 0},
+            received_at=now,
+        )
+
+        def fake_publish(topic, payload, retain=False):
+            self.assertEqual(topic, "device/aqua/config/feeding/set")
+            self.assertFalse(retain)
+            self.assertEqual(json.loads(payload), {"action": "skip"})
+            update_node_snapshot(
+                "aqua",
+                {"data_version": 2, "water_temp": 22.0, "water_temp_valid": True, "feeding_state": "skipped", "fed": 0},
+                received_at=now + 1,
+            )
+
+        self.mqtt_client.publish.side_effect = fake_publish
+        res = feeding.send_feeding_action("aqua", "skip", wait_timeout=0.5)
+        self.assertTrue(res["confirmed"])
+        self.assertEqual(res["snapshot"]["feeding_state"], "skipped")
+
     def test_validation_and_state_guards(self):
         with self.assertRaises(ValueError):
-            feeding.send_feeding_action("aqua", "skip", wait_timeout=0)
+            feeding.send_feeding_action("aqua", "invalid", wait_timeout=0)
         with self.assertRaises(KeyError):
             feeding.send_feeding_action("main", "feed", wait_timeout=0)
 
@@ -154,15 +177,19 @@ class FeedingControlTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             feeding.send_feeding_action("aqua", "feed", wait_timeout=0)
 
-        # Already fed -> feed rejected, undo allowed
+        # Already fed -> feed & skip rejected
         update_node_snapshot("aqua", {"data_version": 2, "feeding_state": "fed", "fed": 1}, received_at=time.time())
         with self.assertRaises(RuntimeError):
             feeding.send_feeding_action("aqua", "feed", wait_timeout=0)
+        with self.assertRaises(RuntimeError):
+            feeding.send_feeding_action("aqua", "skip", wait_timeout=0)
 
-        # Waiting -> undo rejected
+        # Waiting -> undo & skip rejected
         update_node_snapshot("aqua", {"data_version": 2, "feeding_state": "waiting", "fed": 0}, received_at=time.time())
         with self.assertRaises(RuntimeError):
             feeding.send_feeding_action("aqua", "undo", wait_timeout=0)
+        with self.assertRaises(RuntimeError):
+            feeding.send_feeding_action("aqua", "skip", wait_timeout=0)
 
 
 if __name__ == "__main__":

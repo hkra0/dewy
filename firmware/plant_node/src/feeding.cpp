@@ -93,6 +93,8 @@ void feeding_update(const aqua::Sample& s) {
     if(pending_cmd[0]) {
         if(strcmp(pending_cmd,"feed")==0) {
             if(policy.canFeed(rtConfig,n,s)) policy.feed(n);
+        } else if(strcmp(pending_cmd,"skip")==0) {
+            if(policy.prompting(rtConfig,n,s)) policy.skip(rtConfig,n);
         } else if(strcmp(pending_cmd,"undo")==0) {
             if(policy.undoToday(rtConfig,n)) policy.tick(rtConfig,n,s);
         }

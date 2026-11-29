@@ -20,7 +20,7 @@ import {
     parseURLAndNavigate,
     initHistoryNav,
 } from './js/navigation.js';
-import { triggerWatering, toggleLight, toggleSoilView, toggleFeeding } from './js/dashboard.js';
+import { triggerWatering, toggleLight, toggleSoilView, toggleFeeding, initFeedingCardControls } from './js/dashboard.js';
 import { fetchHDImage, closeHD, initModalDismiss } from './js/camera.js';
 import { initKeyboardActivation } from './js/ui.js';
 import { toggleLightMode, toggleSettingsGroup, retakeTodayPhoto, togglePumpEmergencyStop } from './js/settings.js';
@@ -135,6 +135,7 @@ function enterApp() {
 
     initHistoryNav();
     initKeyboardActivation();
+    initFeedingCardControls();
     initModalDismiss();
     initExportModalDismiss();
     fetchAllData(true);

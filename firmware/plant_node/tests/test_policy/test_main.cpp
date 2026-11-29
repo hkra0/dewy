@@ -94,8 +94,14 @@ void release_only_gestures_and_rollover() {
     TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(true,start+60,true));
     TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(false,start+2000,false));
     TEST_ASSERT_EQUAL(Touch::Acknowledge,t.update(false,start+2060,false));
-    t.update(true,3000,false); t.update(true,3060,false); t.update(false,5000,false);
-    TEST_ASSERT_EQUAL(Touch::Long,t.update(false,5060,false));
+    // Long press fires as soon as held >= 1500 ms (before release), and release emits nothing.
+    TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(true,3000,false));
+    TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(true,3060,false));
+    TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(true,4559,false));
+    TEST_ASSERT_EQUAL(Touch::Long,t.update(true,4560,false));
+    TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(true,5000,false));
+    TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(false,5000,false));
+    TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(false,5060,false));
     t.update(true,6000,false); t.update(true,6060,false); t.update(false,6200,false);
     TEST_ASSERT_EQUAL(Touch::Short,t.update(false,6260,false));
 }

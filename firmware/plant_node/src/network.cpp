@@ -55,7 +55,7 @@ static void callback(char* topic,byte* payload,unsigned length) {
         StaticJsonDocument<128> doc;
         if(!deserializeJson(doc,payload,length)) {
             const char* act=doc["action"] | "";
-            if(strcmp(act,"feed")==0 || strcmp(act,"undo")==0) {
+            if(strcmp(act,"feed")==0 || strcmp(act,"skip")==0 || strcmp(act,"undo")==0) {
                 char cmd[16]{}; strncpy(cmd,act,sizeof(cmd)-1);
                 xQueueOverwrite(feedingIn,cmd);
             }

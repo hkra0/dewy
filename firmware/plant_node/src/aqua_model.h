@@ -272,20 +272,26 @@ public:
         return prompting(c,n,s) ? "due" : "waiting";
     }
 };
-// Debounced press/release recogniser. Alarm capture belongs to the whole gesture.
+// Debounced gesture recogniser: Long fires immediately once held >= 1500 ms (before release);
+// Short and Acknowledge fire on release. Alarm capture belongs to the whole gesture.
 class Touch {
-    bool raw=false, stable=false, alarmGesture=false;
+    bool raw=false, stable=false, alarmGesture=false, longFired=false;
     uint32_t changed=0, pressed=0;
 public:
     enum Gesture { NoGesture, Short, Long, Acknowledge };
     Gesture update(bool high,uint32_t ms,bool alarmShowing) {
         if(high!=raw) { raw=high; changed=ms; }
         if(stable && alarmShowing) alarmGesture=true;
+        if(stable && !alarmGesture && !longFired && uint32_t(ms-pressed)>=1500) {
+            longFired=true;
+            return Long;
+        }
         if(raw==stable || uint32_t(ms-changed)<50) return NoGesture;
         stable=raw;
-        if(stable) { pressed=ms; alarmGesture=alarmShowing; return NoGesture; }
+        if(stable) { pressed=ms; alarmGesture=alarmShowing; longFired=false; return NoGesture; }
+        if(longFired) { longFired=false; return NoGesture; }
         if(alarmGesture) return Acknowledge;
-        return uint32_t(ms-pressed)>=1500 ? Long : Short;
+        return Short;
     }
 };
 } // namespace aqua

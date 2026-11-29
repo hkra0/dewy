@@ -183,14 +183,15 @@ export function renderDynamicCards(nodeData, globalData) {
         const action = (status === 'due' || status === 'waiting')
             ? 'feed'
             : ((status === 'fed' || status === 'skipped') ? 'undo' : null);
+        const canSkip = status === 'due';
         const interactive = canControl && !!action;
-        const hint = interactive
-            ? `<div class="card-hint">${escapeHtml(t(action === 'feed' ? 'feeding_tap_record' : 'feeding_tap_undo'))}</div>`
-            : '';
+        const hintKey = canSkip
+            ? 'feeding_tap_or_skip'
+            : (action === 'feed' ? 'feeding_tap_record' : 'feeding_tap_undo');
         const cardAttrs = interactive
-            ? `class="card card-interactive" id="feeding-card" role="button" tabindex="0" data-feeding-action="${action}" data-feeding-status="${escapeHtml(status)}" onclick="toggleFeeding()"`
+            ? `class="card card-interactive" id="feeding-card" role="button" tabindex="0" title="${escapeHtml(t(hintKey))}" data-feeding-action="${action}" data-feeding-status="${escapeHtml(status)}" data-feeding-can-skip="${canSkip ? '1' : '0'}" onclick="toggleFeeding()"`
             : `class="card"`;
-        html += `<div ${cardAttrs}><div class="card-title">${escapeHtml(metricLabel('fed'))}</div><div class="card-value" style="color: ${color};">${escapeHtml(t('feeding_' + status))}</div>${subtitle}${hint}</div>`;
+        html += `<div ${cardAttrs}><div class="card-title">${escapeHtml(metricLabel('fed'))}</div><div class="card-value" style="color: ${color};">${escapeHtml(t('feeding_' + status))}</div>${subtitle}</div>`;
     } else if (nodeData.fed !== undefined) {
         const isFed = nodeData.fed >= 1;
         const isSkipped = nodeData.skipped >= 1;
@@ -377,14 +378,95 @@ export async function toggleLight() {
     setTimeout(() => { lightToggleInProgress = false; }, 1000);
 }
 
-export async function toggleFeeding() {
+const FEEDING_LONG_PRESS_MS = 600;
+const FEEDING_MOVE_CANCEL_PX = 12;
+
+let _feedHoldTimer = null;
+let _feedHoldVisualTimer = null;
+let _feedHoldCard = null;
+let _feedStartX = 0;
+let _feedStartY = 0;
+let _feedSuppressClick = false;
+let _feedLastPointerType = 'mouse';
+let _feedControlsBound = false;
+
+function cancelFeedHold() {
+    if (_feedHoldTimer) { clearTimeout(_feedHoldTimer); _feedHoldTimer = null; }
+    if (_feedHoldVisualTimer) { clearTimeout(_feedHoldVisualTimer); _feedHoldVisualTimer = null; }
+    if (_feedHoldCard) { _feedHoldCard.classList.remove('is-holding'); _feedHoldCard = null; }
+}
+
+/** 喂食卡片的长按与右键委托：
+ *  - 手机/电脑左键长按（600ms）或电脑右键 → 仅在"该喂食了"时跳过今日提醒（与 ESP32 节点一致）
+ *  - 拦截 contextmenu 与 selectstart，避免长按选中文字或弹出浏览器菜单 */
+export function initFeedingCardControls() {
+    if (_feedControlsBound) return;
+    _feedControlsBound = true;
+
+    document.addEventListener('pointerdown', (e) => {
+        _feedLastPointerType = e.pointerType || 'mouse';
+        if (e.button !== 0) return;
+        const card = e.target?.closest?.('#feeding-card');
+        if (!card || card.dataset?.feedingCanSkip !== '1') return;
+
+        cancelFeedHold();
+        _feedHoldCard = card;
+        _feedStartX = e.clientX;
+        _feedStartY = e.clientY;
+        _feedHoldVisualTimer = setTimeout(() => {
+            _feedHoldCard?.classList.add('is-holding');
+        }, 120);
+        _feedHoldTimer = setTimeout(() => {
+            _feedHoldTimer = null;
+            if (_feedHoldVisualTimer) { clearTimeout(_feedHoldVisualTimer); _feedHoldVisualTimer = null; }
+            if (_feedHoldCard) { _feedHoldCard.classList.remove('is-holding'); _feedHoldCard = null; }
+            _feedSuppressClick = true;
+            setTimeout(() => { _feedSuppressClick = false; }, 800);
+            if (typeof navigator !== 'undefined' && navigator.vibrate) navigator.vibrate(25);
+            toggleFeeding('skip');
+        }, FEEDING_LONG_PRESS_MS);
+    });
+
+    document.addEventListener('pointermove', (e) => {
+        if (!_feedHoldTimer) return;
+        if (Math.hypot(e.clientX - _feedStartX, e.clientY - _feedStartY) > FEEDING_MOVE_CANCEL_PX) {
+            cancelFeedHold();
+        }
+    });
+
+    document.addEventListener('pointerup', cancelFeedHold);
+    document.addEventListener('pointercancel', cancelFeedHold);
+
+    document.addEventListener('contextmenu', (e) => {
+        const card = e.target?.closest?.('#feeding-card');
+        if (!card) return;
+        e.preventDefault();
+        // 移动端长按也会触发 contextmenu；仅鼠标右键在此直接跳过，触摸由长按计时器处理
+        const pt = e.pointerType || _feedLastPointerType;
+        if (pt === 'mouse' && card.dataset?.feedingCanSkip === '1') {
+            cancelFeedHold();
+            toggleFeeding('skip');
+        }
+    });
+
+    document.addEventListener('selectstart', (e) => {
+        if (e.target?.closest?.('#feeding-card')) e.preventDefault();
+    });
+}
+
+export async function toggleFeeding(explicitAction) {
+    if (!explicitAction && _feedSuppressClick) {
+        _feedSuppressClick = false;
+        return;
+    }
     if (feedingActionInProgress) return;
     if (!getWaterKey()) return;
     const card = document.getElementById('feeding-card');
     if (!card) return;
-    const action = card.dataset?.feedingAction;
+    const action = explicitAction || card.dataset?.feedingAction;
     const prevStatus = card.dataset?.feedingStatus;
-    if (action !== 'feed' && action !== 'undo') return;
+    if (action !== 'feed' && action !== 'skip' && action !== 'undo') return;
+    if (action === 'skip' && card.dataset?.feedingCanSkip !== '1') return;
 
     feedingActionInProgress = true;
     card.classList.add('is-busy');
@@ -402,7 +484,9 @@ export async function toggleFeeding() {
         if (body.confirmed) {
             const msgKey = action === 'feed'
                 ? 'feeding_recorded'
-                : (prevStatus === 'skipped' ? 'feeding_skip_undone' : 'feeding_undone');
+                : (action === 'skip'
+                    ? 'feeding_skipped_ok'
+                    : (prevStatus === 'skipped' ? 'feeding_skip_undone' : 'feeding_undone'));
             showToast(t(msgKey), 'success');
             if (body.snapshot && state.currentDevice === nodeId) {
                 const nextNode = { ...(_lastNodeData || {}), ...body.snapshot };

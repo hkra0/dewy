@@ -183,15 +183,17 @@ assert.match(element('dynamic-cards').innerHTML, /该喂食了[\s\S]*上次 昨�
     context.showToast = (msg, type) => toasts.push({ msg, type });
     context.setTimeout = (fn) => fn();
 
-    // 1. 该喂食了 -> 可点击记录
+    // 1. 该喂食了 -> 可点击记录，也可长按/右键跳过（仅悬停 title 提示，不占卡片内行数）
     context.fixture = { feeding_state: 'due', fed: 0, feeding_score: 100, feeding_threshold: 100 };
     vm.runInContext('renderDynamicCards(fixture, {})', context);
     let html = element('dynamic-cards').innerHTML;
     assert.match(html, /id="feeding-card"/);
     assert.match(html, /data-feeding-action="feed"/);
-    assert.match(html, /点击记录喂食/);
+    assert.match(html, /data-feeding-can-skip="1"/);
+    assert.match(html, /title="点击记录 · 长按\/右键跳过"/);
+    assert.doesNotMatch(html, /card-hint/);
 
-    element('feeding-card').dataset = { feedingAction: 'feed', feedingStatus: 'due' };
+    element('feeding-card').dataset = { feedingAction: 'feed', feedingStatus: 'due', feedingCanSkip: '1' };
     context.apiWaterPost = async (path, body) => {
         lastReq = { path, body };
         return {
@@ -211,16 +213,44 @@ assert.match(element('dynamic-cards').innerHTML, /该喂食了[\s\S]*上次 昨�
     html = element('dynamic-cards').innerHTML;
     assert.match(html, />已喂食</);
     assert.match(html, /data-feeding-action="undo"/);
-    assert.match(html, /点击撤销/);
+    assert.match(html, /title="点击撤销"/);
+
+    // 1b. 该喂食了 -> 长按/右键触发跳过
+    context.fixture = { feeding_state: 'due', fed: 0, feeding_score: 100, feeding_threshold: 100 };
+    vm.runInContext('renderDynamicCards(fixture, {})', context);
+    element('feeding-card').dataset = { feedingAction: 'feed', feedingStatus: 'due', feedingCanSkip: '1' };
+    context.apiWaterPost = async (path, body) => {
+        lastReq = { path, body };
+        return {
+            ok: true,
+            json: async () => ({
+                status: 'success',
+                confirmed: true,
+                snapshot: { feeding_state: 'skipped', fed: 0, skipped: 1, feeding_score: 100 },
+            }),
+        };
+    };
+    await vm.runInContext("toggleFeeding('skip')", context);
+    assert.equal(lastReq.path, '/api/feeding');
+    assert.equal(lastReq.body.node_id, 'tank');
+    assert.equal(lastReq.body.action, 'skip');
+    assert.equal(toasts.at(-1).msg, '已跳过今日喂食');
+
+    // 1c. 暂不用喂 -> 只可记录喂食，不可跳过
+    context.fixture = { feeding_state: 'waiting', fed: 0, feeding_score: 50, feeding_threshold: 100 };
+    vm.runInContext('renderDynamicCards(fixture, {})', context);
+    html = element('dynamic-cards').innerHTML;
+    assert.match(html, /data-feeding-can-skip="0"/);
+    assert.match(html, /title="点击记录喂食"/);
 
     // 2. 已跳过 -> 点击撤销
     context.fixture = { feeding_state: 'skipped', fed: 0, skipped: 1, feeding_score: 100, feeding_threshold: 100 };
     vm.runInContext('renderDynamicCards(fixture, {})', context);
     html = element('dynamic-cards').innerHTML;
     assert.match(html, /data-feeding-action="undo"/);
-    assert.match(html, /点击撤销/);
+    assert.match(html, /title="点击撤销"/);
 
-    element('feeding-card').dataset = { feedingAction: 'undo', feedingStatus: 'skipped' };
+    element('feeding-card').dataset = { feedingAction: 'undo', feedingStatus: 'skipped', feedingCanSkip: '0' };
     context.apiWaterPost = async (path, body) => {
         lastReq = { path, body };
         return {

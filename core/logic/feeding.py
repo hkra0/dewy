@@ -16,7 +16,7 @@ from core.mqtt_handler import node_snapshot
 
 logger = logging.getLogger(__name__)
 
-VALID_ACTIONS = ("feed", "undo")
+VALID_ACTIONS = ("feed", "skip", "undo")
 _BLOCKED_FEED_STATES = ("cold_pause", "hot_pause", "probe_fault", "time_pending")
 DEFAULT_WAIT_TIMEOUT = 2.0
 
@@ -37,11 +37,13 @@ def _matches_action(snapshot, action):
     status = snapshot.get("feeding_state")
     if action == "feed":
         return status == "fed" or (status is None and snapshot.get("fed") == 1)
+    if action == "skip":
+        return status == "skipped" or (status is None and snapshot.get("skipped") == 1)
     return status not in ("fed", "skipped") and snapshot.get("fed", 0) == 0 and snapshot.get("skipped", 0) == 0
 
 
 def send_feeding_action(node_id, action, wait_timeout=DEFAULT_WAIT_TIMEOUT):
-    """向指定节点发送 feed / undo 指令，并短时等待设备回报确认。
+    """向指定节点发送 feed / skip / undo 指令，并短时等待设备回报确认。
 
     Raises:
         ValueError: 非法 action
@@ -71,6 +73,9 @@ def send_feeding_action(node_id, action, wait_timeout=DEFAULT_WAIT_TIMEOUT):
             raise RuntimeError(f"Feeding blocked: {status}")
         if status in ("fed", "skipped") or (status is None and (snapshot.get("fed") == 1 or snapshot.get("skipped") == 1)):
             raise RuntimeError("Already recorded today")
+    elif action == "skip":
+        if status != "due":
+            raise RuntimeError("Skip only allowed when feeding is due")
     elif action == "undo":
         if status is not None:
             if status not in ("fed", "skipped"):
