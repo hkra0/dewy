@@ -18,11 +18,13 @@ from datetime import date, datetime, timedelta
 
 import core.state as state
 import core.config as config
+from core.logfold import log_failure, log_recovery
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_ON_MINUTES = 7 * 60 + 30    # 推算失败时的兜底：07:30
 DEFAULT_OFF_MINUTES = 21 * 60 + 30  # 兜底：21:30
+LIGHT_ACK_TIMEOUT_SEC = 15          # 下发指令/查询后超过该秒数未收到回报，判为离线
 
 
 def compute_next_boundary(now, on_minutes, off_minutes):
@@ -79,7 +81,69 @@ def light_state(node_id):
         "manual_override": False,
         "manual_override_until": None,
         "ignore_feedback_until": 0,
+        "last_feedback_at": None,
+        "pending_since": None,
     })
+
+
+def mark_light_command_sent(node_id, now_ts=None):
+    """记录一次已下发的灯控指令或状态查询，用于超时判离线。
+
+    只在 pending_since 为空时落时间戳：后续重试探测不能把起点往后推，
+    否则持续无响应的插座会被不断续期而永远不触发超时。
+    """
+    ls = light_state(node_id)
+    if ls.get("pending_since") is None:
+        ls["pending_since"] = time.time() if now_ts is None else now_ts
+
+
+def record_light_feedback(node_id, status, now_ts=None):
+    """记录插座的真实状态回报，刷新在线时间并在非忽略窗口内更新开关态。"""
+    ls = light_state(node_id)
+    ts = time.time() if now_ts is None else now_ts
+    ls["last_feedback_at"] = ts
+    ls["pending_since"] = None
+    log_recovery(logger, f"light:offline:{node_id}", "✅ 节点 %s 补光灯插座已恢复在线", node_id)
+    if status and ts > ls.get("ignore_feedback_until", 0):
+        ls["status"] = status
+
+
+def light_health(node_id, now_ts=None):
+    """返回该节点补光灯插座的在线健康状态。
+
+    online 取值：
+      - False: 发出指令或查询超过 LIGHT_ACK_TIMEOUT_SEC 仍未收到回报
+      - True:  已收到过回报，且当前无超时未响应的指令
+      - None:  服务刚启动尚未完成首次探测
+    """
+    ls = light_state(node_id)
+    ts = time.time() if now_ts is None else now_ts
+    pending_since = ls.get("pending_since")
+    last_feedback_at = ls.get("last_feedback_at")
+    if pending_since is not None and (ts - pending_since) >= LIGHT_ACK_TIMEOUT_SEC:
+        online = False
+    elif last_feedback_at is not None:
+        online = True
+    else:
+        online = None
+    return {
+        "online": online,
+        "last_feedback_at": last_feedback_at,
+    }
+
+
+def query_light(node_id):
+    """主动向插座发一次只读状态查询（不改变开关态），用于保活与离线恢复探测。"""
+    cfg = light_config(node_id)
+    if cfg is None or not state.global_mqtt_client:
+        return False
+    actuator = state.hardware_manager.actuators.get(node_id, {}).get(cfg.get("actuator_id", "light"))
+    if actuator is None or not hasattr(actuator, "query"):
+        return False
+    ok = bool(actuator.query(state.global_mqtt_client))
+    if ok:
+        mark_light_command_sent(node_id)
+    return ok
 
 
 def capture_light_node():
@@ -193,10 +257,13 @@ def set_light(node_id, on, retain=True):
     cfg = light_config(node_id)
     if cfg is None:
         return False
-    return state.hardware_manager.trigger_actuator(
+    ok = state.hardware_manager.trigger_actuator(
         node_id, cfg.get("actuator_id", "light"),
         mqtt_client=state.global_mqtt_client, state=on, retain=retain
     )
+    if ok:
+        mark_light_command_sent(node_id)
+    return ok
 
 
 def fill_light_for_capture(duration):
@@ -256,7 +323,14 @@ def apply_light_schedule(now, force_republish=True):
 
 
 def _apply_node_schedule(node_id, now, force_republish=True):
+    is_offline = light_health(node_id)["online"] is False
+    if is_offline:
+        log_failure(logger, f"light:offline:{node_id}", "⚠️ 节点 %s 补光灯插座无响应（可能已离线）", node_id)
+
     if not light_config(node_id).get("enabled", True):
+        # 定时关闭时仍按保活周期或离线重试探测在线状态，但不改变开关状态
+        if force_republish or is_offline:
+            query_light(node_id)
         return
 
     on_time, off_time = get_effective_light_times(node_id)
@@ -268,6 +342,7 @@ def _apply_node_schedule(node_id, now, force_republish=True):
         is_light_time = time_val >= on_time or time_val < off_time
 
     ls = light_state(node_id)
+    sent = False
     if ls["manual_override"]:
         if ls["manual_override_until"] and now >= ls["manual_override_until"]:
             # 覆盖到期，交还给定时控制
@@ -278,9 +353,11 @@ def _apply_node_schedule(node_id, now, force_republish=True):
             desired = "ON" if is_light_time else "OFF"
             set_light(node_id, desired == "ON")
             ls["status"] = desired
+            sent = True
         elif force_republish:
             # 覆盖期内：周期性重发以维持用户选定的状态
             set_light(node_id, ls["status"] == "ON")
+            sent = True
 
     if not ls["manual_override"]:
         desired = "ON" if is_light_time else "OFF"
@@ -292,3 +369,9 @@ def _apply_node_schedule(node_id, now, force_republish=True):
 
         if changed or force_republish:
             set_light(node_id, desired == "ON")
+            sent = True
+
+    # 离线状态每分钟补发一次只读查询，避免偶发单次丢包误报一整轮 10 分钟，
+    # 也能在用户拔插恢复后 1 分钟内消除离线提示。
+    if is_offline and not sent:
+        query_light(node_id)

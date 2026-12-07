@@ -27,7 +27,8 @@ _spec.loader.exec_module(real_config)
 
 def fresh_state():
     return {"status": "--", "manual_override": False,
-            "manual_override_until": None, "ignore_feedback_until": 0}
+            "manual_override_until": None, "ignore_feedback_until": 0,
+            "last_feedback_at": None, "pending_since": None}
 
 
 class MergeLightDefaultsTest(unittest.TestCase):
@@ -230,6 +231,80 @@ class SunTimesCalculationTest(unittest.TestCase):
             on_m, off_m = light.get_effective_light_times("main")
         self.assertEqual((on_m, off_m), (450, 1098))
         config.global_config = {}
+
+
+class LightOfflineDetectionTest(unittest.TestCase):
+    """补光灯插座离线判定、恢复与静默探测。"""
+
+    def setUp(self):
+        self.main_relay = MagicMock()
+        self.main_relay.topic = "main_t"
+        self.main_relay.query.return_value = True
+        self.main_relay.parse_feedback.side_effect = (
+            lambda info: "ON" if "n1" in info else ("OFF" if "f1" in info else None)
+        )
+        hm = MagicMock()
+        hm.actuators = {"main": {"light": self.main_relay}}
+        hm.trigger_actuator.return_value = True
+        state.hardware_manager = hm
+        state.global_mqtt_client = MagicMock()
+        state.lights = {}
+        config.global_config = {"auto_light": {
+            "main": {"enabled": True, "mode": "fixed", "on_time": "07:00", "off_time": "21:00", "actuator_id": "light"},
+        }}
+        patcher = patch("core.logic.maintenance.topics", return_value=[])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def tearDown(self):
+        config.global_config = {}
+
+    def test_unknown_before_first_probe_then_offline_after_timeout(self):
+        self.assertIsNone(light.light_health("main", now_ts=1000.0)["online"])
+
+        light.mark_light_command_sent("main", now_ts=1000.0)
+        # 宽限期内不误报离线
+        self.assertIsNone(light.light_health("main", now_ts=1010.0)["online"])
+        # 超过超时阈值判离线
+        health = light.light_health("main", now_ts=1000.0 + light.LIGHT_ACK_TIMEOUT_SEC)
+        self.assertFalse(health["online"])
+        self.assertIsNone(health["last_feedback_at"])
+
+    def test_repeated_probes_do_not_reset_pending_since(self):
+        light.mark_light_command_sent("main", now_ts=1000.0)
+        light.mark_light_command_sent("main", now_ts=1012.0)
+        self.assertFalse(light.light_health("main", now_ts=1016.0)["online"])
+
+    def test_feedback_recovers_online_and_records_timestamp(self):
+        light.mark_light_command_sent("main", now_ts=1000.0)
+        self.assertFalse(light.light_health("main", now_ts=1020.0)["online"])
+
+        light.record_light_feedback("main", "OFF", now_ts=1025.0)
+        health = light.light_health("main", now_ts=1030.0)
+        self.assertTrue(health["online"])
+        self.assertEqual(health["last_feedback_at"], 1025.0)
+        self.assertEqual(state.lights["main"]["status"], "OFF")
+
+    def test_feedback_during_ignore_window_still_marks_online(self):
+        light.light_state("main")["ignore_feedback_until"] = 2000.0
+        light.mark_light_command_sent("main", now_ts=1000.0)
+
+        light.record_light_feedback("main", "ON", now_ts=1020.0)
+        self.assertTrue(light.light_health("main", now_ts=1025.0)["online"])
+        self.assertEqual(state.lights["main"]["status"], "--")
+
+    def test_offline_node_is_probed_every_minute_when_no_command_sent(self):
+        light.light_state("main").update(status="OFF", pending_since=1000.0)
+        with patch("core.logic.light.time.time", return_value=1020.0):
+            light.apply_light_schedule(datetime(2026, 10, 26, 22, 0), force_republish=False)
+        self.main_relay.query.assert_called_once_with(state.global_mqtt_client)
+        state.hardware_manager.trigger_actuator.assert_not_called()
+
+    def test_disabled_schedule_still_probes_online_on_republish(self):
+        config.global_config["auto_light"]["main"]["enabled"] = False
+        light.apply_light_schedule(datetime(2026, 10, 26, 12, 0), force_republish=True)
+        self.main_relay.query.assert_called_once_with(state.global_mqtt_client)
+        state.hardware_manager.trigger_actuator.assert_not_called()
 
 
 if __name__ == "__main__":

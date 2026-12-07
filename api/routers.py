@@ -26,6 +26,7 @@ from core.logic import (
     capture_light_node,
     light_nodes,
     light_state,
+    light_health,
     daily_photo_capture,
     node_capabilities,
     watering_safety_status,
@@ -149,6 +150,7 @@ def get_monitor_data():
         "nodes": nodes_data,
         # 每个配了灯的节点一项。前端按当前设备取自己那盏。
         "lights": {n: light_state(n)["status"] for n in light_nodes()},
+        "light_health": {n: light_health(n) for n in light_nodes()},
         "system_health": get_system_stats(),
         "system": {"device": "Raspberry Pi Zero 2 WH", "status": "Healthy"}
     }

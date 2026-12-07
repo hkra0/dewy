@@ -220,13 +220,30 @@ export function renderDynamicCards(nodeData, globalData) {
     // 所以看能力而不是写死 'main'。切灯后的空窗期显示乐观值，
     // 服务端追上或 TTL 到期后自动交还——见 effectiveLightStatus。
     if (caps.light) {
-        const status = effectiveLightStatus(state.currentDevice, globalData.lights?.[state.currentDevice]);
-        if (status) {
-            const color = status === 'ON' ? 'var(--metric-light-on)' : 'var(--text-muted)';
-            const statusText = status === 'ON' ? t('state_on') : (status === 'OFF' ? t('state_off') : status);
+        const serverStatus = globalData.lights?.[state.currentDevice];
+        const status = effectiveLightStatus(state.currentDevice, serverStatus);
+        const health = globalData.light_health?.[state.currentDevice];
+        const isOffline = health?.online === false;
+        const hasOptimistic = !!optimisticLights[state.currentDevice];
+        if (status || isOffline) {
+            let color, statusText, subtitle = '';
+            if (isOffline && !hasOptimistic) {
+                color = 'var(--danger)';
+                statusText = t('light_offline');
+                if (health.last_feedback_at) {
+                    const lastTime = new Date(health.last_feedback_at * 1000)
+                        .toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+                    subtitle = `<div class="card-subtitle">${escapeHtml(t('light_last_seen', { time: lastTime }))}</div>`;
+                } else {
+                    subtitle = `<div class="card-subtitle">${escapeHtml(t('light_no_reply'))}</div>`;
+                }
+            } else {
+                color = status === 'ON' ? 'var(--metric-light-on)' : 'var(--text-muted)';
+                statusText = status === 'ON' ? t('state_on') : (status === 'OFF' ? t('state_off') : status);
+            }
             // role/tabindex 让这张卡片可以 Tab 到达；Enter/Space 由
             // ui.js 的 initKeyboardActivation 统一处理
-            html += `<div class="card" id="light-card" role="button" tabindex="0" style="cursor: pointer;" onclick="toggleLight()"><div class="card-title">${t('light_title')}</div><div class="card-value" id="light-status" style="color: ${color};">${statusText}</div></div>`;
+            html += `<div class="card" id="light-card" role="button" tabindex="0" style="cursor: pointer;" onclick="toggleLight()"><div class="card-title">${t('light_title')}</div><div class="card-value" id="light-status" data-status="${escapeHtml(status || '')}" style="color: ${color};">${escapeHtml(statusText)}</div>${subtitle}</div>`;
         }
     }
 
@@ -359,14 +376,17 @@ export async function toggleLight() {
     // 记下点击时的节点：请求返回前用户可能已经切到别的设备
     const nodeId = state.currentDevice;
 
-    // statusEl 里已经是 effectiveLightStatus 的结果，直接读它即可
-    const currentStatus = statusEl.innerText.trim();
-    const isCurrentlyOn = currentStatus === 'ON';
+    // 优先读 data-status 里的规范值（ON/OFF），避免中英文案或“离线”文本干扰判断
+    const prevText = statusEl.innerText;
+    const prevColor = statusEl.style.color;
+    const prevStatus = statusEl.dataset.status || prevText.trim();
+    const isCurrentlyOn = prevStatus === 'ON';
     const newStatus = isCurrentlyOn ? 'OFF' : 'ON';
 
     // 乐观更新：只用来填补"指令已发出、服务端还没回报"的空窗期
     optimisticLights[nodeId] = { status: newStatus, until: Date.now() + OPTIMISTIC_LIGHT_TTL_MS };
-    statusEl.innerText = newStatus;
+    statusEl.dataset.status = newStatus;
+    statusEl.innerText = newStatus === 'ON' ? t('state_on') : t('state_off');
     statusEl.style.color = newStatus === 'ON' ? 'var(--metric-light-on)' : 'var(--text-muted)';
     showToast(newStatus === 'ON' ? t('light_on') : t('light_off'), 'success');
 
@@ -382,8 +402,9 @@ export async function toggleLight() {
         // 注意不要在这里写回 currentStatus 作为新的乐观值：那等于用一个
         // 永不过期的值继续遮蔽服务端，正是本次修复要消除的问题。
         clearOptimisticLight(nodeId);
-        statusEl.innerText = currentStatus;
-        statusEl.style.color = isCurrentlyOn ? 'var(--metric-light-on)' : 'var(--text-muted)';
+        statusEl.dataset.status = prevStatus;
+        statusEl.innerText = prevText;
+        statusEl.style.color = prevColor;
         showToast(e.message === 'camera' ? t('cam_capturing') : t('light_fail'), 'error');
     }
 

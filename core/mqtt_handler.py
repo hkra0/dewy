@@ -20,10 +20,14 @@ def on_mqtt_connect(client, userdata, flags, reason_code, properties):
             
         # 主动查询所有配置的 mqtt relay 状态。查询指令的字面量属于固件，
         # 由驱动按配置决定，这里不该知道它长什么样
-        for acts in state.hardware_manager.actuators.values():
-            for actuator in acts.values():
+        from core.logic.light import light_config, mark_light_command_sent
+        for node_id, acts in state.hardware_manager.actuators.items():
+            cfg = light_config(node_id)
+            light_act_id = cfg.get("actuator_id", "light") if cfg is not None else None
+            for act_id, actuator in acts.items():
                 if hasattr(actuator, "query"):
-                    actuator.query(client)
+                    if actuator.query(client) and act_id == light_act_id:
+                        mark_light_command_sent(node_id)
 
         # 连接建立后向所有支持远程配置的 ESP32 节点推送当前设置
         try:
@@ -128,16 +132,15 @@ def on_mqtt_message(client, userdata, msg):
             for act_id, actuator in acts.items():
                 if getattr(actuator, "topic", None) != topic:
                     continue
-                from core.logic.light import light_config, light_state
+                from core.logic.light import light_config, record_light_feedback
                 cfg = light_config(node_id)
                 if cfg is None or cfg.get("actuator_id", "light") != act_id:
                     return
-                ls = light_state(node_id)
-                if time.time() > ls["ignore_feedback_until"]:
-                    # 回报里用什么字面量表示开/关由驱动按配置解析
-                    status = actuator.parse_feedback(data.get("information", ""))
-                    if status:
-                        ls["status"] = status
+                # 回报里用什么字面量表示开/关由驱动按配置解析；
+                # 即使处于拍照补光的忽略窗口，收到回报也说明插座在线
+                status = actuator.parse_feedback(data.get("information", ""))
+                if status:
+                    record_light_feedback(node_id, status)
                 return
         
         # 判断是否为某个节点的配置状态回报
