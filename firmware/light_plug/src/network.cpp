@@ -9,7 +9,7 @@
 #include <ctime>
 
 #ifndef DEWY_FW_VERSION
-#define DEWY_FW_VERSION "dewy-plug-1.0.4"
+#define DEWY_FW_VERSION "dewy-plug-1.0.5"
 #endif
 
 static RuntimeConfig* g_cfg = nullptr;

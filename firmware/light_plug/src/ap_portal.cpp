@@ -10,7 +10,7 @@
 #define AP_PASSWORD "dewyplug"
 #endif
 #ifndef DEWY_FW_VERSION
-#define DEWY_FW_VERSION "dewy-plug-1.0.4"
+#define DEWY_FW_VERSION "dewy-plug-1.0.5"
 #endif
 #ifndef DEWY_NODE_ID
 #define DEWY_NODE_ID "main"
@@ -91,24 +91,9 @@ static const PortalStrings kStrings[3] = {
 };
 
 static const PortalStrings& current_strings() {
-    String q = g_server ? g_server->arg(F("lang")) : String();
-    plug::PortalLang lang;
-    if (q == F("zh")) lang = plug::PortalLang::Zh;
-    else if (q == F("ja")) lang = plug::PortalLang::Ja;
-    else if (q == F("en")) lang = plug::PortalLang::En;
-    else {
-        String hdr = g_server ? g_server->header(F("Accept-Language")) : String();
-        lang = plug::detect_portal_lang(hdr.c_str());
-    }
+    String hdr = g_server ? g_server->header(F("Accept-Language")) : String();
+    plug::PortalLang lang = plug::detect_portal_lang(hdr.c_str());
     return kStrings[static_cast<uint8_t>(lang)];
-}
-
-static String lang_query_suffix() {
-    String q = g_server ? g_server->arg(F("lang")) : String();
-    if (q == F("zh") || q == F("ja") || q == F("en")) {
-        return String(F("?lang=")) + q;
-    }
-    return String();
 }
 
 static String html_escape(const String& s) {
@@ -137,26 +122,22 @@ static void schedule_reboot(uint32_t delay_ms = 800) {
 static void handle_root() {
     touch_activity();
     const PortalStrings& s = current_strings();
-    String qs = lang_query_suffix();
 
     String page;
-    page.reserve(2800);
+    page.reserve(2600);
     page += F("<!doctype html><html lang="); page += s.html_lang;
     page += F("><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>");
     page += s.title;
     page += F("</title><style>"
               "body{font-family:system-ui,-apple-system,sans-serif;max-width:440px;margin:18px auto;padding:0 14px;background:#f7f8fa;color:#1f2937}"
-              ".top{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px}"
-              ".top h1{margin:0;font-size:19px}.langs a{font-size:12px;color:#4b5563;text-decoration:none;margin-left:8px}"
+              "h1{margin:0 0 12px;font-size:19px}"
               ".c{background:#fff;border-radius:12px;padding:16px;margin-bottom:14px;box-shadow:0 1px 4px rgba(0,0,0,.08)}"
               "h2{margin:0 0 10px;font-size:16px}label{display:block;font-size:13px;margin:8px 0 4px;color:#4b5563}"
               "input{width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid #d1d5db;border-radius:8px;font-size:14px}"
               "button{width:100%;margin-top:12px;padding:10px;border:0;border-radius:8px;background:#2563eb;color:#fff;font-size:14px;cursor:pointer}"
               ".sec{background:#6b7280}.meta{font-size:12px;color:#6b7280;line-height:1.65}"
-              "</style></head><body>");
-
-    page += F("<div class=top><h1>"); page += s.title;
-    page += F("</h1><div class=langs><a href='/?lang=en'>EN</a><a href='/?lang=zh'>中文</a><a href='/?lang=ja'>日本語</a></div></div>");
+              "</style></head><body><h1>");
+    page += s.title; page += F("</h1>");
 
     page += F("<div class=c><h2>"); page += s.dev_info; page += F("</h2><div class=meta>");
     page += s.node_lbl; page += F(": "); page += html_escape(DEWY_NODE_ID);
@@ -170,7 +151,7 @@ static void handle_root() {
     page += F("</div></div>");
 
     page += F("<div class=c><h2>"); page += s.net_title;
-    page += F("</h2><form method=POST action='/save"); page += qs; page += F("'>");
+    page += F("</h2><form method=POST action=/save>");
     page += F("<label>"); page += s.ssid_lbl; page += F("</label><input name=ssid required value=\"");
     page += html_escape(g_cfg->wifi_ssid);
     page += F("\"><label>"); page += s.pass_lbl; page += F("</label><input name=pass type=password placeholder=\"");
@@ -186,12 +167,12 @@ static void handle_root() {
     page += F("\"><button type=submit>"); page += s.save_btn; page += F("</button></form></div>");
 
     page += F("<div class=c><h2>"); page += s.ota_title;
-    page += F("</h2><form method=POST action='/update"); page += qs;
-    page += F("' enctype=multipart/form-data><input type=file name=firmware accept=.bin required><button type=submit>");
+    page += F("</h2><form method=POST action=/update enctype=multipart/form-data>"
+              "<input type=file name=firmware accept=.bin required><button type=submit>");
     page += s.ota_btn; page += F("</button></form></div>");
 
-    page += F("<div class=c><form method=POST action='/reboot"); page += qs;
-    page += F("'><button class=sec type=submit>"); page += s.exit_btn;
+    page += F("<div class=c><form method=POST action=/reboot><button class=sec type=submit>");
+    page += s.exit_btn;
     page += F("</button></form></div></body></html>");
     g_server->send(200, F("text/html; charset=utf-8"), page);
 }

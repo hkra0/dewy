@@ -20,7 +20,7 @@
 #define DEWY_MAINTENANCE_KEY ""
 #endif
 #ifndef DEWY_FW_VERSION
-#define DEWY_FW_VERSION "dewy-plug-1.0.4"
+#define DEWY_FW_VERSION "dewy-plug-1.0.5"
 #endif
 
 // 嵌入 .bin Flash 的身份标记（放 PROGMEM 不占 RAM，且在 init 中通过
