@@ -20,6 +20,8 @@ from core.logic.light import light_config, publish_light_schedule
 
 MAX_FIRMWARE = 1024 * 1024  # ESP8266 4m1m layout single OTA slot ceiling
 CHUNK_SIZE = 768
+WEAK_SIGNAL_CHUNK_SIZE = 240  # 240B 原文 → 320B base64 → 总包 ~510B < 536B (ESP8266 单 TCP MSS)
+WEAK_RSSI_THRESHOLD = -72
 BOOT_CONFIRM_TIMEOUT = 60
 ACTIVE_STATUSES = ("sending", "rebooting")
 SAFE_PINS = (0, 2, 4, 5, 12, 13, 14, 15, 16)
@@ -274,8 +276,14 @@ def _transfer(node_id, image, device, job):
             "md5": hashlib.md5(image).hexdigest(),
             "sha256": job["sha256"],
         }, expected_offset=0, retries=8, timeout_sec=3.0)
-        for offset in range(0, len(image), CHUNK_SIZE):
-            chunk = image[offset:offset + CHUNK_SIZE]
+        rssi = device.get("rssi")
+        chunk_size = (
+            WEAK_SIGNAL_CHUNK_SIZE
+            if isinstance(rssi, (int, float)) and rssi < 0 and rssi <= WEAK_RSSI_THRESHOLD
+            else CHUNK_SIZE
+        )
+        for offset in range(0, len(image), chunk_size):
+            chunk = image[offset:offset + chunk_size]
             _exchange(node_id, {
                 **common,
                 "op": "chunk",

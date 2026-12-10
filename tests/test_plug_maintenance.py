@@ -256,6 +256,51 @@ class PlugMaintenanceTest(unittest.TestCase):
         self.assertEqual(st["device"]["gpio"], {"4": 0, "12": 1})
         self.assertEqual(st["device"]["pins"]["relay_pin"], 4)
 
+    def test_ota_uses_single_mss_chunks_on_weak_rssi(self):
+        old_build = "a" * 32
+        new_build = "b" * 32
+        image = make_fake_image("main", "esp12e", new_build) + (b"\x55" * 400)
+        self._emit_heartbeat(boot="boot-w", build=old_build, extra={"rssi": -79})
+
+        chunk_sizes = []
+
+        def device_sim(topic, payload, qos=0, retain=False):
+            env = json.loads(payload)
+            cmd = json.loads(env["body"])
+            op = cmd["op"]
+            sess = cmd["session"]
+            if op == "begin":
+                threading.Timer(0.005, lambda: self._emit_heartbeat(
+                    boot="boot-w", build=old_build, extra={"ack": "begin", "session": sess, "offset": 0}
+                )).start()
+            elif op == "chunk":
+                raw_len = len(cmd["data"]) * 3 // 4 - cmd["data"].count("=")
+                chunk_sizes.append(raw_len)
+                next_off = cmd["offset"] + raw_len
+                threading.Timer(0.005, lambda o=next_off: self._emit_heartbeat(
+                    boot="boot-w", build=old_build, extra={"ack": "chunk", "session": sess, "offset": o}
+                )).start()
+            elif op == "end":
+                threading.Timer(0.005, lambda: self._emit_heartbeat(
+                    boot="boot-w", build=old_build, extra={"ack": "end", "session": sess, "offset": len(image)}
+                )).start()
+                threading.Timer(0.02, lambda: self._emit_heartbeat(
+                    boot="boot-w2", build=new_build, extra={"rssi": -78}
+                )).start()
+            return MagicMock(rc=0)
+
+        self.mqtt.publish.side_effect = device_sim
+        plug_maintenance.start_update("main", image)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            cur = plug_maintenance.status("main")["job"]
+            if cur["status"] in ("succeeded", "failed"):
+                break
+            time.sleep(0.02)
+        self.assertEqual(plug_maintenance.status("main")["job"]["status"], "succeeded")
+        self.assertGreaterEqual(len(chunk_sizes), 2)
+        self.assertLessEqual(max(chunk_sizes), plug_maintenance.WEAK_SIGNAL_CHUNK_SIZE)
+
 
 if __name__ == "__main__":
     unittest.main()
