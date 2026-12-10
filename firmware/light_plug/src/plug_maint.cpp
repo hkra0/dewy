@@ -20,7 +20,7 @@
 #define DEWY_MAINTENANCE_KEY ""
 #endif
 #ifndef DEWY_FW_VERSION
-#define DEWY_FW_VERSION "dewy-plug-1.0.0"
+#define DEWY_FW_VERSION "dewy-plug-1.0.2"
 #endif
 
 // 嵌入 .bin Flash 的身份标记（放 PROGMEM 不占 RAM，且在 init 中通过
@@ -37,6 +37,7 @@ static PlugPinsUpdatedFn g_pins_cb = nullptr;
 
 static char g_boot_id[17]{};
 static uint32_t g_last_heartbeat_ms = 0;
+static uint32_t g_last_log_pop_ms = 0;
 
 // OTA 会话状态
 static bool g_ota_active = false;
@@ -476,12 +477,15 @@ void plug_maint_tick(uint32_t now_ms, bool mqtt_connected, const PlugTelemetry& 
 
     if (!plug_maint_enabled() || !mqtt_connected) return;
 
-    // 优先把积压的日志行逐行推出（每轮最多 1 行防阻塞）
-    char line[PlugLog::kLineLen];
-    if (plug_log.pop(line, sizeof(line))) {
-        g_last_heartbeat_ms = millis();
-        publish_signed_report(tel, nullptr, nullptr, -1, nullptr, false, line);
-        return;
+    // 优先把积压的日志行逐行推出（每 250ms 最多 1 行，避免重连后突发写爆 lwIP 1072B TCP_SND_BUF）
+    if (plug::elapsed_since(now_ms, g_last_log_pop_ms) >= 250u) {
+        char line[PlugLog::kLineLen];
+        if (plug_log.pop(line, sizeof(line))) {
+            g_last_log_pop_ms = millis();
+            g_last_heartbeat_ms = g_last_log_pop_ms;
+            publish_signed_report(tel, nullptr, nullptr, -1, nullptr, false, line);
+            return;
+        }
     }
 
     // 平时每 10 秒发一次轻量心跳（Pi 20 秒超时判在线，兼顾弱网带宽与实时性）

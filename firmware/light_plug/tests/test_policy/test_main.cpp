@@ -139,6 +139,8 @@ void test_rtc_snapshot_survives_soft_reboot_with_clock_and_relay() {
     TEST_ASSERT_EQUAL_INT64(cst_epoch(18, 0), snap.saved_epoch);
 
     // 篡改任一字节校验失败
+    TEST_ASSERT_EQUAL_UINT32(40u, static_cast<uint32_t>(sizeof(RtcSnapshot)));
+    TEST_ASSERT_EQUAL_UINT32(0u, static_cast<uint32_t>(sizeof(RtcSnapshot) % 4u));
     auto corrupted = snap;
     corrupted.relay_on = 0;
     TEST_ASSERT_FALSE(corrupted.verify());

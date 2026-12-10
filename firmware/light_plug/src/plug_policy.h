@@ -152,7 +152,7 @@ inline uint32_t crc32_compute(const uint8_t* data, size_t len) {
 }
 
 // 跨软重启保留在 ESP8266 RTC User Memory 中的快照（零 Flash 磨损）
-// 字段按自然对齐排布，总长严格 32 字节（在 32 位 ESP8266 与 64 位主机一致，无隐式填充）。
+// 字段按自然对齐排布，总长严格 40 字节（10 个 32-bit 块，在 32 位 ESP8266 与 64 位主机一致，无隐式填充）。
 struct RtcSnapshot {
     uint32_t magic = kRtcMagic;
     uint16_t version = kRtcVersion;

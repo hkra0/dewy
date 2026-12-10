@@ -54,9 +54,9 @@ static bool mqtt_publish_raw(const char* topic, const char* payload, bool retain
     if (!g_mqtt.connected()) return false;
     bool ok = g_mqtt.publish(topic, payload, retain);
     if (!ok) {
-        // PubSubClient 发生部分写入（弱网超时）不会自动关闭连接，
-        // 主动断开重建可防止残缺帧污染后续报文导致 broker 报 malformed packet。
-        g_mqtt.disconnect();
+        // PubSubClient 弱网部分写入超时不会自动断连；直接关闭底层 TCP（不调用 disconnect()
+        // 避免向残缺帧尾追加 MQTTDISCONNECT 字节），防止下一次发布拼接进半截包触发 broker 报 malformed packet。
+        g_wifi_client.stop();
     }
     return ok;
 }
@@ -209,6 +209,7 @@ void network_init(RuntimeConfig& cfg,
     g_crash_streak = crash_streak;
 
     g_wifi_client.setTimeout(5000);
+    g_wifi_client.setNoDelay(true);
     g_mqtt.setBufferSize(2048);
     g_mqtt.setKeepAlive(30);
     g_mqtt.setSocketTimeout(5);

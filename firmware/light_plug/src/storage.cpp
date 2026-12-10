@@ -23,7 +23,12 @@
 
 static constexpr const char* kConfigPath = "/config.json";
 static constexpr const char* kSchedulePath = "/schedule.json";
-static constexpr uint32_t kRtcOffsetBlocks = 16;  // 16 * 4 = 64 字节偏移，避开 SDK 保留区
+// ESP.rtcUserMemoryWrite 已自动跳过 256B 系统区（从 0x60001200 开始，共 128 个 4B 块）；
+// eboot OTA 命令占用用户区前 128 字节（块 0..31），因此快照必须放在块 32 之后，
+// 否则 OTA 重启前写 RTC 快照会破坏 eboot_command 导致 bootloader 忽略新固件并回退旧版本。
+static constexpr uint32_t kRtcOffsetBlocks = 64;  // 字节偏移 256..295（总容量 512B）
+static_assert(kRtcOffsetBlocks >= 32, "Must stay clear of eboot_command (RTC user blocks 0..31)");
+static_assert(kRtcOffsetBlocks * 4 + sizeof(plug::RtcSnapshot) <= 512, "RtcSnapshot exceeds RTC user memory");
 
 static bool write_json_atomic(const char* path, const JsonDocument& doc) {
     String tmp = String(path) + ".tmp";

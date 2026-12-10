@@ -271,9 +271,10 @@ static void handle_ota_upload() {
 static void handle_ota_done() {
     touch_activity();
     const PortalStrings& s = current_strings();
+    g_server->sendHeader(F("Connection"), F("close"));
     if (g_ota_ok) {
         g_server->send(200, F("text/html; charset=utf-8"), String(F("<h3>")) + s.msg_ota_ok + F("</h3>"));
-        schedule_reboot(800);
+        schedule_reboot(1200);
     } else {
         g_server->send(400, F("text/plain; charset=utf-8"), String(s.msg_ota_fail) + g_ota_err);
     }
@@ -288,6 +289,8 @@ void ap_portal_start(RuntimeConfig& cfg) {
 
     WiFi.disconnect(false);
     WiFi.mode(WIFI_AP);
+    WiFi.setSleepMode(WIFI_NONE_SLEEP);
+    WiFi.setOutputPower(20.5f);
     char ap_name[32];
     snprintf(ap_name, sizeof(ap_name), "DewyPlug-%04X", static_cast<unsigned>(ESP.getChipId() & 0xFFFFu));
     const char* pass = strlen(AP_PASSWORD) >= 8 ? AP_PASSWORD : nullptr;
