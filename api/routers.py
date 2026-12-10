@@ -27,6 +27,7 @@ from core.logic import (
     light_nodes,
     light_state,
     light_health,
+    publish_light_schedule,
     daily_photo_capture,
     node_capabilities,
     watering_safety_status,
@@ -77,6 +78,47 @@ async def maintenance_update(node_id: str, request: Request):
         raise HTTPException(status_code=400, detail=str(exc))
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
+
+@router.get("/api/light-plug/{node_id}")
+def light_plug_status(node_id: str, after: int = 0):
+    from core.logic.plug_maintenance import status
+    try:
+        return status(node_id, max(0, after))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.post("/api/light-plug/{node_id}/action")
+async def light_plug_action(node_id: str, request: Request):
+    from core.logic.plug_maintenance import send_action
+    try:
+        payload = await request.json()
+        if not isinstance(payload, dict) or not isinstance(payload.get("op"), str):
+            raise ValueError("Missing action op")
+        return send_action(node_id, payload["op"], payload.get("params"))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+
+@router.post("/api/light-plug/{node_id}/firmware", status_code=202)
+async def light_plug_firmware_update(node_id: str, request: Request):
+    from core.logic.plug_maintenance import MAX_FIRMWARE, start_update
+    if request.headers.get("content-type", "").split(";")[0] != "application/octet-stream":
+        raise HTTPException(status_code=415, detail="Send application/octet-stream firmware.bin")
+    image = bytearray()
+    async for chunk in request.stream():
+        if len(image) + len(chunk) > MAX_FIRMWARE:
+            raise HTTPException(status_code=413, detail="Firmware exceeds 1 MiB")
+        image.extend(chunk)
+    try:
+        return start_update(node_id, image)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
 
 class WaterRequest(BaseModel):
     duration: float = 0.5
@@ -427,6 +469,9 @@ async def update_config(req: Request):
         except Exception:
             logger.exception("保存配置后推送节点设置失败")
 
+        for nid in light_nodes():
+            publish_light_schedule(nid)
+
         return {"status": "success", "node_config_status": config_status()}
     except ValueError as e:
         logger.warning("配置更新请求体非法: %s", e)
@@ -457,6 +502,8 @@ def toggle_manual_light(req: Optional[LightRequest] = None):
                 node_id, ls["status"], ls["manual_override_until"].strftime('%H:%M'))
 
     success = set_light(node_id, turn_on, retain=True)
+    if success:
+        publish_light_schedule(node_id, now=now)
 
     if success:
         return {"status": "success"}

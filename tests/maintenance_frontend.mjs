@@ -19,8 +19,9 @@ const workerContext = vm.createContext({
 });
 vm.runInContext(source, workerContext);
 const env = { PI_BASE_URL: 'https://pi.test', PI_SECRET_TOKEN: 'pi-token', VIEWER_MAGIC_KEY: 'viewer', WATER_MAGIC_KEY: 'water' };
-for (const path of ['/api/maintenance/aqua', '/api/maintenance/aqua/firmware']) {
-    const method = path.endsWith('/firmware') ? 'POST' : 'GET';
+for (const path of ['/api/maintenance/aqua', '/api/maintenance/aqua/firmware',
+    '/api/light-plug/main', '/api/light-plug/main/action', '/api/light-plug/main/firmware']) {
+    const method = (path.endsWith('/firmware') || path.endsWith('/action')) ? 'POST' : 'GET';
     for (const headers of [{}, { 'X-Viewer-Key': 'viewer' }, { 'x-water-key': 'wrong' }]) {
         const res = await workerContext.worker.fetch(new Request('https://worker.test' + path, { method, headers }), env, {});
         assert.equal(res.status, 403);
@@ -29,7 +30,7 @@ for (const path of ['/api/maintenance/aqua', '/api/maintenance/aqua/firmware']) 
     assert.equal(response.status, 200);
     assert.equal(response.headers.get('Cache-Control'), 'no-store');
 }
-assert.equal(forwarded, 2);
+assert.equal(forwarded, 5);
 
 // A response for the previous node must never overwrite the new node's console.
 const elements = new Map();

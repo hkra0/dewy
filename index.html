@@ -34,6 +34,7 @@
     <link rel="modulepreload" href="/js/timeline.js">
     <link rel="modulepreload" href="/js/settings.js">
     <link rel="modulepreload" href="/js/maintenance.js">
+    <link rel="modulepreload" href="/js/plug_debug.js">
     <link rel="modulepreload" href="/js/refresh.js">
     <link rel="modulepreload" href="/js/metrics.js">
 </head>
@@ -520,6 +521,98 @@
                         </div>
                     </div>
                 </div>
+
+                <!-- 补光灯自研插座调试与无线 OTA（仅配置了插座 maintenance_key 且持有 water key 时显示，折叠时不轮询） -->
+                <details class="card full-width form-card form-collapsible hidden" id="cfg-plug-debug-card"
+                    ontoggle="refreshPlugDebug()">
+                    <summary class="form-card-head"><span data-i18n="plug_debug_title">Light Plug Diagnostics &amp; Firmware</span></summary>
+                    <div class="form-body">
+                        <p id="plug-debug-status" role="status"></p>
+                        <p id="plug-debug-feedback" role="alert" class="hidden"></p>
+                        <div class="plug-actions-row">
+                            <button type="button" class="form-action-btn" onclick="plugAction('sync_schedule')" data-i18n="plug_sync_schedule">Sync Schedule</button>
+                            <button type="button" class="form-action-btn" data-plug-online-only onclick="plugReadGpio()" disabled data-i18n="plug_read_gpio">Read GPIO</button>
+                            <button type="button" class="form-action-btn" data-plug-online-only onclick="plugAction('reboot')" disabled data-i18n="plug_reboot">Reboot Plug</button>
+                        </div>
+
+                        <details class="plug-sub-collapsible">
+                            <summary data-i18n="plug_gpio_section">GPIO Probe &amp; Pin Mapping</summary>
+                            <div class="plug-sub-body">
+                                <p class="form-desc" data-i18n="plug_gpio_desc">Only safe ESP-12F GPIOs are exposed. Pulse tests auto-restore after 2s; hold the physical button and click Read GPIO to identify the button pin.</p>
+                                <div id="plug-gpio-grid" class="plug-gpio-grid"></div>
+                                <div class="form-group">
+                                    <div class="form-row">
+                                        <label for="plug-pin-relay" data-i18n="plug_pin_relay">Relay GPIO</label>
+                                        <span class="plug-pin-ctrl">
+                                            <select id="plug-pin-relay" class="form-select">
+                                                <option value="-1">--</option>
+                                                <option value="0">GPIO0</option><option value="2">GPIO2</option>
+                                                <option value="4">GPIO4</option><option value="5">GPIO5</option>
+                                                <option value="12">GPIO12</option><option value="13">GPIO13</option>
+                                                <option value="14">GPIO14</option><option value="15">GPIO15</option>
+                                                <option value="16">GPIO16</option>
+                                            </select>
+                                            <label class="plug-inv"><input type="checkbox" id="plug-pin-relay-low"> <span data-i18n="plug_active_low">Active Low</span></label>
+                                        </span>
+                                    </div>
+                                    <div class="form-row">
+                                        <label for="plug-pin-blue" data-i18n="plug_pin_blue">Blue LED (Net)</label>
+                                        <span class="plug-pin-ctrl">
+                                            <select id="plug-pin-blue" class="form-select">
+                                                <option value="-1">--</option>
+                                                <option value="0">GPIO0</option><option value="2">GPIO2</option>
+                                                <option value="4">GPIO4</option><option value="5">GPIO5</option>
+                                                <option value="12">GPIO12</option><option value="13">GPIO13</option>
+                                                <option value="14">GPIO14</option><option value="15">GPIO15</option>
+                                                <option value="16">GPIO16</option>
+                                            </select>
+                                            <label class="plug-inv"><input type="checkbox" id="plug-pin-blue-low" checked> <span data-i18n="plug_active_low">Active Low</span></label>
+                                        </span>
+                                    </div>
+                                    <div class="form-row">
+                                        <label for="plug-pin-red" data-i18n="plug_pin_red">Red LED (Power)</label>
+                                        <span class="plug-pin-ctrl">
+                                            <select id="plug-pin-red" class="form-select">
+                                                <option value="-1">--</option>
+                                                <option value="0">GPIO0</option><option value="2">GPIO2</option>
+                                                <option value="4">GPIO4</option><option value="5">GPIO5</option>
+                                                <option value="12">GPIO12</option><option value="13">GPIO13</option>
+                                                <option value="14">GPIO14</option><option value="15">GPIO15</option>
+                                                <option value="16">GPIO16</option>
+                                            </select>
+                                            <label class="plug-inv"><input type="checkbox" id="plug-pin-red-low"> <span data-i18n="plug_active_low">Active Low</span></label>
+                                        </span>
+                                    </div>
+                                    <div class="form-row">
+                                        <label for="plug-pin-btn" data-i18n="plug_pin_btn">Button GPIO</label>
+                                        <span class="plug-pin-ctrl">
+                                            <select id="plug-pin-btn" class="form-select">
+                                                <option value="-1">--</option>
+                                                <option value="0">GPIO0</option><option value="2">GPIO2</option>
+                                                <option value="4">GPIO4</option><option value="5">GPIO5</option>
+                                                <option value="12">GPIO12</option><option value="13">GPIO13</option>
+                                                <option value="14">GPIO14</option><option value="15">GPIO15</option>
+                                                <option value="16">GPIO16</option>
+                                            </select>
+                                            <label class="plug-inv"><input type="checkbox" id="plug-pin-btn-low" checked> <span data-i18n="plug_active_low">Active Low</span></label>
+                                        </span>
+                                    </div>
+                                    <button type="button" class="form-action-btn" data-plug-online-only onclick="plugSavePins()" disabled data-i18n="plug_save_pins">Save Pin Mapping</button>
+                                </div>
+                            </div>
+                        </details>
+
+                        <div class="form-group">
+                            <label for="plug-firmware-file" data-i18n="plug_ota_file">Plug Firmware (.bin)</label>
+                            <input type="file" id="plug-firmware-file" accept=".bin,application/octet-stream">
+                            <button type="button" class="action-btn" id="plug-firmware-upload" onclick="uploadPlugFirmware()" disabled data-i18n="maint_upload">Update firmware</button>
+                            <progress id="plug-debug-progress" max="100" value="0" data-i18n-aria="maint_progress"></progress>
+                        </div>
+
+                        <h3 data-i18n="plug_logs">Plug Logs</h3>
+                        <pre id="plug-debug-log" aria-live="off"></pre>
+                    </div>
+                </details>
 
                 <!-- 拍照。补光是所有拍摄路径（实时预览 / 高清抓拍 / 每日照片）共用的
                  全局设置，每日照片只是其中一种拍摄，所以同属这一张卡。 -->

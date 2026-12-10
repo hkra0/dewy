@@ -1,0 +1,211 @@
+#include <unity.h>
+#include "plug_policy.h"
+
+using namespace plug;
+
+void setUp() {}
+void tearDown() {}
+
+// 2026-12-07 00:00:00 CST (+08:00) = 2026-12-06 16:00:00 UTC = 1796572800
+static constexpr int64_t kDayStartUtc = 1796572800LL;
+
+static int64_t cst_epoch(int hour, int minute, int second = 0) {
+    return kDayStartUtc + hour * 3600 + minute * 60 + second;
+}
+
+void test_safe_pin_whitelist() {
+    TEST_ASSERT_TRUE(is_safe_pin(0));
+    TEST_ASSERT_TRUE(is_safe_pin(4));
+    TEST_ASSERT_TRUE(is_safe_pin(12));
+    TEST_ASSERT_TRUE(is_safe_pin(16));
+    // Flash pins 6..11 & UART 1,3 must be rejected
+    TEST_ASSERT_FALSE(is_safe_pin(1));
+    TEST_ASSERT_FALSE(is_safe_pin(3));
+    for (int8_t p = 6; p <= 11; ++p) {
+        TEST_ASSERT_FALSE(is_safe_pin(p));
+    }
+    TEST_ASSERT_TRUE(is_valid_optional_pin(-1));
+    TEST_ASSERT_FALSE(is_valid_optional_pin(17));
+}
+
+void test_light_window_normal_and_midnight_wrap() {
+    TEST_ASSERT_TRUE(is_in_light_window(468, 468, 1082));
+    TEST_ASSERT_TRUE(is_in_light_window(720, 468, 1082));
+    TEST_ASSERT_FALSE(is_in_light_window(1082, 468, 1082));
+    TEST_ASSERT_FALSE(is_in_light_window(300, 468, 1082));
+
+    // 跨午夜：22:00 (1320) -> 06:00 (360)
+    TEST_ASSERT_TRUE(is_in_light_window(1320, 1320, 360));
+    TEST_ASSERT_TRUE(is_in_light_window(60, 1320, 360));
+    TEST_ASSERT_FALSE(is_in_light_window(360, 1320, 360));
+    TEST_ASSERT_FALSE(is_in_light_window(720, 1320, 360));
+
+    // 相等时不点亮
+    TEST_ASSERT_FALSE(is_in_light_window(500, 500, 500));
+}
+
+void test_next_boundary_epoch() {
+    // 07:48 (468) - 18:02 (1082)
+    TEST_ASSERT_EQUAL_INT64(cst_epoch(7, 48), compute_next_boundary_epoch(cst_epoch(7, 0), 28800, 468, 1082));
+    TEST_ASSERT_EQUAL_INT64(cst_epoch(18, 2), compute_next_boundary_epoch(cst_epoch(7, 48), 28800, 468, 1082));
+    TEST_ASSERT_EQUAL_INT64(cst_epoch(7, 48) + 86400, compute_next_boundary_epoch(cst_epoch(18, 2), 28800, 468, 1082));
+}
+
+void test_commands_and_pulse_fill_light() {
+    PlugController ctrl;
+    TEST_ASSERT_FALSE(ctrl.relay_on());
+
+    // 拍照临时补光 4 秒（原本灭灯 -> 亮 4 秒后自动灭）
+    auto r = ctrl.handle_command("c1=4", 1000);
+    TEST_ASSERT_EQUAL(CommandAction::Pulse, r.action);
+    TEST_ASSERT_TRUE(r.relay_changed);
+    TEST_ASSERT_TRUE(ctrl.relay_on());
+    TEST_ASSERT_TRUE(ctrl.pulse_active());
+
+    TEST_ASSERT_FALSE(ctrl.tick(4999, true));
+    TEST_ASSERT_TRUE(ctrl.relay_on());
+    TEST_ASSERT_TRUE(ctrl.tick(5000, true));
+    TEST_ASSERT_FALSE(ctrl.relay_on());
+    TEST_ASSERT_FALSE(ctrl.pulse_active());
+
+    // 超过 30 秒被钳制到 30 秒
+    r = ctrl.handle_command("c1=999", 10000);
+    TEST_ASSERT_EQUAL_UINT32(30, r.pulse_sec);
+
+    // 脉冲期间显式开灯 -> 取消自动灭灯
+    r = ctrl.handle_command("a1", 12000);
+    TEST_ASSERT_FALSE(ctrl.pulse_active());
+    TEST_ASSERT_FALSE(ctrl.tick(50000, true));
+    TEST_ASSERT_TRUE(ctrl.relay_on());
+
+    // 原本开着灯时收到脉冲 -> 到期保持开灯
+    r = ctrl.handle_command("c1=2", 60000);
+    TEST_ASSERT_FALSE(r.relay_changed);
+    TEST_ASSERT_FALSE(ctrl.tick(62500, true));
+    TEST_ASSERT_TRUE(ctrl.relay_on());
+
+    // 未知指令和回报包忽略
+    r = ctrl.handle_command("n1", 70000);
+    TEST_ASSERT_EQUAL(CommandAction::Ignored, r.action);
+}
+
+void test_offline_autonomous_takeover_and_manual_override() {
+    PlugController ctrl;
+    ScheduleConfig sc{true, true, 468, 1082, 28800};  // 07:48 - 18:02
+    // 18:00 同步日程，灯当前开着
+    TEST_ASSERT_TRUE(ctrl.apply_schedule(sc, cst_epoch(18, 0), 0, false, 0));
+    // 仅 epoch 变化不触发 Flash 重写
+    TEST_ASSERT_FALSE(ctrl.apply_schedule(sc, cst_epoch(18, 0, 10), 0, false, 10000));
+
+    ctrl.handle_command("a1", 10000);
+    TEST_ASSERT_TRUE(ctrl.relay_on());
+
+    // 18:00:10 断网；18:02:10（离线 120s < 180s）仍不抢控制权
+    ctrl.tick(10000, false);
+    TEST_ASSERT_FALSE(ctrl.tick(130000, false));
+    TEST_ASSERT_FALSE(ctrl.autonomous_mode());
+    TEST_ASSERT_TRUE(ctrl.relay_on());
+
+    // 18:03:10（离线 180s >= 180s，且已过 18:02）自动接管关灯！
+    TEST_ASSERT_TRUE(ctrl.tick(190000, false));
+    TEST_ASSERT_TRUE(ctrl.autonomous_mode());
+    TEST_ASSERT_FALSE(ctrl.relay_on());
+
+    // 离线期间按物理按键开灯 -> 进入本地手动覆盖至明天 07:48
+    ctrl.handle_button_toggle(200000, false);
+    TEST_ASSERT_TRUE(ctrl.relay_on());
+    TEST_ASSERT_TRUE(ctrl.manual.active);
+    TEST_ASSERT_EQUAL_INT64(cst_epoch(7, 48) + 86400, ctrl.manual.until_epoch);
+
+    // 覆盖期内保持亮灯
+    TEST_ASSERT_FALSE(ctrl.tick(260000, false));
+    TEST_ASSERT_TRUE(ctrl.relay_on());
+
+    // 恢复联网后退出离线自治
+    ctrl.tick(270000, true);
+    TEST_ASSERT_FALSE(ctrl.autonomous_mode());
+}
+
+void test_rtc_snapshot_survives_soft_reboot_with_clock_and_relay() {
+    PlugController before;
+    ScheduleConfig sc{true, true, 468, 1082, 28800};
+    before.apply_schedule(sc, cst_epoch(17, 55), 0, false, 1000);
+    before.handle_command("a1", 1000);
+
+    // 过了 5 分钟（18:00）触发看门狗软重启前保存 RTC 快照
+    auto snap = before.capture_rtc(301000, 0, 1);
+    TEST_ASSERT_TRUE(snap.verify());
+    TEST_ASSERT_EQUAL_UINT8(1, snap.relay_on);
+    TEST_ASSERT_EQUAL_INT64(cst_epoch(18, 0), snap.saved_epoch);
+
+    // 篡改任一字节校验失败
+    auto corrupted = snap;
+    corrupted.relay_on = 0;
+    TEST_ASSERT_FALSE(corrupted.verify());
+
+    // 新实例恢复：保持亮灯、恢复连续时钟（含 2s 启动偏移），继续离线 3 分钟到 18:03 自动灭灯
+    PlugController after;
+    after.schedule = sc;
+    after.restore_from_rtc(snap, 0, 2);
+    TEST_ASSERT_TRUE(after.relay_on());
+    TEST_ASSERT_TRUE(after.clock.valid());
+    TEST_ASSERT_EQUAL_INT64(cst_epoch(18, 0, 2), after.clock.now_epoch(0));
+
+    after.tick(0, false);
+    TEST_ASSERT_TRUE(after.tick(180000, false));
+    TEST_ASSERT_FALSE(after.relay_on());
+}
+
+void test_reconnect_backoff_wifi_reset_and_watchdog_reboot() {
+    ReconnectPolicy p;
+    TEST_ASSERT_TRUE(p.should_try_mqtt(0));
+    p.on_mqtt_attempt_failed(0);
+    TEST_ASSERT_EQUAL_UINT32(2000, p.current_mqtt_backoff_ms());
+    TEST_ASSERT_FALSE(p.should_try_mqtt(1500));
+    TEST_ASSERT_TRUE(p.should_try_mqtt(2000));
+
+    for (int i = 0; i < 6; ++i) p.on_mqtt_attempt_failed(2000 + i * 30000);
+    TEST_ASSERT_EQUAL_UINT32(30000, p.current_mqtt_backoff_ms());
+
+    // Wi-Fi 假连接但 MQTT 120s 不通 -> 触发 Wi-Fi 重建并进入 60s 冷却
+    p.observe_links(1000, true, false);
+    TEST_ASSERT_FALSE(p.should_reset_wifi(120999, true, false));
+    TEST_ASSERT_TRUE(p.should_reset_wifi(121000, true, false));
+    TEST_ASSERT_FALSE(p.should_reset_wifi(150000, true, false));
+
+    // MQTT 失联 5 分钟 -> 触发看门狗重启；OTA 或 AP 期间抑制
+    TEST_ASSERT_FALSE(p.should_watchdog_reboot(300999, false, false, false, 0));
+    TEST_ASSERT_TRUE(p.should_watchdog_reboot(301000, false, false, false, 0));
+    TEST_ASSERT_FALSE(p.should_watchdog_reboot(301000, false, true, false, 0));
+    TEST_ASSERT_FALSE(p.should_watchdog_reboot(301000, false, false, true, 0));
+
+    // 连续重启 >= 3 次后放宽到 10 分钟
+    TEST_ASSERT_FALSE(p.should_watchdog_reboot(301000, false, false, false, 3));
+    TEST_ASSERT_TRUE(p.should_watchdog_reboot(601000, false, false, false, 3));
+
+    // 连上后复位退避
+    p.on_mqtt_connected(700000);
+    TEST_ASSERT_EQUAL_UINT32(1000, p.current_mqtt_backoff_ms());
+}
+
+void test_led_double_blink_pattern() {
+    // 闪两下（0..150, 300..450）然后休息（450..1500）
+    TEST_ASSERT_TRUE(led_pattern_lit(LedPattern::DoubleBlink, 50));
+    TEST_ASSERT_FALSE(led_pattern_lit(LedPattern::DoubleBlink, 200));
+    TEST_ASSERT_TRUE(led_pattern_lit(LedPattern::DoubleBlink, 350));
+    TEST_ASSERT_FALSE(led_pattern_lit(LedPattern::DoubleBlink, 500));
+    TEST_ASSERT_FALSE(led_pattern_lit(LedPattern::DoubleBlink, 1400));
+}
+
+int main() {
+    UNITY_BEGIN();
+    RUN_TEST(test_safe_pin_whitelist);
+    RUN_TEST(test_light_window_normal_and_midnight_wrap);
+    RUN_TEST(test_next_boundary_epoch);
+    RUN_TEST(test_commands_and_pulse_fill_light);
+    RUN_TEST(test_offline_autonomous_takeover_and_manual_override);
+    RUN_TEST(test_rtc_snapshot_survives_soft_reboot_with_clock_and_relay);
+    RUN_TEST(test_reconnect_backoff_wifi_reset_and_watchdog_reboot);
+    RUN_TEST(test_led_double_blink_pattern);
+    return UNITY_END();
+}

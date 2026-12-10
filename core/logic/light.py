@@ -83,6 +83,8 @@ def light_state(node_id):
         "ignore_feedback_until": 0,
         "last_feedback_at": None,
         "pending_since": None,
+        "lwt_online": None,
+        "plug_meta": {},
     })
 
 
@@ -103,16 +105,44 @@ def record_light_feedback(node_id, status, now_ts=None):
     ts = time.time() if now_ts is None else now_ts
     ls["last_feedback_at"] = ts
     ls["pending_since"] = None
+    if ls.get("lwt_online") is False:
+        ls["lwt_online"] = True
     log_recovery(logger, f"light:offline:{node_id}", "✅ 节点 %s 补光灯插座已恢复在线", node_id)
     if status and ts > ls.get("ignore_feedback_until", 0):
         ls["status"] = status
+
+
+def record_light_status(node_id, data, now_ts=None):
+    """处理自研插座发来的 <topic>/status（含 MQTT LWT 遗嘱与轻量遥测）。"""
+    if not isinstance(data, dict):
+        return
+    ls = light_state(node_id)
+    ts = time.time() if now_ts is None else now_ts
+    online = data.get("online")
+    if online is False:
+        ls["lwt_online"] = False
+        log_failure(logger, f"light:offline:{node_id}", "⚠️ 节点 %s 补光灯插座已离线 (LWT)", node_id)
+        return
+    if online is True:
+        ls["lwt_online"] = True
+        ls["last_feedback_at"] = ts
+        ls["pending_since"] = None
+        meta = {}
+        for k in ("rssi", "ip", "mode", "fw", "build", "time_valid", "schedule_valid", "uptime_s"):
+            if k in data:
+                meta[k] = data[k]
+        ls["plug_meta"] = meta
+        log_recovery(logger, f"light:offline:{node_id}", "✅ 节点 %s 补光灯插座已恢复在线", node_id)
+        st = data.get("state")
+        if st in ("ON", "OFF") and ts > ls.get("ignore_feedback_until", 0):
+            ls["status"] = st
 
 
 def light_health(node_id, now_ts=None):
     """返回该节点补光灯插座的在线健康状态。
 
     online 取值：
-      - False: 发出指令或查询超过 LIGHT_ACK_TIMEOUT_SEC 仍未收到回报
+      - False: LWT 报告离线，或发出指令/查询超过 LIGHT_ACK_TIMEOUT_SEC 未收到回报
       - True:  已收到过回报，且当前无超时未响应的指令
       - None:  服务刚启动尚未完成首次探测
     """
@@ -120,16 +150,66 @@ def light_health(node_id, now_ts=None):
     ts = time.time() if now_ts is None else now_ts
     pending_since = ls.get("pending_since")
     last_feedback_at = ls.get("last_feedback_at")
-    if pending_since is not None and (ts - pending_since) >= LIGHT_ACK_TIMEOUT_SEC:
+    if ls.get("lwt_online") is False:
+        online = False
+    elif pending_since is not None and (ts - pending_since) >= LIGHT_ACK_TIMEOUT_SEC:
         online = False
     elif last_feedback_at is not None:
         online = True
     else:
         online = None
-    return {
+    result = {
         "online": online,
         "last_feedback_at": last_feedback_at,
     }
+    meta = ls.get("plug_meta")
+    if meta:
+        result["meta"] = dict(meta)
+    return result
+
+
+def publish_light_schedule(node_id, now=None):
+    """向自研插座下发当天生效的定时与校时信息到 <topic>/schedule (retained)。
+
+    旧版卖家固件不订阅子主题，发送对旧插座零副作用。
+    """
+    cfg = light_config(node_id)
+    client = state.global_mqtt_client
+    if cfg is None or not client:
+        return False
+    actuator = state.hardware_manager.actuators.get(node_id, {}).get(cfg.get("actuator_id", "light"))
+    topic = getattr(actuator, "topic", None)
+    if not topic:
+        return False
+
+    cur = datetime.now() if now is None else now
+    on_min, off_min = get_effective_light_times(node_id)
+    offset_td = cur.astimezone().utcoffset()
+    tz_offset = int(offset_td.total_seconds()) if offset_td is not None else 0
+    ls = light_state(node_id)
+    manual_until = 0
+    if ls.get("manual_override") and ls.get("manual_override_until") is not None:
+        try:
+            manual_until = int(ls["manual_override_until"].timestamp())
+        except (OSError, OverflowError, ValueError):
+            manual_until = 0
+
+    payload = {
+        "v": 1,
+        "enabled": bool(cfg.get("enabled", True)),
+        "on_min": int(on_min),
+        "off_min": int(off_min),
+        "tz_offset": tz_offset,
+        "epoch": int(time.time()),
+        "manual_until": manual_until,
+        "desired": ls.get("status", "OFF"),
+    }
+    try:
+        client.publish(f"{topic}/schedule", json.dumps(payload, separators=(",", ":")), retain=True)
+        return True
+    except Exception:
+        logger.warning("推送节点 %s 补光灯日程失败", node_id)
+        return False
 
 
 def query_light(node_id):
@@ -328,7 +408,9 @@ def _apply_node_schedule(node_id, now, force_republish=True):
         log_failure(logger, f"light:offline:{node_id}", "⚠️ 节点 %s 补光灯插座无响应（可能已离线）", node_id)
 
     if not light_config(node_id).get("enabled", True):
-        # 定时关闭时仍按保活周期或离线重试探测在线状态，但不改变开关状态
+        # 定时关闭时仍按保活周期或离线重试探测在线状态，并同步禁用态给自研插座
+        if force_republish:
+            publish_light_schedule(node_id, now=now)
         if force_republish or is_offline:
             query_light(node_id)
         return
@@ -370,6 +452,9 @@ def _apply_node_schedule(node_id, now, force_republish=True):
         if changed or force_republish:
             set_light(node_id, desired == "ON")
             sent = True
+
+    if sent:
+        publish_light_schedule(node_id, now=now)
 
     # 离线状态每分钟补发一次只读查询，避免偶发单次丢包误报一整轮 10 分钟，
     # 也能在用户拔插恢复后 1 分钟内消除离线提示。

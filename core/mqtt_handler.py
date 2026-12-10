@@ -17,10 +17,13 @@ def on_mqtt_connect(client, userdata, flags, reason_code, properties):
         from core.logic.maintenance import topics as maintenance_topics
         for topic in maintenance_topics():
             client.subscribe(topic)
+        from core.logic.plug_maintenance import topics as plug_maint_topics
+        for topic in plug_maint_topics():
+            client.subscribe(topic)
             
-        # 主动查询所有配置的 mqtt relay 状态。查询指令的字面量属于固件，
-        # 由驱动按配置决定，这里不该知道它长什么样
-        from core.logic.light import light_config, mark_light_command_sent
+        # 主动查询所有配置的 mqtt relay 状态，并向自研插座推送当前日程与校时。
+        # 查询指令的字面量属于固件，由驱动按配置决定，这里不该知道它长什么样
+        from core.logic.light import light_config, light_nodes, mark_light_command_sent, publish_light_schedule
         for node_id, acts in state.hardware_manager.actuators.items():
             cfg = light_config(node_id)
             light_act_id = cfg.get("actuator_id", "light") if cfg is not None else None
@@ -28,6 +31,8 @@ def on_mqtt_connect(client, userdata, flags, reason_code, properties):
                 if hasattr(actuator, "query"):
                     if actuator.query(client) and act_id == light_act_id:
                         mark_light_command_sent(node_id)
+        for node_id in light_nodes():
+            publish_light_schedule(node_id)
 
         # 连接建立后向所有支持远程配置的 ESP32 节点推送当前设置
         try:
@@ -124,13 +129,27 @@ def on_mqtt_message(client, userdata, msg):
             if not getattr(msg, "retain", False):
                 maintenance_receive(topic, data)
             return
+        from core.logic.plug_maintenance import receive as plug_maint_receive, topics as plug_maint_topics
+        if topic in plug_maint_topics():
+            if not getattr(msg, "retain", False):
+                plug_maint_receive(topic, data)
+            return
         
-        # 判断是否为某个继电器的反馈。回报只记到它所属节点的灯上——
+        # 判断是否为某个继电器的反馈或状态（LWT）。回报只记到它所属节点的灯上——
         # 以前全局只有一个 light_status，aqua 插座的回报会覆盖主节点的灯；
         # 不是灯的继电器（MQTT 水泵之类）的回报也不该被当成灯的状态。
         for node_id, acts in state.hardware_manager.actuators.items():
             for act_id, actuator in acts.items():
-                if getattr(actuator, "topic", None) != topic:
+                act_topic = getattr(actuator, "topic", None)
+                if not act_topic:
+                    continue
+                if topic == f"{act_topic}/status":
+                    from core.logic.light import light_config, record_light_status
+                    cfg = light_config(node_id)
+                    if cfg is not None and cfg.get("actuator_id", "light") == act_id:
+                        record_light_status(node_id, data)
+                    return
+                if act_topic != topic:
                     continue
                 from core.logic.light import light_config, record_light_feedback
                 cfg = light_config(node_id)

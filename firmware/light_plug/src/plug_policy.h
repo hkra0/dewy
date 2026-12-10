@@ -1,0 +1,514 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+
+namespace plug {
+
+constexpr uint32_t kOfflineTakeoverMs = 180u * 1000u;     // 断连 3 分钟后离线自治接管
+constexpr uint32_t kWifiResetDisconnectedMs = 45u * 1000u; // Wi-Fi 断开 45s 主动重建
+constexpr uint32_t kWifiResetMqttStuckMs = 120u * 1000u;   // Wi-Fi 假连但 MQTT 120s 不通重建
+constexpr uint32_t kWifiResetCooldownMs = 60u * 1000u;
+constexpr uint32_t kWatchdogRebootBaseMs = 300u * 1000u;   // 连续失联 5 分钟软重启
+constexpr uint32_t kWatchdogRebootSlowMs = 600u * 1000u;   // 连续重启 >=3 次后放宽到 10 分钟
+constexpr uint8_t kWatchdogSlowThreshold = 3;
+constexpr uint8_t kBootLoopThreshold = 3;                  // 开机 15s 内连续异常复位 3 次进安全模式
+constexpr uint32_t kBootStableMs = 15u * 1000u;
+constexpr uint32_t kMinBackoffMs = 1000u;
+constexpr uint32_t kMaxBackoffMs = 30000u;
+constexpr uint32_t kPulseMinSec = 1u;
+constexpr uint32_t kPulseMaxSec = 30u;
+constexpr uint32_t kRtcMagic = 0x44455759u;                // "DEWY"
+constexpr uint16_t kRtcVersion = 1u;
+
+// 仅开放 ESP-12F 安全可用引脚：严格排除 Flash (6..11) 与串口 (1, 3)。
+constexpr int8_t kSafePins[] = {0, 2, 4, 5, 12, 13, 14, 15, 16};
+constexpr size_t kSafePinCount = sizeof(kSafePins) / sizeof(kSafePins[0]);
+
+inline bool is_safe_pin(int8_t pin) {
+    for (size_t i = 0; i < kSafePinCount; ++i) {
+        if (kSafePins[i] == pin) return true;
+    }
+    return false;
+}
+
+inline bool is_valid_optional_pin(int8_t pin) {
+    return pin == -1 || is_safe_pin(pin);
+}
+
+struct PinConfig {
+    int8_t relay_pin = -1;
+    bool relay_active_low = false;
+    int8_t blue_led_pin = -1;
+    bool blue_led_active_low = true;
+    int8_t red_led_pin = -1;
+    bool red_led_active_low = false;
+    int8_t button_pin = -1;
+    bool button_active_low = true;
+
+    bool valid() const {
+        return is_valid_optional_pin(relay_pin) &&
+               is_valid_optional_pin(blue_led_pin) &&
+               is_valid_optional_pin(red_led_pin) &&
+               is_valid_optional_pin(button_pin);
+    }
+};
+
+struct ScheduleConfig {
+    bool valid = false;
+    bool enabled = true;
+    uint16_t on_min = 450;   // 07:30
+    uint16_t off_min = 1290; // 21:30
+    int32_t tz_offset = 28800;
+
+    bool equals_persistent(const ScheduleConfig& o) const {
+        return valid == o.valid &&
+               enabled == o.enabled &&
+               on_min == o.on_min &&
+               off_min == o.off_min &&
+               tz_offset == o.tz_offset;
+    }
+};
+
+struct ManualOverride {
+    bool active = false;
+    bool desired_on = false;
+    int64_t until_epoch = 0;
+};
+
+enum class LedPattern : uint8_t {
+    SolidOn = 0,       // Wi-Fi + MQTT 在线
+    FastBlink = 1,     // 正在连接 / 重连（~200ms 周期）
+    SlowBlink = 2,     // 未连接 / 离线自治（~1500ms 周期）
+    DoubleBlink = 3,   // 配网 AP 热点（闪两下停顿）
+};
+
+// 按毫秒时间计算蓝灯当前亮灭（用于主循环非阻塞渲染）
+inline bool led_pattern_lit(LedPattern pattern, uint32_t now_ms) {
+    switch (pattern) {
+        case LedPattern::SolidOn:
+            return true;
+        case LedPattern::FastBlink:
+            return (now_ms % 240u) < 120u;
+        case LedPattern::SlowBlink:
+            return (now_ms % 1500u) < 750u;
+        case LedPattern::DoubleBlink: {
+            uint32_t phase = now_ms % 1500u;
+            return (phase < 150u) || (phase >= 300u && phase < 450u);
+        }
+    }
+    return false;
+}
+
+inline uint32_t crc32_compute(const uint8_t* data, size_t len) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= data[i];
+        for (int b = 0; b < 8; ++b) {
+            crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+        }
+    }
+    return ~crc;
+}
+
+// 跨软重启保留在 ESP8266 RTC User Memory 中的快照（零 Flash 磨损）
+// 字段按自然对齐排布，总长严格 32 字节（在 32 位 ESP8266 与 64 位主机一致，无隐式填充）。
+struct RtcSnapshot {
+    uint32_t magic = kRtcMagic;
+    uint16_t version = kRtcVersion;
+    uint8_t relay_on = 0;
+    uint8_t time_valid = 0;
+    uint8_t manual_active = 0;
+    uint8_t manual_desired = 0;
+    uint8_t crash_streak = 0;
+    uint8_t watchdog_reboots = 0;
+    uint32_t reserved = 0;
+    int64_t saved_epoch = 0;
+    int64_t manual_until = 0;
+    uint32_t crc32 = 0;
+    uint32_t pad = 0;
+
+    void finalize() {
+        magic = kRtcMagic;
+        version = kRtcVersion;
+        reserved = 0;
+        pad = 0;
+        crc32 = crc32_compute(reinterpret_cast<const uint8_t*>(this),
+                              offsetof(RtcSnapshot, crc32));
+    }
+
+    bool verify() const {
+        if (magic != kRtcMagic || version != kRtcVersion) return false;
+        uint32_t expected = crc32_compute(reinterpret_cast<const uint8_t*>(this),
+                                          offsetof(RtcSnapshot, crc32));
+        return expected == crc32;
+    }
+};
+
+inline uint16_t local_minute_of_day(int64_t epoch_utc, int32_t tz_offset) {
+    int64_t local_sec = epoch_utc + static_cast<int64_t>(tz_offset);
+    int64_t sec_in_day = local_sec % 86400;
+    if (sec_in_day < 0) sec_in_day += 86400;
+    return static_cast<uint16_t>(sec_in_day / 60);
+}
+
+inline bool is_in_light_window(uint16_t cur_min, uint16_t on_min, uint16_t off_min) {
+    if (on_min == off_min) return false;
+    if (on_min < off_min) {
+        return cur_min >= on_min && cur_min < off_min;
+    }
+    return cur_min >= on_min || cur_min < off_min;
+}
+
+// 与 Python core/logic/light.py::compute_next_boundary 语义一致
+inline int64_t compute_next_boundary_epoch(int64_t now_epoch, int32_t tz_offset,
+                                           uint16_t on_min, uint16_t off_min) {
+    int64_t local_sec = now_epoch + static_cast<int64_t>(tz_offset);
+    int64_t sec_in_day = local_sec % 86400;
+    if (sec_in_day < 0) sec_in_day += 86400;
+    int64_t day_start_utc = now_epoch - sec_in_day;
+    uint16_t cur_min = static_cast<uint16_t>(sec_in_day / 60);
+
+    uint16_t b0 = on_min < off_min ? on_min : off_min;
+    uint16_t b1 = on_min < off_min ? off_min : on_min;
+    if (b0 > cur_min) return day_start_utc + static_cast<int64_t>(b0) * 60;
+    if (b1 > cur_min) return day_start_utc + static_cast<int64_t>(b1) * 60;
+    return day_start_utc + 86400 + static_cast<int64_t>(b0) * 60;
+}
+
+class SoftClock {
+public:
+    void sync(int64_t epoch_utc, uint32_t now_ms) {
+        if (epoch_utc < 1700000000LL) return;
+        base_epoch_ = epoch_utc;
+        base_ms_ = now_ms;
+        valid_ = true;
+    }
+
+    bool valid() const { return valid_; }
+
+    int64_t now_epoch(uint32_t now_ms) {
+        if (!valid_) return 0;
+        uint32_t elapsed_ms = now_ms - base_ms_;
+        if (elapsed_ms >= 1000u) {
+            uint32_t elapsed_sec = elapsed_ms / 1000u;
+            base_epoch_ += static_cast<int64_t>(elapsed_sec);
+            base_ms_ += elapsed_sec * 1000u;
+        }
+        return base_epoch_;
+    }
+
+private:
+    bool valid_ = false;
+    int64_t base_epoch_ = 0;
+    uint32_t base_ms_ = 0;
+};
+
+enum class CommandAction : uint8_t {
+    Ignored = 0,
+    SetOn = 1,
+    SetOff = 2,
+    Query = 3,
+    Pulse = 4,
+};
+
+struct CommandResult {
+    CommandAction action = CommandAction::Ignored;
+    bool relay_changed = false;
+    bool should_report = false;
+    uint32_t pulse_sec = 0;
+};
+
+class PlugController {
+public:
+    SoftClock clock;
+    ScheduleConfig schedule;
+    ManualOverride manual;
+
+    bool relay_on() const { return relay_on_; }
+    bool autonomous_mode() const { return autonomous_mode_; }
+    bool pulse_active() const { return pulse_active_; }
+
+    void restore_from_rtc(const RtcSnapshot& snap, uint32_t now_ms, int64_t boot_drift_sec = 2) {
+        relay_on_ = snap.relay_on != 0;
+        if (snap.time_valid && snap.saved_epoch >= 1700000000LL) {
+            clock.sync(snap.saved_epoch + boot_drift_sec, now_ms);
+        }
+        if (snap.manual_active) {
+            manual.active = true;
+            manual.desired_on = snap.manual_desired != 0;
+            manual.until_epoch = snap.manual_until;
+        }
+    }
+
+    RtcSnapshot capture_rtc(uint32_t now_ms, uint8_t crash_streak, uint8_t watchdog_reboots) {
+        RtcSnapshot snap{};
+        snap.relay_on = relay_on_ ? 1 : 0;
+        snap.time_valid = clock.valid() ? 1 : 0;
+        snap.saved_epoch = clock.valid() ? clock.now_epoch(now_ms) : 0;
+        snap.manual_active = manual.active ? 1 : 0;
+        snap.manual_desired = manual.desired_on ? 1 : 0;
+        snap.manual_until = manual.until_epoch;
+        snap.crash_streak = crash_streak;
+        snap.watchdog_reboots = watchdog_reboots;
+        snap.finalize();
+        return snap;
+    }
+
+    CommandResult handle_command(const char* cmd, uint32_t now_ms) {
+        CommandResult res{};
+        if (!cmd || !cmd[0]) return res;
+
+        if (std::strcmp(cmd, "a1") == 0) {
+            res.action = CommandAction::SetOn;
+            res.should_report = true;
+            pulse_active_ = false;
+            if (!relay_on_) {
+                relay_on_ = true;
+                res.relay_changed = true;
+            }
+            return res;
+        }
+        if (std::strcmp(cmd, "b1") == 0) {
+            res.action = CommandAction::SetOff;
+            res.should_report = true;
+            pulse_active_ = false;
+            if (relay_on_) {
+                relay_on_ = false;
+                res.relay_changed = true;
+            }
+            return res;
+        }
+        if (std::strcmp(cmd, "q1") == 0) {
+            res.action = CommandAction::Query;
+            res.should_report = true;
+            return res;
+        }
+        if (std::strncmp(cmd, "c1=", 3) == 0) {
+            char* endp = nullptr;
+            long val = std::strtol(cmd + 3, &endp, 10);
+            if (endp == cmd + 3 || *endp != '\0' || val <= 0) {
+                return res;
+            }
+            uint32_t sec = static_cast<uint32_t>(val);
+            if (sec < kPulseMinSec) sec = kPulseMinSec;
+            if (sec > kPulseMaxSec) sec = kPulseMaxSec;
+            res.action = CommandAction::Pulse;
+            res.pulse_sec = sec;
+            res.should_report = true;
+            // 若灯原本就亮着，拍照补光结束后保持原状，不误灭
+            if (!pulse_active_) {
+                pulse_restore_on_ = relay_on_;
+            }
+            pulse_active_ = true;
+            pulse_end_ms_ = now_ms + sec * 1000u;
+            if (!relay_on_) {
+                relay_on_ = true;
+                res.relay_changed = true;
+            }
+            return res;
+        }
+        return res;
+    }
+
+    // 处理来自树莓派的 <topic>/schedule；返回持久化字段是否变更（决定是否写 LittleFS）
+    bool apply_schedule(const ScheduleConfig& incoming, int64_t epoch_utc,
+                        int64_t manual_until, bool manual_desired, uint32_t now_ms) {
+        if (epoch_utc >= 1700000000LL) {
+            clock.sync(epoch_utc, now_ms);
+        }
+        if (manual_until > 0) {
+            manual.active = true;
+            manual.until_epoch = manual_until;
+            manual.desired_on = manual_desired;
+        } else {
+            manual.active = false;
+            manual.until_epoch = 0;
+        }
+        bool changed = !schedule.equals_persistent(incoming);
+        if (changed) {
+            schedule = incoming;
+        }
+        return changed;
+    }
+
+    // 物理按键短按：立刻翻转继电器；离线且有有效日程与时钟时进入本地手动覆盖至下一个边界
+    bool handle_button_toggle(uint32_t now_ms, bool mqtt_connected) {
+        pulse_active_ = false;
+        relay_on_ = !relay_on_;
+        if (!mqtt_connected && schedule.valid && schedule.enabled && clock.valid()) {
+            int64_t now_ep = clock.now_epoch(now_ms);
+            manual.active = true;
+            manual.desired_on = relay_on_;
+            manual.until_epoch = compute_next_boundary_epoch(
+                now_ep, schedule.tz_offset, schedule.on_min, schedule.off_min);
+        }
+        return true;
+    }
+
+    // 主循环周期推进：处理脉冲到期与离线自治切换；返回继电器状态是否发生变化
+    bool tick(uint32_t now_ms, bool mqtt_connected) {
+        bool changed = false;
+
+        if (pulse_active_ && static_cast<int32_t>(now_ms - pulse_end_ms_) >= 0) {
+            pulse_active_ = false;
+            if (relay_on_ != pulse_restore_on_) {
+                relay_on_ = pulse_restore_on_;
+                changed = true;
+            }
+        }
+
+        if (mqtt_connected) {
+            disconnected_tracked_ = false;
+            autonomous_mode_ = false;
+            return changed;
+        }
+
+        if (!disconnected_tracked_) {
+            disconnected_tracked_ = true;
+            disconnected_since_ms_ = now_ms;
+        }
+
+        uint32_t offline_ms = now_ms - disconnected_since_ms_;
+        if (offline_ms < kOfflineTakeoverMs || pulse_active_) {
+            return changed;
+        }
+
+        if (!schedule.valid || !schedule.enabled || !clock.valid()) {
+            autonomous_mode_ = false;
+            return changed;
+        }
+
+        autonomous_mode_ = true;
+        int64_t now_ep = clock.now_epoch(now_ms);
+        if (manual.active && now_ep >= manual.until_epoch) {
+            manual.active = false;
+            manual.until_epoch = 0;
+        }
+
+        bool desired = manual.active
+            ? manual.desired_on
+            : is_in_light_window(local_minute_of_day(now_ep, schedule.tz_offset),
+                                 schedule.on_min, schedule.off_min);
+        if (relay_on_ != desired) {
+            relay_on_ = desired;
+            changed = true;
+        }
+        return changed;
+    }
+
+    LedPattern blue_led_pattern(bool ap_mode, bool wifi_connected, bool mqtt_connected) const {
+        if (ap_mode) return LedPattern::DoubleBlink;
+        if (wifi_connected && mqtt_connected) return LedPattern::SolidOn;
+        if (autonomous_mode_) return LedPattern::SlowBlink;
+        if (wifi_connected) return LedPattern::FastBlink; // Wi-Fi 已通，正在连 MQTT
+        // 刚断网前 60 秒快闪（积极尝试重连），超过 60 秒慢闪（未连接）
+        if (disconnected_tracked_ && !wifi_connected) {
+            return wifi_connecting_fast_ ? LedPattern::FastBlink : LedPattern::SlowBlink;
+        }
+        return LedPattern::FastBlink;
+    }
+
+    void set_wifi_connecting_fast(bool fast) { wifi_connecting_fast_ = fast; }
+
+private:
+    bool relay_on_ = false;
+    bool autonomous_mode_ = false;
+    bool pulse_active_ = false;
+    bool pulse_restore_on_ = false;
+    uint32_t pulse_end_ms_ = 0;
+    bool disconnected_tracked_ = false;
+    uint32_t disconnected_since_ms_ = 0;
+    bool wifi_connecting_fast_ = true;
+};
+
+class ReconnectPolicy {
+public:
+    uint32_t current_mqtt_backoff_ms() const { return mqtt_backoff_ms_; }
+
+    void on_mqtt_connected(uint32_t now_ms) {
+        mqtt_backoff_ms_ = kMinBackoffMs;
+        mqtt_down_tracked_ = false;
+        wifi_down_tracked_ = false;
+        last_mqtt_attempt_ms_ = now_ms;
+    }
+
+    bool should_try_mqtt(uint32_t now_ms) const {
+        if (!attempted_once_) return true;
+        return static_cast<uint32_t>(now_ms - last_mqtt_attempt_ms_) >= mqtt_backoff_ms_;
+    }
+
+    void on_mqtt_attempt_failed(uint32_t now_ms) {
+        attempted_once_ = true;
+        last_mqtt_attempt_ms_ = now_ms;
+        uint32_t next = mqtt_backoff_ms_ * 2u;
+        mqtt_backoff_ms_ = next > kMaxBackoffMs ? kMaxBackoffMs : next;
+    }
+
+    void observe_links(uint32_t now_ms, bool wifi_ok, bool mqtt_ok) {
+        if (wifi_ok) {
+            wifi_down_tracked_ = false;
+        } else if (!wifi_down_tracked_) {
+            wifi_down_tracked_ = true;
+            wifi_down_since_ms_ = now_ms;
+        }
+
+        if (mqtt_ok) {
+            mqtt_down_tracked_ = false;
+        } else if (!mqtt_down_tracked_) {
+            mqtt_down_tracked_ = true;
+            mqtt_down_since_ms_ = now_ms;
+        }
+    }
+
+    bool should_reset_wifi(uint32_t now_ms, bool wifi_ok, bool mqtt_ok) {
+        if (mqtt_ok) return false;
+        if (wifi_reset_cooldown_active_ &&
+            static_cast<uint32_t>(now_ms - last_wifi_reset_ms_) < kWifiResetCooldownMs) {
+            return false;
+        }
+        bool trigger = false;
+        if (!wifi_ok && wifi_down_tracked_ &&
+            static_cast<uint32_t>(now_ms - wifi_down_since_ms_) >= kWifiResetDisconnectedMs) {
+            trigger = true;
+        } else if (wifi_ok && mqtt_down_tracked_ &&
+                   static_cast<uint32_t>(now_ms - mqtt_down_since_ms_) >= kWifiResetMqttStuckMs) {
+            trigger = true;
+        }
+        if (trigger) {
+            wifi_reset_cooldown_active_ = true;
+            last_wifi_reset_ms_ = now_ms;
+            if (!wifi_ok) wifi_down_since_ms_ = now_ms;
+        }
+        return trigger;
+    }
+
+    bool should_watchdog_reboot(uint32_t now_ms, bool mqtt_ok, bool ota_active,
+                                bool ap_active, uint8_t watchdog_reboots) const {
+        if (mqtt_ok || ota_active || ap_active || !mqtt_down_tracked_) return false;
+        uint32_t threshold = watchdog_reboots >= kWatchdogSlowThreshold
+            ? kWatchdogRebootSlowMs
+            : kWatchdogRebootBaseMs;
+        return static_cast<uint32_t>(now_ms - mqtt_down_since_ms_) >= threshold;
+    }
+
+    uint32_t mqtt_down_duration_ms(uint32_t now_ms) const {
+        if (!mqtt_down_tracked_) return 0;
+        return now_ms - mqtt_down_since_ms_;
+    }
+
+private:
+    bool attempted_once_ = false;
+    uint32_t mqtt_backoff_ms_ = kMinBackoffMs;
+    uint32_t last_mqtt_attempt_ms_ = 0;
+    bool wifi_down_tracked_ = false;
+    uint32_t wifi_down_since_ms_ = 0;
+    bool mqtt_down_tracked_ = false;
+    uint32_t mqtt_down_since_ms_ = 0;
+    bool wifi_reset_cooldown_active_ = false;
+    uint32_t last_wifi_reset_ms_ = 0;
+};
+
+}  // namespace plug

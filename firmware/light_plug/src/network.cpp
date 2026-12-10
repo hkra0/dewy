@@ -1,0 +1,299 @@
+#include "network.h"
+#include "ap_portal.h"
+#include "hardware.h"
+#include "plug_log.h"
+#include "plug_maint.h"
+#include <ArduinoJson.h>
+#include <ESP8266WiFi.h>
+#include <PubSubClient.h>
+#include <ctime>
+
+#ifndef DEWY_FW_VERSION
+#define DEWY_FW_VERSION "dewy-plug-1.0.0"
+#endif
+
+static RuntimeConfig* g_cfg = nullptr;
+static plug::PlugController* g_ctrl = nullptr;
+static plug::ReconnectPolicy g_reconnect;
+static WiFiClient g_wifi_client;
+static PubSubClient g_mqtt(g_wifi_client);
+
+static bool g_safe_mode = false;
+static uint8_t g_watchdog_reboots = 0;
+static uint8_t g_crash_streak = 0;
+static bool g_was_wifi = false;
+static uint32_t g_last_status_pub_ms = 0;
+static uint32_t g_last_ntp_check_ms = 0;
+static bool g_ntp_configured = false;
+
+static PlugTelemetry build_telemetry(uint32_t now_ms) {
+    PlugTelemetry t;
+    t.relay_on = g_ctrl->relay_on();
+    t.autonomous_mode = g_ctrl->autonomous_mode();
+    t.safe_mode = g_safe_mode;
+    t.time_valid = g_ctrl->clock.valid();
+    t.now_epoch = t.time_valid ? g_ctrl->clock.now_epoch(now_ms) : 0;
+    t.rssi = WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0;
+    t.uptime_s = now_ms / 1000u;
+    t.watchdog_reboots = g_watchdog_reboots;
+    t.crash_streak = g_crash_streak;
+    t.ip = WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : "";
+    t.schedule = g_ctrl->schedule;
+    t.pins = g_cfg->pins;
+    return t;
+}
+
+static bool mqtt_publish_raw(const char* topic, const char* payload, bool retain) {
+    if (!g_mqtt.connected()) return false;
+    return g_mqtt.publish(topic, payload, retain);
+}
+
+static void publish_lwt_status(uint32_t now_ms) {
+    if (!g_mqtt.connected()) return;
+    JsonDocument doc;
+    doc["online"] = true;
+    doc["state"] = g_ctrl->relay_on() ? "ON" : "OFF";
+    doc["mode"] = g_safe_mode ? "safe_mode" : (g_ctrl->autonomous_mode() ? "autonomous" : "online");
+    doc["rssi"] = WiFi.RSSI();
+    doc["ip"] = WiFi.localIP().toString();
+    doc["uptime_s"] = now_ms / 1000u;
+    doc["fw"] = DEWY_FW_VERSION;
+    doc["build"] = plug_maint_build_id();
+    doc["time_valid"] = g_ctrl->clock.valid();
+    doc["schedule_valid"] = g_ctrl->schedule.valid;
+    doc["reset_reason"] = ESP.getResetReason();
+
+    String out;
+    serializeJson(doc, out);
+    String topic = g_cfg->topic + "/status";
+    g_mqtt.publish(topic.c_str(), out.c_str(), true);
+    g_last_status_pub_ms = now_ms;
+}
+
+void network_report_relay_state() {
+    if (!g_mqtt.connected() || !g_cfg || !g_ctrl) return;
+    JsonDocument doc;
+    doc["information"] = g_ctrl->relay_on() ? "n1" : "f1";
+    doc["id"] = g_cfg->client_id;
+    String out;
+    serializeJson(doc, out);
+    g_mqtt.publish(g_cfg->topic.c_str(), out.c_str(), false);
+    publish_lwt_status(millis());
+}
+
+void network_save_rtc_and_reboot(const char* reason) {
+    bool is_wd = (reason && strcmp(reason, "watchdog") == 0);
+    uint8_t next_wd = is_wd ? static_cast<uint8_t>(g_watchdog_reboots < 250 ? g_watchdog_reboots + 1 : 250) : 0;
+    // 优雅重启（远程重启/OTA/看门狗重启）不属于开机崩溃，清零 crash_streak
+    plug::RtcSnapshot snap = g_ctrl->capture_rtc(millis(), 0, next_wd);
+    storage_write_rtc(snap);
+    plug_log.logf("Rebooting (%s), relay=%d time_valid=%d",
+                  reason ? reason : "unknown", snap.relay_on, snap.time_valid);
+    delay(80);
+    ESP.restart();
+}
+
+void network_mark_boot_stable() {
+    if (g_crash_streak != 0) {
+        g_crash_streak = 0;
+        plug::RtcSnapshot snap = g_ctrl->capture_rtc(millis(), 0, g_watchdog_reboots);
+        storage_write_rtc(snap);
+    }
+}
+
+static void on_pins_updated() {
+    if (!g_safe_mode) {
+        hardware_apply_pins(g_cfg->pins, g_ctrl->relay_on());
+    }
+}
+
+static void on_mqtt_callback(char* topic, byte* payload, unsigned int length) {
+    if (!g_cfg || !g_ctrl || !payload || length == 0) return;
+    uint32_t now_ms = millis();
+
+    String maint_topic = g_cfg->topic + "/plug/set";
+    if (maint_topic.equals(topic)) {
+        plug_maint_handle_message(payload, length, build_telemetry(now_ms));
+        return;
+    }
+
+    if (g_safe_mode) return;
+
+    String sched_topic = g_cfg->topic + "/schedule";
+    if (sched_topic.equals(topic)) {
+        JsonDocument doc;
+        if (deserializeJson(doc, payload, length)) return;
+        uint16_t on_min = doc["on_min"] | 450;
+        uint16_t off_min = doc["off_min"] | 1290;
+        if (on_min >= 1440 || off_min >= 1440) return;
+
+        plug::ScheduleConfig incoming;
+        incoming.valid = true;
+        incoming.enabled = doc["enabled"] | true;
+        incoming.on_min = on_min;
+        incoming.off_min = off_min;
+        incoming.tz_offset = doc["tz_offset"] | 28800;
+
+        int64_t epoch = doc["epoch"] | 0LL;
+        int64_t manual_until = doc["manual_until"] | 0LL;
+        const char* desired = doc["desired"] | "";
+        bool manual_desired = strcmp(desired, "ON") == 0;
+
+        bool changed = g_ctrl->apply_schedule(incoming, epoch, manual_until, manual_desired, now_ms);
+        if (changed) {
+            storage_save_schedule(g_ctrl->schedule);
+            plug_log.logf("Schedule updated: en=%d %02u:%02u-%02u:%02u",
+                          incoming.enabled ? 1 : 0,
+                          incoming.on_min / 60, incoming.on_min % 60,
+                          incoming.off_min / 60, incoming.off_min % 60);
+        }
+        return;
+    }
+
+    if (g_cfg->topic.equals(topic)) {
+        JsonDocument doc;
+        if (deserializeJson(doc, payload, length)) return;
+        // 关键防回环：只响应包含 command 的指令包，忽略自身发出的 information 回报包
+        if (!doc["command"].is<const char*>()) return;
+        const char* cmd = doc["command"].as<const char*>();
+        auto res = g_ctrl->handle_command(cmd, now_ms);
+        if (res.relay_changed) {
+            hardware_set_relay(g_ctrl->relay_on());
+            plug_log.logf("Cmd %s -> relay %s", cmd, g_ctrl->relay_on() ? "ON" : "OFF");
+        }
+        if (res.should_report) {
+            network_report_relay_state();
+        }
+    }
+}
+
+static void start_wifi_sta() {
+    WiFi.persistent(false);
+    WiFi.mode(WIFI_STA);
+    WiFi.setSleepMode(WIFI_NONE_SLEEP);
+    WiFi.setOutputPower(20.5f);
+    WiFi.setAutoReconnect(true);
+    WiFi.hostname(g_cfg->client_id);
+    WiFi.begin(g_cfg->wifi_ssid.c_str(), g_cfg->wifi_pass.c_str());
+    plug_log.logf("WiFi STA connecting to %s", g_cfg->wifi_ssid.c_str());
+}
+
+void network_init(RuntimeConfig& cfg,
+                  plug::PlugController& ctrl,
+                  bool safe_mode,
+                  uint8_t watchdog_reboots,
+                  uint8_t crash_streak) {
+    g_cfg = &cfg;
+    g_ctrl = &ctrl;
+    g_safe_mode = safe_mode;
+    g_watchdog_reboots = watchdog_reboots;
+    g_crash_streak = crash_streak;
+
+    g_mqtt.setBufferSize(2048);
+    g_mqtt.setKeepAlive(30);
+    g_mqtt.setSocketTimeout(2);
+    g_mqtt.setCallback(on_mqtt_callback);
+
+    plug_maint_init(cfg, mqtt_publish_raw, network_save_rtc_and_reboot, on_pins_updated);
+
+    if (cfg.wifi_ssid.isEmpty()) {
+        plug_log.logf("No WiFi SSID configured, entering AP portal");
+        ap_portal_start(cfg);
+        return;
+    }
+
+    start_wifi_sta();
+}
+
+static void try_sync_ntp(uint32_t now_ms) {
+    if (static_cast<uint32_t>(now_ms - g_last_ntp_check_ms) < 5000u) return;
+    g_last_ntp_check_ms = now_ms;
+    time_t t = time(nullptr);
+    if (t >= 1700000000L) {
+        g_ctrl->clock.sync(static_cast<int64_t>(t), now_ms);
+    }
+}
+
+void network_loop(uint32_t now_ms) {
+    if (ap_portal_active()) {
+        ap_portal_loop(now_ms);
+        return;
+    }
+
+    bool wifi_ok = (WiFi.status() == WL_CONNECTED);
+    bool mqtt_ok = wifi_ok && g_mqtt.connected();
+
+    g_reconnect.observe_links(now_ms, wifi_ok, mqtt_ok);
+    g_ctrl->set_wifi_connecting_fast(g_reconnect.mqtt_down_duration_ms(now_ms) < 60000u);
+
+    if (wifi_ok) {
+        if (!g_was_wifi) {
+            g_was_wifi = true;
+            plug_log.logf("WiFi connected ip=%s rssi=%d", WiFi.localIP().toString().c_str(), WiFi.RSSI());
+            if (!g_ntp_configured) {
+                configTime(0, 0, "ntp.aliyun.com", "pool.ntp.org");
+                g_ntp_configured = true;
+            }
+        }
+        try_sync_ntp(now_ms);
+
+        if (!mqtt_ok && g_reconnect.should_try_mqtt(now_ms)) {
+            g_mqtt.setServer(g_cfg->mqtt_host.c_str(), g_cfg->mqtt_port);
+            String lwt_topic = g_cfg->topic + "/status";
+            const char* lwt_msg = "{\"online\":false}";
+            bool ok = g_mqtt.connect(g_cfg->client_id.c_str(),
+                                     nullptr, nullptr,
+                                     lwt_topic.c_str(), 1, true, lwt_msg, true);
+            if (ok) {
+                g_reconnect.on_mqtt_connected(now_ms);
+                g_watchdog_reboots = 0;
+                g_mqtt.subscribe(g_cfg->topic.c_str());
+                g_mqtt.subscribe((g_cfg->topic + "/schedule").c_str());
+                if (plug_maint_enabled()) {
+                    g_mqtt.subscribe((g_cfg->topic + "/plug/set").c_str(), 1);
+                }
+                plug_log.logf("MQTT connected host=%s:%u", g_cfg->mqtt_host.c_str(), g_cfg->mqtt_port);
+                network_report_relay_state();
+                plug_maint_on_connected(build_telemetry(now_ms));
+                mqtt_ok = true;
+            } else {
+                g_reconnect.on_mqtt_attempt_failed(now_ms);
+                plug_log.logf("MQTT connect failed rc=%d backoff=%lums",
+                              g_mqtt.state(),
+                              static_cast<unsigned long>(g_reconnect.current_mqtt_backoff_ms()));
+            }
+        }
+        if (mqtt_ok) {
+            g_mqtt.loop();
+            if (static_cast<uint32_t>(now_ms - g_last_status_pub_ms) >= 60000u) {
+                publish_lwt_status(now_ms);
+            }
+        }
+    } else {
+        g_was_wifi = false;
+    }
+
+    if (g_reconnect.should_reset_wifi(now_ms, wifi_ok, mqtt_ok)) {
+        plug_log.logf("Link stuck (wifi=%d mqtt=%d), rebuilding WiFi STA", wifi_ok ? 1 : 0, mqtt_ok ? 1 : 0);
+        g_mqtt.disconnect();
+        WiFi.disconnect(false);
+        start_wifi_sta();
+    }
+
+    if (g_reconnect.should_watchdog_reboot(now_ms, mqtt_ok,
+                                           plug_maint_ota_active(), ap_portal_active(),
+                                           g_watchdog_reboots)) {
+        network_save_rtc_and_reboot("watchdog");
+        return;
+    }
+
+    plug_maint_tick(now_ms, mqtt_ok, build_telemetry(now_ms));
+}
+
+bool network_wifi_connected() {
+    return WiFi.status() == WL_CONNECTED;
+}
+
+bool network_mqtt_connected() {
+    return WiFi.status() == WL_CONNECTED && g_mqtt.connected();
+}

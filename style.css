@@ -1895,7 +1895,8 @@ input:checked+.slider:before {
 }
 #maintenance-progress { width: 100%; accent-color: var(--accent); }
 #maintenance-status { white-space: pre-wrap; overflow-wrap: anywhere; }
-#maintenance-feedback {
+#maintenance-feedback,
+#plug-debug-feedback {
     color: var(--danger);
     border: 1px solid var(--danger);
     border-radius: var(--radius-sm);
@@ -1903,3 +1904,67 @@ input:checked+.slider:before {
     white-space: pre-wrap;
     overflow-wrap: anywhere;
 }
+
+#plug-debug-log {
+    max-height: 18rem;
+    min-height: 6rem;
+    overflow: auto;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    background: var(--bg-color);
+    color: var(--text-muted);
+    border-radius: var(--radius-sm);
+    padding: 0.85rem;
+}
+#plug-debug-progress { width: 100%; accent-color: var(--accent); }
+#plug-debug-status { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 0.9rem; line-height: 1.5; }
+.plug-actions-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 10px 0;
+}
+.plug-actions-row .form-action-btn {
+    flex: 1 1 110px;
+    margin-top: 0;
+}
+.plug-sub-collapsible {
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-sm);
+    padding: 10px 12px;
+    margin: 10px 0;
+}
+.plug-sub-collapsible > summary {
+    cursor: pointer;
+    font-weight: 500;
+    font-size: 0.92rem;
+}
+.plug-sub-body { margin-top: 10px; }
+.plug-gpio-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
+    gap: 8px;
+    margin: 10px 0 14px;
+}
+.plug-gpio-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 8px;
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-sm);
+    font-size: 0.82rem;
+}
+.plug-gpio-btns { display: inline-flex; gap: 4px; }
+.plug-mini-btn {
+    padding: 2px 7px;
+    font-size: 0.75rem;
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    background: var(--card-bg);
+    color: var(--text-color);
+    cursor: pointer;
+}
+.plug-mini-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.plug-pin-ctrl { display: inline-flex; align-items: center; gap: 8px; }
+.plug-inv { font-size: 0.8rem; color: var(--text-muted); display: inline-flex; align-items: center; gap: 4px; }

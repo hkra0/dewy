@@ -390,9 +390,10 @@ class HardwareManager:
                 topics.append(node_info["topic"])
             if "config_topic" in node_info:
                 topics.append(f"{node_info['config_topic']}/state")
-        # Add topics from MQTT actuators
+        # Add topics from MQTT actuators (including optional LWT/status subtopic)
         for node_id in self.actuators:
             for actuator in self.actuators[node_id].values():
-                if hasattr(actuator, "topic"):
+                if hasattr(actuator, "topic") and actuator.topic:
                     topics.append(actuator.topic)
+                    topics.append(f"{actuator.topic}/status")
         return list(set(topics))

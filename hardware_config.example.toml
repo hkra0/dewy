@@ -105,6 +105,9 @@ topic = "YOUR_MQTT_RELAY_TOPIC"
 # pulse_command = "c1={duration}"   # timed pulse; {duration} is seconds
 # on_feedback = "n1"                # substring of the `information` field
 # off_feedback = "f1"
+# Optional: for dewy's self-hosted ESP8266 plug firmware (firmware/light_plug/):
+# client_id = "dewy_plug_main"
+# maintenance_key = "<64-char random hex for HMAC-signed debug & OTA>"
 
 # ---- Camera ----
 # Delete this section if the node has no camera; the camera UI then stays hidden.

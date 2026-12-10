@@ -13,6 +13,7 @@ import core.config as config
 import core.state as state
 from core.logic.feeding import has_feeding_control
 from core.logic.light import light_nodes
+from core.logic.plug_maintenance import has_plug_maintenance
 
 
 def node_capabilities(node_id):
@@ -42,5 +43,6 @@ def node_capabilities(node_id):
         "soil_calibration": bool(hm.calibratable_sensors(node_id)),
         "node_settings": has_node_settings,
         "maintenance": bool(hm.mqtt_nodes.get(node_id, {}).get("config_topic")),
+        "plug_maintenance": has_plug_maintenance(node_id),
         "feeding": has_feeding_control(node_id),
     }
