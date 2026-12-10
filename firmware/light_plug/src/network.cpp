@@ -217,7 +217,7 @@ void network_init(RuntimeConfig& cfg,
 }
 
 static void try_sync_ntp(uint32_t now_ms) {
-    if (static_cast<uint32_t>(now_ms - g_last_ntp_check_ms) < 5000u) return;
+    if (plug::elapsed_since(now_ms, g_last_ntp_check_ms) < 5000u) return;
     g_last_ntp_check_ms = now_ms;
     time_t t = time(nullptr);
     if (t >= 1700000000L) {
@@ -284,8 +284,8 @@ void network_loop(uint32_t now_ms) {
                 g_pending_maint = false;
                 plug_maint_handle_message(g_pending_maint_buf, g_pending_maint_len, build_telemetry(now_ms));
             }
-            if (static_cast<uint32_t>(now_ms - g_last_status_pub_ms) >= 60000u) {
-                publish_lwt_status(now_ms);
+            if (plug::elapsed_since(millis(), g_last_status_pub_ms) >= 60000u) {
+                publish_lwt_status(millis());
             }
         }
     } else {

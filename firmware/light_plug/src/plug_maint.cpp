@@ -461,6 +461,8 @@ void plug_maint_handle_message(const uint8_t* payload, size_t length, const Plug
 }
 
 void plug_maint_tick(uint32_t now_ms, bool mqtt_connected, const PlugTelemetry& tel) {
+    // 总是取最新 millis()，防止同轮内前面回调耗时推进了时间戳导致下溢
+    now_ms = millis();
     if (g_pending_reboot && static_cast<int32_t>(now_ms - g_reboot_at_ms) >= 0) {
         g_pending_reboot = false;
         if (g_reboot) g_reboot(g_reboot_reason);
@@ -468,7 +470,7 @@ void plug_maint_tick(uint32_t now_ms, bool mqtt_connected, const PlugTelemetry& 
         return;
     }
 
-    if (g_ota_active && static_cast<uint32_t>(now_ms - g_ota_last_activity_ms) >= 30000u) {
+    if (g_ota_active && plug::elapsed_since(now_ms, g_ota_last_activity_ms) >= 30000u) {
         abort_ota_local("idle_timeout");
     }
 
@@ -477,14 +479,14 @@ void plug_maint_tick(uint32_t now_ms, bool mqtt_connected, const PlugTelemetry& 
     // 优先把积压的日志行逐行推出（每轮最多 1 行防阻塞）
     char line[PlugLog::kLineLen];
     if (plug_log.pop(line, sizeof(line))) {
-        g_last_heartbeat_ms = now_ms;
+        g_last_heartbeat_ms = millis();
         publish_signed_report(tel, nullptr, nullptr, -1, nullptr, false, line);
         return;
     }
 
     // 平时每 5 秒发一次轻量心跳（与 aqua 节点一致，Pi 20 秒超时判在线）
-    if (static_cast<uint32_t>(now_ms - g_last_heartbeat_ms) >= 5000u) {
-        g_last_heartbeat_ms = now_ms;
+    if (plug::elapsed_since(now_ms, g_last_heartbeat_ms) >= 5000u) {
+        g_last_heartbeat_ms = millis();
         publish_signed_report(tel);
     }
 }

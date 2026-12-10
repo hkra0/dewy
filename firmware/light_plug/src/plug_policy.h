@@ -38,6 +38,13 @@ inline bool is_valid_optional_pin(int8_t pin) {
     return pin == -1 || is_safe_pin(pin);
 }
 
+// 安全的毫秒时间差：既兼容 49 天 uint32_t 回绕，又防止同帧内回调推进
+// millis() 导致 now_ms < since_ms 时无符号减法下溢成 ~49 天。
+inline uint32_t elapsed_since(uint32_t now_ms, uint32_t since_ms) {
+    int32_t diff = static_cast<int32_t>(now_ms - since_ms);
+    return diff > 0 ? static_cast<uint32_t>(diff) : 0u;
+}
+
 struct PinConfig {
     int8_t relay_pin = 4;
     bool relay_active_low = false;
@@ -191,7 +198,7 @@ public:
 
     int64_t now_epoch(uint32_t now_ms) {
         if (!valid_) return 0;
-        uint32_t elapsed_ms = now_ms - base_ms_;
+        uint32_t elapsed_ms = elapsed_since(now_ms, base_ms_);
         if (elapsed_ms >= 1000u) {
             uint32_t elapsed_sec = elapsed_ms / 1000u;
             base_epoch_ += static_cast<int64_t>(elapsed_sec);
@@ -371,7 +378,7 @@ public:
             disconnected_since_ms_ = now_ms;
         }
 
-        uint32_t offline_ms = now_ms - disconnected_since_ms_;
+        uint32_t offline_ms = elapsed_since(now_ms, disconnected_since_ms_);
         if (offline_ms < kOfflineTakeoverMs || pulse_active_) {
             return changed;
         }
@@ -437,7 +444,7 @@ public:
 
     bool should_try_mqtt(uint32_t now_ms) const {
         if (!attempted_once_) return true;
-        return static_cast<uint32_t>(now_ms - last_mqtt_attempt_ms_) >= mqtt_backoff_ms_;
+        return elapsed_since(now_ms, last_mqtt_attempt_ms_) >= mqtt_backoff_ms_;
     }
 
     void on_mqtt_attempt_failed(uint32_t now_ms) {
@@ -466,15 +473,15 @@ public:
     bool should_reset_wifi(uint32_t now_ms, bool wifi_ok, bool mqtt_ok) {
         if (mqtt_ok) return false;
         if (wifi_reset_cooldown_active_ &&
-            static_cast<uint32_t>(now_ms - last_wifi_reset_ms_) < kWifiResetCooldownMs) {
+            elapsed_since(now_ms, last_wifi_reset_ms_) < kWifiResetCooldownMs) {
             return false;
         }
         bool trigger = false;
         if (!wifi_ok && wifi_down_tracked_ &&
-            static_cast<uint32_t>(now_ms - wifi_down_since_ms_) >= kWifiResetDisconnectedMs) {
+            elapsed_since(now_ms, wifi_down_since_ms_) >= kWifiResetDisconnectedMs) {
             trigger = true;
         } else if (wifi_ok && mqtt_down_tracked_ &&
-                   static_cast<uint32_t>(now_ms - mqtt_down_since_ms_) >= kWifiResetMqttStuckMs) {
+                   elapsed_since(now_ms, mqtt_down_since_ms_) >= kWifiResetMqttStuckMs) {
             trigger = true;
         }
         if (trigger) {
@@ -491,12 +498,12 @@ public:
         uint32_t threshold = watchdog_reboots >= kWatchdogSlowThreshold
             ? kWatchdogRebootSlowMs
             : kWatchdogRebootBaseMs;
-        return static_cast<uint32_t>(now_ms - mqtt_down_since_ms_) >= threshold;
+        return elapsed_since(now_ms, mqtt_down_since_ms_) >= threshold;
     }
 
     uint32_t mqtt_down_duration_ms(uint32_t now_ms) const {
         if (!mqtt_down_tracked_) return 0;
-        return now_ms - mqtt_down_since_ms_;
+        return elapsed_since(now_ms, mqtt_down_since_ms_);
     }
 
 private:

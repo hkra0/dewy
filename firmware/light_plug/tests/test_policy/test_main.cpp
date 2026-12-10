@@ -197,6 +197,20 @@ void test_led_double_blink_pattern() {
     TEST_ASSERT_FALSE(led_pattern_lit(LedPattern::DoubleBlink, 1400));
 }
 
+void test_elapsed_since_prevents_underflow_and_handles_wrap() {
+    // 同一帧内 millis() 被回调推进导致 now_ms < since_ms 时必须返回 0 而非下溢成 49 天
+    TEST_ASSERT_EQUAL_UINT32(0u, elapsed_since(50000u, 50050u));
+    TEST_ASSERT_EQUAL_UINT32(150u, elapsed_since(50150u, 50000u));
+    // 正常 32 位回绕
+    TEST_ASSERT_EQUAL_UINT32(20u, elapsed_since(10u, 0xFFFFFFF6u));
+
+    SoftClock clk;
+    clk.sync(cst_epoch(12, 0), 50050u);
+    // 用略早的 now_ms 查询不会跳到 49 天后
+    TEST_ASSERT_EQUAL_INT64(cst_epoch(12, 0), clk.now_epoch(50000u));
+    TEST_ASSERT_EQUAL_INT64(cst_epoch(12, 0, 5), clk.now_epoch(55050u));
+}
+
 int main() {
     UNITY_BEGIN();
     RUN_TEST(test_safe_pin_whitelist);
@@ -207,5 +221,6 @@ int main() {
     RUN_TEST(test_rtc_snapshot_survives_soft_reboot_with_clock_and_relay);
     RUN_TEST(test_reconnect_backoff_wifi_reset_and_watchdog_reboot);
     RUN_TEST(test_led_double_blink_pattern);
+    RUN_TEST(test_elapsed_since_prevents_underflow_and_handles_wrap);
     return UNITY_END();
 }

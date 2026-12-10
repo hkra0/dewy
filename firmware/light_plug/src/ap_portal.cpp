@@ -214,10 +214,11 @@ void ap_portal_loop(uint32_t now_ms) {
     if (g_dns) g_dns->processNextRequest();
     if (g_server) g_server->handleClient();
 
+    now_ms = millis();
     if (g_pending_reboot && static_cast<int32_t>(now_ms - g_reboot_at_ms) >= 0) {
         ESP.restart();
     }
-    if (!g_ota_busy && static_cast<uint32_t>(now_ms - g_last_activity_ms) >= kApIdleTimeoutMs) {
+    if (!g_ota_busy && plug::elapsed_since(now_ms, g_last_activity_ms) >= kApIdleTimeoutMs) {
         plug_log.logf("AP portal idle timeout, rebooting to STA");
         ESP.restart();
     }
