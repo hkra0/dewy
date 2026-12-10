@@ -211,6 +211,17 @@ void test_elapsed_since_prevents_underflow_and_handles_wrap() {
     TEST_ASSERT_EQUAL_INT64(cst_epoch(12, 0, 5), clk.now_epoch(55050u));
 }
 
+void test_portal_language_detection() {
+    TEST_ASSERT_EQUAL(PortalLang::En, detect_portal_lang(nullptr));
+    TEST_ASSERT_EQUAL(PortalLang::En, detect_portal_lang(""));
+    TEST_ASSERT_EQUAL(PortalLang::En, detect_portal_lang("fr-FR,de;q=0.8"));
+    TEST_ASSERT_EQUAL(PortalLang::En, detect_portal_lang("en-US,zh-CN;q=0.9"));
+    TEST_ASSERT_EQUAL(PortalLang::Zh, detect_portal_lang("zh-CN,zh;q=0.9,en;q=0.8"));
+    TEST_ASSERT_EQUAL(PortalLang::Zh, detect_portal_lang("ZH-TW,en;q=0.7"));
+    TEST_ASSERT_EQUAL(PortalLang::Ja, detect_portal_lang("ja-JP,ja;q=0.9,en;q=0.8"));
+    TEST_ASSERT_EQUAL(PortalLang::Ja, detect_portal_lang("fr,ja;q=0.8"));
+}
+
 int main() {
     UNITY_BEGIN();
     RUN_TEST(test_safe_pin_whitelist);
@@ -222,5 +233,6 @@ int main() {
     RUN_TEST(test_reconnect_backoff_wifi_reset_and_watchdog_reboot);
     RUN_TEST(test_led_double_blink_pattern);
     RUN_TEST(test_elapsed_since_prevents_underflow_and_handles_wrap);
+    RUN_TEST(test_portal_language_detection);
     return UNITY_END();
 }

@@ -38,6 +38,37 @@ inline bool is_valid_optional_pin(int8_t pin) {
     return pin == -1 || is_safe_pin(pin);
 }
 
+enum class PortalLang : uint8_t {
+    En = 0,
+    Zh = 1,
+    Ja = 2,
+};
+
+// 根据浏览器 Accept-Language 头部选定首选语言：默认英语，支持中文 (zh) 与日语 (ja)。
+inline PortalLang detect_portal_lang(const char* accept_lang) {
+    if (!accept_lang || !accept_lang[0]) return PortalLang::En;
+    const char* p = accept_lang;
+    while (*p) {
+        while (*p == ' ' || *p == ',' || *p == '\t') ++p;
+        if (!*p) break;
+        const char* start = p;
+        while (*p && *p != ',' && *p != ';') ++p;
+        size_t len = static_cast<size_t>(p - start);
+        if (len >= 2) {
+            char c0 = start[0] >= 'A' && start[0] <= 'Z' ? static_cast<char>(start[0] + 32) : start[0];
+            char c1 = start[1] >= 'A' && start[1] <= 'Z' ? static_cast<char>(start[1] + 32) : start[1];
+            bool sep = (len == 2) || start[2] == '-' || start[2] == '_' || start[2] == ' ';
+            if (sep) {
+                if (c0 == 'z' && c1 == 'h') return PortalLang::Zh;
+                if (c0 == 'j' && c1 == 'a') return PortalLang::Ja;
+                if (c0 == 'e' && c1 == 'n') return PortalLang::En;
+            }
+        }
+        while (*p && *p != ',') ++p;
+    }
+    return PortalLang::En;
+}
+
 // 安全的毫秒时间差：既兼容 49 天 uint32_t 回绕，又防止同帧内回调推进
 // millis() 导致 now_ms < since_ms 时无符号减法下溢成 ~49 天。
 inline uint32_t elapsed_since(uint32_t now_ms, uint32_t since_ms) {

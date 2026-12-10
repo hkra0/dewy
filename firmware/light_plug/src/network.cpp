@@ -52,7 +52,13 @@ static PlugTelemetry build_telemetry(uint32_t now_ms) {
 
 static bool mqtt_publish_raw(const char* topic, const char* payload, bool retain) {
     if (!g_mqtt.connected()) return false;
-    return g_mqtt.publish(topic, payload, retain);
+    bool ok = g_mqtt.publish(topic, payload, retain);
+    if (!ok) {
+        // PubSubClient 发生部分写入（弱网超时）不会自动关闭连接，
+        // 主动断开重建可防止残缺帧污染后续报文导致 broker 报 malformed packet。
+        g_mqtt.disconnect();
+    }
+    return ok;
 }
 
 static void publish_lwt_status(uint32_t now_ms) {
@@ -200,9 +206,10 @@ void network_init(RuntimeConfig& cfg,
     g_watchdog_reboots = watchdog_reboots;
     g_crash_streak = crash_streak;
 
+    g_wifi_client.setTimeout(5000);
     g_mqtt.setBufferSize(2048);
     g_mqtt.setKeepAlive(30);
-    g_mqtt.setSocketTimeout(2);
+    g_mqtt.setSocketTimeout(5);
     g_mqtt.setCallback(on_mqtt_callback);
 
     plug_maint_init(cfg, mqtt_publish_raw, network_save_rtc_and_reboot, on_pins_updated);

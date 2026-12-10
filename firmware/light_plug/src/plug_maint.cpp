@@ -484,8 +484,8 @@ void plug_maint_tick(uint32_t now_ms, bool mqtt_connected, const PlugTelemetry& 
         return;
     }
 
-    // 平时每 5 秒发一次轻量心跳（与 aqua 节点一致，Pi 20 秒超时判在线）
-    if (plug::elapsed_since(now_ms, g_last_heartbeat_ms) >= 5000u) {
+    // 平时每 10 秒发一次轻量心跳（Pi 20 秒超时判在线，兼顾弱网带宽与实时性）
+    if (plug::elapsed_since(now_ms, g_last_heartbeat_ms) >= 10000u) {
         g_last_heartbeat_ms = millis();
         publish_signed_report(tel);
     }
