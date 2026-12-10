@@ -9,7 +9,7 @@
 #include <ctime>
 
 #ifndef DEWY_FW_VERSION
-#define DEWY_FW_VERSION "dewy-plug-1.0.0"
+#define DEWY_FW_VERSION "dewy-plug-1.0.2"
 #endif
 
 static RuntimeConfig* g_cfg = nullptr;
@@ -79,8 +79,9 @@ static void publish_lwt_status(uint32_t now_ms) {
     String out;
     serializeJson(doc, out);
     String topic = g_cfg->topic + "/status";
-    g_mqtt.publish(topic.c_str(), out.c_str(), true);
-    g_last_status_pub_ms = now_ms;
+    if (mqtt_publish_raw(topic.c_str(), out.c_str(), true)) {
+        g_last_status_pub_ms = now_ms;
+    }
 }
 
 void network_report_relay_state() {
@@ -90,8 +91,9 @@ void network_report_relay_state() {
     doc["id"] = g_cfg->client_id;
     String out;
     serializeJson(doc, out);
-    g_mqtt.publish(g_cfg->topic.c_str(), out.c_str(), false);
-    publish_lwt_status(millis());
+    if (mqtt_publish_raw(g_cfg->topic.c_str(), out.c_str(), false)) {
+        publish_lwt_status(millis());
+    }
 }
 
 void network_save_rtc_and_reboot(const char* reason) {

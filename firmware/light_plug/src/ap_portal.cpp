@@ -17,7 +17,6 @@
 #endif
 
 static constexpr uint32_t kApIdleTimeoutMs = 10u * 60u * 1000u;  // 10 分钟无访问自动退回 STA
-static const char* kCollectHeaders[] = {"Accept-Language"};
 
 static ESP8266WebServer* g_server = nullptr;
 static DNSServer* g_dns = nullptr;
@@ -298,7 +297,7 @@ void ap_portal_start(RuntimeConfig& cfg) {
     g_dns->start(53, "*", WiFi.softAPIP());
 
     g_server = new ESP8266WebServer(80);
-    g_server->collectHeaders(kCollectHeaders, 1);
+    g_server->collectHeaders("Accept-Language");
     g_server->on(F("/"), HTTP_GET, handle_root);
     g_server->on(F("/save"), HTTP_POST, handle_save);
     g_server->on(F("/reboot"), HTTP_POST, handle_reboot);
