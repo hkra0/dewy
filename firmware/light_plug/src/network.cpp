@@ -9,7 +9,7 @@
 #include <ctime>
 
 #ifndef DEWY_FW_VERSION
-#define DEWY_FW_VERSION "dewy-plug-1.0.5"
+#define DEWY_FW_VERSION "dewy-plug-1.0.6"
 #endif
 
 static RuntimeConfig* g_cfg = nullptr;
@@ -161,6 +161,7 @@ static void on_mqtt_callback(char* topic, byte* payload, unsigned int length) {
         bool changed = g_ctrl->apply_schedule(incoming, epoch, manual_until, manual_desired, now_ms);
         if (changed) {
             storage_save_schedule(g_ctrl->schedule);
+            plug_maint_notify_schedule_changed();
             plug_log.logf("Schedule updated: en=%d %02u:%02u-%02u:%02u",
                           incoming.enabled ? 1 : 0,
                           incoming.on_min / 60, incoming.on_min % 60,
@@ -211,7 +212,7 @@ void network_init(RuntimeConfig& cfg,
     g_wifi_client.setTimeout(8000);
     g_wifi_client.setNoDelay(true);
     g_mqtt.setBufferSize(2048);
-    g_mqtt.setKeepAlive(30);
+    g_mqtt.setKeepAlive(45);
     g_mqtt.setSocketTimeout(8);
     g_mqtt.setCallback(on_mqtt_callback);
 

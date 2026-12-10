@@ -29,6 +29,7 @@ void plug_maint_init(RuntimeConfig& cfg,
                      PlugPinsUpdatedFn pins_cb);
 
 void plug_maint_on_connected(const PlugTelemetry& tel);
+void plug_maint_notify_schedule_changed();
 void plug_maint_handle_message(const uint8_t* payload, size_t length, const PlugTelemetry& tel);
 void plug_maint_tick(uint32_t now_ms, bool mqtt_connected, const PlugTelemetry& tel);
 bool plug_maint_ota_active();

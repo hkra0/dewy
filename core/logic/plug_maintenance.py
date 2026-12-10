@@ -266,6 +266,11 @@ def start_update(node_id, image):
 
 def _transfer(node_id, image, device, job):
     common = {"boot": device["boot"], "session": job["id"]}
+    rssi = device.get("rssi")
+    weak_link = isinstance(rssi, (int, float)) and rssi < 0 and rssi <= WEAK_RSSI_THRESHOLD
+    chunk_size = WEAK_SIGNAL_CHUNK_SIZE if weak_link else CHUNK_SIZE
+    begin_retries, begin_timeout = (12, 2.5) if weak_link else (6, 3.0)
+    chunk_retries, chunk_timeout = (14, 2.0) if weak_link else (6, 3.0)
     try:
         _exchange(node_id, {
             **common,
@@ -275,13 +280,7 @@ def _transfer(node_id, image, device, job):
             "board": device["board"],
             "md5": hashlib.md5(image).hexdigest(),
             "sha256": job["sha256"],
-        }, expected_offset=0, retries=8, timeout_sec=3.0)
-        rssi = device.get("rssi")
-        chunk_size = (
-            WEAK_SIGNAL_CHUNK_SIZE
-            if isinstance(rssi, (int, float)) and rssi < 0 and rssi <= WEAK_RSSI_THRESHOLD
-            else CHUNK_SIZE
-        )
+        }, expected_offset=0, retries=begin_retries, timeout_sec=begin_timeout)
         for offset in range(0, len(image), chunk_size):
             chunk = image[offset:offset + chunk_size]
             _exchange(node_id, {
@@ -289,16 +288,16 @@ def _transfer(node_id, image, device, job):
                 "op": "chunk",
                 "offset": offset,
                 "data": base64.b64encode(chunk).decode(),
-            }, expected_offset=offset + len(chunk), retries=8, timeout_sec=3.0)
+            }, expected_offset=offset + len(chunk), retries=chunk_retries, timeout_sec=chunk_timeout)
             with _condition:
                 job["sent"] = offset + len(chunk)
 
         with _condition:
             job["status"] = "rebooting"
         _exchange(node_id, {**common, "op": "end", "build": job["build"]},
-                  expected_offset=len(image), retries=4, timeout_sec=6.0)
+                  expected_offset=len(image), retries=6 if weak_link else 4, timeout_sec=5.0)
 
-        deadline = time.monotonic() + BOOT_CONFIRM_TIMEOUT
+        deadline = time.monotonic() + (120 if weak_link else BOOT_CONFIRM_TIMEOUT)
         with _condition:
             while time.monotonic() < deadline:
                 report = _nodes.get(node_id, {}).get("report", {})

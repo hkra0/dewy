@@ -10,7 +10,7 @@
 #define AP_PASSWORD "dewyplug"
 #endif
 #ifndef DEWY_FW_VERSION
-#define DEWY_FW_VERSION "dewy-plug-1.0.5"
+#define DEWY_FW_VERSION "dewy-plug-1.0.6"
 #endif
 #ifndef DEWY_NODE_ID
 #define DEWY_NODE_ID "main"

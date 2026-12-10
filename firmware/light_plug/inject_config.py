@@ -78,7 +78,7 @@ definitions = {
     "DEWY_BOARD": board_id,
     "DEWY_BUILD_ID": build_id,
     "DEWY_MAINTENANCE_KEY": maint_key,
-    "DEWY_FW_VERSION": "dewy-plug-1.0.5",
+    "DEWY_FW_VERSION": "dewy-plug-1.0.6",
 }
 
 env.Append(CPPDEFINES=[("MQTT_PORT", mqtt_port)] + [

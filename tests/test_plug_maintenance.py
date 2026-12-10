@@ -301,6 +301,33 @@ class PlugMaintenanceTest(unittest.TestCase):
         self.assertGreaterEqual(len(chunk_sizes), 2)
         self.assertLessEqual(max(chunk_sizes), plug_maintenance.WEAK_SIGNAL_CHUNK_SIZE)
 
+    def test_split_single_mss_reports_merge_into_complete_snapshot(self):
+        # 模拟 v1.0.6 交错发送的 4 类单 MSS 报文（身份 → 配置 → 遥测 → GPIO）
+        plug_maintenance.receive("aqua_light/plug/state", sign({
+            "boot": "boot-s", "target": "main", "board": "esp12e",
+            "build": "c" * 32, "fw": "dewy-plug-1.0.6", "ota_protocol": "DEWY_PLUG_OTA:1",
+            "ota_max": 2740224, "ip": "192.168.1.11",
+        }))
+        plug_maintenance.receive("aqua_light/plug/state", sign({
+            "boot": "boot-s",
+            "schedule": {"valid": True, "enabled": True, "on_min": 471, "off_min": 1083, "tz_offset": 28800},
+            "pins": {"relay_pin": 4, "blue_led_pin": 13},
+        }))
+        plug_maintenance.receive("aqua_light/plug/state", sign({
+            "boot": "boot-s", "uptime": 120, "rssi": -80, "state": "OFF", "mode": "online", "time_valid": True,
+        }))
+        plug_maintenance.receive("aqua_light/plug/state", sign({
+            "boot": "boot-s", "gpio": {"4": 0, "12": 1}, "ack": "gpio_read", "session": "s9",
+        }))
+        st = plug_maintenance.status("main")
+        self.assertTrue(st["online"])
+        dev = st["device"]
+        self.assertEqual(dev["fw"], "dewy-plug-1.0.6")
+        self.assertEqual(dev["pins"]["relay_pin"], 4)
+        self.assertEqual(dev["schedule"]["on_min"], 471)
+        self.assertEqual(dev["rssi"], -80)
+        self.assertEqual(dev["gpio"], {"4": 0, "12": 1})
+
 
 if __name__ == "__main__":
     unittest.main()

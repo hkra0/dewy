@@ -20,7 +20,7 @@
 #define DEWY_MAINTENANCE_KEY ""
 #endif
 #ifndef DEWY_FW_VERSION
-#define DEWY_FW_VERSION "dewy-plug-1.0.5"
+#define DEWY_FW_VERSION "dewy-plug-1.0.6"
 #endif
 
 // 嵌入 .bin Flash 的身份标记（放 PROGMEM 不占 RAM，且在 init 中通过
@@ -37,10 +37,12 @@ static PlugPinsUpdatedFn g_pins_cb = nullptr;
 
 static char g_boot_id[17]{};
 static uint32_t g_last_heartbeat_ms = 0;
-static uint32_t g_last_full_report_ms = 0;
+static uint32_t g_last_meta_sync_ms = 0;
+static bool g_meta_sync_config_next = false;
 static uint32_t g_last_log_pop_ms = 0;
-static bool g_pending_connect_report = false;
-static uint32_t g_connect_report_at_ms = 0;
+static uint8_t g_sync_stage = 0;  // 0=空闲, 1=待发身份, 2=待发配置, 3=待发遥测
+static uint32_t g_sync_next_ms = 0;
+static bool g_pending_config_sync = false;
 
 // OTA 会话状态
 static bool g_ota_active = false;
@@ -184,15 +186,11 @@ static bool publish_compact_report(const PlugTelemetry& tel, const char* log_lin
     return send_signed_doc(doc);
 }
 
-static bool publish_signed_report(const PlugTelemetry& tel,
-                                  const char* ack_op = nullptr,
-                                  const char* session = nullptr,
-                                  int32_t offset = -1,
-                                  const char* err = nullptr,
-                                  bool include_gpio = false,
-                                  const char* log_line = nullptr) {
+// 严格单 TCP MSS（< 536B）拆分报告：身份 / 配置 / GPIO，杜绝弱网多段大包超时重连循环
+static bool publish_identity_report(const PlugTelemetry& tel,
+                                    const char* ack_op = nullptr,
+                                    const char* session = nullptr) {
     if (!plug_maint_enabled() || !g_pub || !g_cfg) return false;
-
     JsonDocument doc;
     doc["boot"] = g_boot_id;
     doc["target"] = DEWY_NODE_ID;
@@ -201,26 +199,30 @@ static bool publish_signed_report(const PlugTelemetry& tel,
     doc["fw"] = DEWY_FW_VERSION;
     doc["ota_protocol"] = "DEWY_PLUG_OTA:1";
     doc["ota_max"] = max_ota_space();
-    doc["free_heap"] = ESP.getFreeHeap();
-    doc["uptime"] = tel.uptime_s;
-    doc["rssi"] = tel.rssi;
     doc["ip"] = tel.ip;
-    doc["state"] = tel.relay_on ? "ON" : "OFF";
-    doc["mode"] = tel.safe_mode ? "safe_mode" : (tel.autonomous_mode ? "autonomous" : "online");
-    doc["time_valid"] = tel.time_valid;
-    if (tel.time_valid) doc["epoch"] = tel.now_epoch;
     doc["reset_reason"] = ESP.getResetReason();
     doc["watchdog_reboots"] = tel.watchdog_reboots;
     doc["crash_streak"] = tel.crash_streak;
-    doc["dropped_logs"] = plug_log.dropped();
+    if (ack_op) doc["ack"] = ack_op;
+    if (session && session[0]) doc["session"] = session;
+    return send_signed_doc(doc);
+}
 
-    JsonObject sc = doc["schedule"].to<JsonObject>();
-    sc["valid"] = tel.schedule.valid;
-    sc["enabled"] = tel.schedule.enabled;
-    sc["on_min"] = tel.schedule.on_min;
-    sc["off_min"] = tel.schedule.off_min;
-    sc["tz_offset"] = tel.schedule.tz_offset;
-
+static bool publish_config_report(const PlugTelemetry& tel,
+                                  bool include_schedule = true,
+                                  const char* ack_op = nullptr,
+                                  const char* session = nullptr) {
+    if (!plug_maint_enabled() || !g_pub || !g_cfg) return false;
+    JsonDocument doc;
+    doc["boot"] = g_boot_id;
+    if (include_schedule) {
+        JsonObject sc = doc["schedule"].to<JsonObject>();
+        sc["valid"] = tel.schedule.valid;
+        sc["enabled"] = tel.schedule.enabled;
+        sc["on_min"] = tel.schedule.on_min;
+        sc["off_min"] = tel.schedule.off_min;
+        sc["tz_offset"] = tel.schedule.tz_offset;
+    }
     JsonObject pins = doc["pins"].to<JsonObject>();
     pins["relay_pin"] = tel.pins.relay_pin;
     pins["relay_active_low"] = tel.pins.relay_active_low;
@@ -230,24 +232,25 @@ static bool publish_signed_report(const PlugTelemetry& tel,
     pins["red_led_active_low"] = tel.pins.red_led_active_low;
     pins["button_pin"] = tel.pins.button_pin;
     pins["button_active_low"] = tel.pins.button_active_low;
-
-    if (include_gpio) {
-        int8_t levels[plug::kSafePinCount];
-        hardware_read_safe_pins(levels);
-        JsonObject gpio = doc["gpio"].to<JsonObject>();
-        for (size_t i = 0; i < plug::kSafePinCount; ++i) {
-            char k[6];
-            snprintf(k, sizeof(k), "%d", static_cast<int>(plug::kSafePins[i]));
-            gpio[k] = levels[i];
-        }
-    }
-
     if (ack_op) doc["ack"] = ack_op;
     if (session && session[0]) doc["session"] = session;
-    if (offset >= 0) doc["offset"] = offset;
-    if (err && err[0]) doc["error"] = err;
-    if (log_line && log_line[0]) doc["log"] = log_line;
+    return send_signed_doc(doc);
+}
 
+static bool publish_gpio_report(const char* ack_op = nullptr, const char* session = nullptr) {
+    if (!plug_maint_enabled() || !g_pub || !g_cfg) return false;
+    JsonDocument doc;
+    doc["boot"] = g_boot_id;
+    int8_t levels[plug::kSafePinCount];
+    hardware_read_safe_pins(levels);
+    JsonObject gpio = doc["gpio"].to<JsonObject>();
+    for (size_t i = 0; i < plug::kSafePinCount; ++i) {
+        char k[6];
+        snprintf(k, sizeof(k), "%d", static_cast<int>(plug::kSafePins[i]));
+        gpio[k] = levels[i];
+    }
+    if (ack_op) doc["ack"] = ack_op;
+    if (session && session[0]) doc["session"] = session;
     return send_signed_doc(doc);
 }
 
@@ -290,12 +293,17 @@ void plug_maint_init(RuntimeConfig& cfg,
 void plug_maint_on_connected(const PlugTelemetry& tel) {
     (void)tel;
     if (!plug_maint_enabled()) return;
-    // 延后 400ms 再发首次大包（含 GPIO 快照），避免与刚连上时的 3×SUBSCRIBE + 状态上报叠加打满 lwIP 1072B TCP_SND_BUF
+    // 连上后按 400ms 错峰发三个单 MSS 小包（身份 → 配置 → 遥测），全程不触发多段大包
     uint32_t now = millis();
     g_last_heartbeat_ms = now;
+    g_last_meta_sync_ms = now;
     g_last_log_pop_ms = now;
-    g_pending_connect_report = true;
-    g_connect_report_at_ms = now + 400u;
+    g_sync_stage = 1;
+    g_sync_next_ms = now + 400u;
+}
+
+void plug_maint_notify_schedule_changed() {
+    g_pending_config_sync = true;
 }
 
 void plug_maint_handle_message(const uint8_t* payload, size_t length, const PlugTelemetry& tel) {
@@ -321,18 +329,20 @@ void plug_maint_handle_message(const uint8_t* payload, size_t length, const Plug
     const char* session = cmd["session"] | "";
 
     if (strcmp(op, "ping") == 0) {
-        publish_signed_report(tel, "ping", session, -1, nullptr, true);
+        publish_identity_report(tel, "ping", session);
+        g_sync_stage = 2;
+        g_sync_next_ms = millis() + 300u;
         return;
     }
 
     // 写操作与 OTA 必须绑定当前 boot_id，防止旧指令重放
     if (boot[0] && strcmp(boot, g_boot_id) != 0) {
-        publish_signed_report(tel, op, session, -1, "boot_id_mismatch");
+        publish_ota_ack(op, session, -1, "boot_id_mismatch");
         return;
     }
 
     if (strcmp(op, "gpio_read") == 0) {
-        publish_signed_report(tel, "gpio_read", session, -1, nullptr, true);
+        publish_gpio_report("gpio_read", session);
         return;
     }
 
@@ -341,11 +351,11 @@ void plug_maint_handle_message(const uint8_t* payload, size_t length, const Plug
         bool high = cmd["high"] | true;
         uint32_t ms = cmd["ms"] | 2000u;
         if (!hardware_start_gpio_pulse(pin, high, ms, millis())) {
-            publish_signed_report(tel, "gpio_pulse", session, -1, "unsafe_pin");
+            publish_ota_ack("gpio_pulse", session, -1, "unsafe_pin");
             return;
         }
         plug_log.logf("GPIO pulse pin=%d high=%d ms=%lu", pin, high ? 1 : 0, static_cast<unsigned long>(ms));
-        publish_signed_report(tel, "gpio_pulse", session, -1, nullptr, true);
+        publish_gpio_report("gpio_pulse", session);
         return;
     }
 
@@ -361,12 +371,12 @@ void plug_maint_handle_message(const uint8_t* payload, size_t length, const Plug
         if (cmd["button_active_low"].is<bool>()) next.button_active_low = cmd["button_active_low"].as<bool>();
 
         if (!next.valid()) {
-            publish_signed_report(tel, "set_pins", session, -1, "unsafe_pin");
+            publish_ota_ack("set_pins", session, -1, "unsafe_pin");
             return;
         }
         g_cfg->pins = next;
         if (!storage_save_config(*g_cfg)) {
-            publish_signed_report(tel, "set_pins", session, -1, "save_failed");
+            publish_ota_ack("set_pins", session, -1, "save_failed");
             return;
         }
         if (g_pins_cb) g_pins_cb();
@@ -374,13 +384,13 @@ void plug_maint_handle_message(const uint8_t* payload, size_t length, const Plug
                       next.relay_pin, next.blue_led_pin, next.red_led_pin, next.button_pin);
         PlugTelemetry updated = tel;
         updated.pins = next;
-        publish_signed_report(updated, "set_pins", session, -1, nullptr, true);
+        publish_config_report(updated, false, "set_pins", session);
         return;
     }
 
     if (strcmp(op, "reboot") == 0) {
         plug_log.logf("Remote reboot requested");
-        publish_signed_report(tel, "reboot", session);
+        publish_ota_ack("reboot", session);
         g_pending_reboot = true;
         g_reboot_reason = "remote";
         g_reboot_at_ms = millis() + 300u;
@@ -514,28 +524,47 @@ void plug_maint_tick(uint32_t now_ms, bool mqtt_connected, const PlugTelemetry& 
         return;
     }
 
-    if (g_ota_active && plug::elapsed_since(now_ms, g_ota_last_activity_ms) >= 30000u) {
+    if (g_ota_active && plug::elapsed_since(now_ms, g_ota_last_activity_ms) >= 60000u) {
         abort_ota_local("idle_timeout");
     }
 
     if (!plug_maint_enabled() || !mqtt_connected) return;
     if (hardware_button_busy(now_ms)) return;
 
-    if (g_pending_connect_report) {
-        if (static_cast<int32_t>(now_ms - g_connect_report_at_ms) >= 0) {
-            g_pending_connect_report = false;
+    // OTA 期间不额外发送同步、日志与心跳，把全部空口留给分片与 185B 精简 ACK
+    if (g_ota_active) return;
+
+    // 连上 / ping 后交错发送单 MSS 同步包（每包 < 480B，间隔 400ms）
+    if (g_sync_stage > 0) {
+        if (static_cast<int32_t>(now_ms - g_sync_next_ms) >= 0) {
+            uint8_t stage = g_sync_stage;
             g_last_heartbeat_ms = millis();
-            g_last_full_report_ms = g_last_heartbeat_ms;
             g_last_log_pop_ms = g_last_heartbeat_ms;
-            publish_signed_report(tel, nullptr, nullptr, -1, nullptr, true, nullptr);
+            if (stage == 1) {
+                g_sync_stage = 2;
+                g_sync_next_ms = g_last_heartbeat_ms + 400u;
+                publish_identity_report(tel);
+            } else if (stage == 2) {
+                g_sync_stage = 3;
+                g_sync_next_ms = g_last_heartbeat_ms + 400u;
+                g_pending_config_sync = false;
+                publish_config_report(tel);
+            } else {
+                g_sync_stage = 0;
+                publish_compact_report(tel);
+            }
         }
         return;
     }
 
-    // OTA 期间不额外发送日志与心跳，把全部空口留给分片与精简 ACK
-    if (g_ota_active) return;
+    if (g_pending_config_sync) {
+        g_pending_config_sync = false;
+        g_last_heartbeat_ms = millis();
+        publish_config_report(tel);
+        return;
+    }
 
-    // 优先把积压的日志行逐行推出（精简包 ~280B 单 MSS，每 250ms 最多 1 行）
+    // 优先把积压的日志行逐行推出（精简包 ~285B 单 MSS，每 250ms 最多 1 行）
     if (plug::elapsed_since(now_ms, g_last_log_pop_ms) >= 250u) {
         char line[PlugLog::kLineLen];
         if (plug_log.pop(line, sizeof(line))) {
@@ -546,12 +575,18 @@ void plug_maint_tick(uint32_t now_ms, bool mqtt_connected, const PlugTelemetry& 
         }
     }
 
-    // 平时每 10 秒发一次精简心跳（~260B 单 MSS），每 60 秒补发一次完整快照便于服务端重启后自愈
+    // 每 10 秒发一次单 MSS 精简心跳；每 60 秒轮流补发身份/配置单 MSS 包，供服务端重启后自愈
     if (plug::elapsed_since(now_ms, g_last_heartbeat_ms) >= 10000u) {
         g_last_heartbeat_ms = millis();
-        if (plug::elapsed_since(now_ms, g_last_full_report_ms) >= 60000u) {
-            g_last_full_report_ms = g_last_heartbeat_ms;
-            publish_signed_report(tel);
+        if (plug::elapsed_since(now_ms, g_last_meta_sync_ms) >= 60000u) {
+            g_last_meta_sync_ms = g_last_heartbeat_ms;
+            if (g_meta_sync_config_next) {
+                g_meta_sync_config_next = false;
+                publish_config_report(tel);
+            } else {
+                g_meta_sync_config_next = true;
+                publish_identity_report(tel);
+            }
         } else {
             publish_compact_report(tel);
         }
