@@ -26,6 +26,13 @@ static uint32_t g_last_status_pub_ms = 0;
 static uint32_t g_last_ntp_check_ms = 0;
 static bool g_ntp_configured = false;
 
+// PubSubClient 收发共用内部缓冲区：禁止在 on_mqtt_callback 内同步调用 publish()，
+// 否则会覆写正在处理的报文/PUBACK 导致 broker 报 malformed packet 断连。
+static bool g_pending_maint = false;
+static uint8_t g_pending_maint_buf[2048]{};
+static size_t g_pending_maint_len = 0;
+static bool g_pending_relay_report = false;
+
 static PlugTelemetry build_telemetry(uint32_t now_ms) {
     PlugTelemetry t;
     t.relay_on = g_ctrl->relay_on();
@@ -113,7 +120,11 @@ static void on_mqtt_callback(char* topic, byte* payload, unsigned int length) {
 
     String maint_topic = g_cfg->topic + "/plug/set";
     if (maint_topic.equals(topic)) {
-        plug_maint_handle_message(payload, length, build_telemetry(now_ms));
+        if (length <= sizeof(g_pending_maint_buf)) {
+            memcpy(g_pending_maint_buf, payload, length);
+            g_pending_maint_len = length;
+            g_pending_maint = true;
+        }
         return;
     }
 
@@ -162,7 +173,7 @@ static void on_mqtt_callback(char* topic, byte* payload, unsigned int length) {
             plug_log.logf("Cmd %s -> relay %s", cmd, g_ctrl->relay_on() ? "ON" : "OFF");
         }
         if (res.should_report) {
-            network_report_relay_state();
+            g_pending_relay_report = true;
         }
     }
 }
@@ -250,7 +261,7 @@ void network_loop(uint32_t now_ms) {
                 g_mqtt.subscribe(g_cfg->topic.c_str());
                 g_mqtt.subscribe((g_cfg->topic + "/schedule").c_str());
                 if (plug_maint_enabled()) {
-                    g_mqtt.subscribe((g_cfg->topic + "/plug/set").c_str(), 1);
+                    g_mqtt.subscribe((g_cfg->topic + "/plug/set").c_str(), 0);
                 }
                 plug_log.logf("MQTT connected host=%s:%u", g_cfg->mqtt_host.c_str(), g_cfg->mqtt_port);
                 network_report_relay_state();
@@ -265,6 +276,14 @@ void network_loop(uint32_t now_ms) {
         }
         if (mqtt_ok) {
             g_mqtt.loop();
+            if (g_pending_relay_report) {
+                g_pending_relay_report = false;
+                network_report_relay_state();
+            }
+            if (g_pending_maint) {
+                g_pending_maint = false;
+                plug_maint_handle_message(g_pending_maint_buf, g_pending_maint_len, build_telemetry(now_ms));
+            }
             if (static_cast<uint32_t>(now_ms - g_last_status_pub_ms) >= 60000u) {
                 publish_lwt_status(now_ms);
             }

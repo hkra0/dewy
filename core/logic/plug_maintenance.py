@@ -133,10 +133,12 @@ def _send(node_id, command):
     client = state.global_mqtt_client
     if client is None or not client.is_connected():
         raise RuntimeError("MQTT broker disconnected")
+    # 应用层已有停等 ACK 与重试；使用 qos=0 避免 ESP8266 PubSubClient
+    # 在处理 QoS 1 PUBACK 时因共享收发缓冲触发 malformed packet 断连。
     result = client.publish(
         f"{info['topic']}/plug/set",
         json.dumps({"body": body, "mac": mac}),
-        qos=1,
+        qos=0,
         retain=False,
     )
     if result.rc != 0:

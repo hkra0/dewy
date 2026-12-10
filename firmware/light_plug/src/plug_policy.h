@@ -39,13 +39,13 @@ inline bool is_valid_optional_pin(int8_t pin) {
 }
 
 struct PinConfig {
-    int8_t relay_pin = -1;
+    int8_t relay_pin = 4;
     bool relay_active_low = false;
-    int8_t blue_led_pin = -1;
-    bool blue_led_active_low = true;
+    int8_t blue_led_pin = 13;
+    bool blue_led_active_low = false;
     int8_t red_led_pin = -1;
     bool red_led_active_low = false;
-    int8_t button_pin = -1;
+    int8_t button_pin = 12;
     bool button_active_low = true;
 
     bool valid() const {

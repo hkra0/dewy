@@ -187,7 +187,10 @@ class PlugMaintenanceTest(unittest.TestCase):
         real_bin = pathlib.Path(__file__).resolve().parent.parent / "firmware" / "light_plug" / ".pio" / "build" / "esp12e" / "firmware.bin"
         if real_bin.exists():
             data = real_bin.read_bytes()
-            parsed_build = plug_maintenance.validate_image(data, "main", "esp12e")
+            import re
+            m = re.search(rb"DEWY_PLUG_TARGET:([^:]+):([^\x00]+)\x00", data)
+            self.assertIsNotNone(m)
+            parsed_build = plug_maintenance.validate_image(data, m.group(1).decode(), m.group(2).decode())
             self.assertEqual(len(parsed_build), 32)
 
     def test_ota_transfer_succeeds_with_chunk_acks_and_new_boot(self):
