@@ -88,10 +88,14 @@ def receive(topic, envelope):
     with _condition:
         entry = _nodes.setdefault(node_id, {"logs": deque(maxlen=300), "seq": 0})
         prev = entry.get("report", {})
-        # 仅在本次报文含 gpio 时更新 gpio 快照，避免普通 5s 心跳把上次读取的电平清空
-        if "gpio" not in report and "gpio" in prev:
-            report["gpio"] = prev["gpio"]
-        entry["report"] = report
+        # 同一次启动周期内的精简心跳 / OTA ACK 只带增量字段，保留完整快照（固件版本、引脚、日程、GPIO 等）
+        if prev.get("boot") == report.get("boot"):
+            transient = ("ack", "session", "offset", "error", "log")
+            merged = {k: v for k, v in prev.items() if k not in transient}
+            merged.update(report)
+        else:
+            merged = report
+        entry["report"] = merged
         entry["seen"] = time.monotonic()
         if isinstance(report.get("log"), str):
             entry["seq"] += 1
@@ -117,7 +121,7 @@ def status(node_id, after=0):
             "ota_protocol", "schedule", "pins", "gpio",
         )
         return {
-            "online": time.monotonic() - entry.get("seen", float("-inf")) < 20,
+            "online": time.monotonic() - entry.get("seen", float("-inf")) < 30,
             "safe_pins": list(SAFE_PINS),
             "device": {k: report[k] for k in fields if k in report},
             "job": dict(_jobs[node_id]) if node_id in _jobs else None,
@@ -269,7 +273,7 @@ def _transfer(node_id, image, device, job):
             "board": device["board"],
             "md5": hashlib.md5(image).hexdigest(),
             "sha256": job["sha256"],
-        }, expected_offset=0, retries=6, timeout_sec=3.0)
+        }, expected_offset=0, retries=8, timeout_sec=3.0)
         for offset in range(0, len(image), CHUNK_SIZE):
             chunk = image[offset:offset + CHUNK_SIZE]
             _exchange(node_id, {

@@ -20,7 +20,7 @@
 #define DEWY_MAINTENANCE_KEY ""
 #endif
 #ifndef DEWY_FW_VERSION
-#define DEWY_FW_VERSION "dewy-plug-1.0.3"
+#define DEWY_FW_VERSION "dewy-plug-1.0.4"
 #endif
 
 // 嵌入 .bin Flash 的身份标记（放 PROGMEM 不占 RAM，且在 init 中通过
@@ -37,6 +37,7 @@ static PlugPinsUpdatedFn g_pins_cb = nullptr;
 
 static char g_boot_id[17]{};
 static uint32_t g_last_heartbeat_ms = 0;
+static uint32_t g_last_full_report_ms = 0;
 static uint32_t g_last_log_pop_ms = 0;
 static bool g_pending_connect_report = false;
 static uint32_t g_connect_report_at_ms = 0;
@@ -135,6 +136,54 @@ static void abort_ota_local(const char* reason) {
     plug_log.logf("OTA aborted: %s", reason);
 }
 
+static bool send_signed_doc(const JsonDocument& doc) {
+    if (!plug_maint_enabled() || !g_pub || !g_cfg) return false;
+    String body;
+    serializeJson(doc, body);
+
+    char mac[65];
+    hmac_sha256_hex(DEWY_MAINTENANCE_KEY, body.c_str(), body.length(), mac);
+
+    JsonDocument env;
+    env["body"] = body;
+    env["mac"] = mac;
+    String wire;
+    serializeJson(env, wire);
+
+    String topic = g_cfg->topic + "/plug/state";
+    return g_pub(topic.c_str(), wire.c_str(), false);
+}
+
+static bool publish_ota_ack(const char* ack_op,
+                            const char* session = nullptr,
+                            int32_t offset = -1,
+                            const char* err = nullptr) {
+    if (!plug_maint_enabled() || !g_pub || !g_cfg) return false;
+    JsonDocument doc;
+    doc["boot"] = g_boot_id;
+    if (ack_op) doc["ack"] = ack_op;
+    if (session && session[0]) doc["session"] = session;
+    if (offset >= 0) doc["offset"] = offset;
+    if (err && err[0]) doc["error"] = err;
+    return send_signed_doc(doc);
+}
+
+static bool publish_compact_report(const PlugTelemetry& tel, const char* log_line = nullptr) {
+    if (!plug_maint_enabled() || !g_pub || !g_cfg) return false;
+    JsonDocument doc;
+    doc["boot"] = g_boot_id;
+    doc["free_heap"] = ESP.getFreeHeap();
+    doc["uptime"] = tel.uptime_s;
+    doc["rssi"] = tel.rssi;
+    doc["state"] = tel.relay_on ? "ON" : "OFF";
+    doc["mode"] = tel.safe_mode ? "safe_mode" : (tel.autonomous_mode ? "autonomous" : "online");
+    doc["time_valid"] = tel.time_valid;
+    if (tel.time_valid) doc["epoch"] = tel.now_epoch;
+    doc["dropped_logs"] = plug_log.dropped();
+    if (log_line && log_line[0]) doc["log"] = log_line;
+    return send_signed_doc(doc);
+}
+
 static bool publish_signed_report(const PlugTelemetry& tel,
                                   const char* ack_op = nullptr,
                                   const char* session = nullptr,
@@ -199,20 +248,7 @@ static bool publish_signed_report(const PlugTelemetry& tel,
     if (err && err[0]) doc["error"] = err;
     if (log_line && log_line[0]) doc["log"] = log_line;
 
-    String body;
-    serializeJson(doc, body);
-
-    char mac[65];
-    hmac_sha256_hex(DEWY_MAINTENANCE_KEY, body.c_str(), body.length(), mac);
-
-    JsonDocument env;
-    env["body"] = body;
-    env["mac"] = mac;
-    String wire;
-    serializeJson(env, wire);
-
-    String topic = g_cfg->topic + "/plug/state";
-    return g_pub(topic.c_str(), wire.c_str(), false);
+    return send_signed_doc(doc);
 }
 
 bool plug_maint_enabled() {
@@ -353,13 +389,13 @@ void plug_maint_handle_message(const uint8_t* payload, size_t length, const Plug
 
     if (strcmp(op, "abort") == 0) {
         abort_ota_local("remote_abort");
-        publish_signed_report(tel, "abort", session, 0);
+        publish_ota_ack("abort", session, 0);
         return;
     }
 
     if (strcmp(op, "begin") == 0) {
         if (strcmp(boot, g_boot_id) != 0) {
-            publish_signed_report(tel, "begin", session, 0, "boot_id_mismatch");
+            publish_ota_ack("begin", session, 0, "boot_id_mismatch");
             return;
         }
         const char* target = cmd["target"] | "";
@@ -369,21 +405,21 @@ void plug_maint_handle_message(const uint8_t* payload, size_t length, const Plug
         uint32_t size = cmd["size"] | 0u;
 
         if (g_ota_active && g_ota_session == session && g_ota_offset == 0 && g_ota_size == size) {
-            publish_signed_report(tel, "begin", session, 0);
+            publish_ota_ack("begin", session, 0);
             return;
         }
         if (strcmp(target, DEWY_NODE_ID) != 0 || strcmp(board, DEWY_BOARD) != 0) {
-            publish_signed_report(tel, "begin", session, 0, "target_mismatch");
+            publish_ota_ack("begin", session, 0, "target_mismatch");
             return;
         }
         if (size < 256 || size > max_ota_space() || strlen(md5) != 32 || strlen(sha256) != 64) {
-            publish_signed_report(tel, "begin", session, 0, "invalid_begin_params");
+            publish_ota_ack("begin", session, 0, "invalid_begin_params");
             return;
         }
         if (g_ota_active) abort_ota_local("superseded");
 
         if (!Update.begin(size, U_FLASH) || !Update.setMD5(md5)) {
-            publish_signed_report(tel, "begin", session, 0, "update_begin_failed");
+            publish_ota_ack("begin", session, 0, "update_begin_failed");
             return;
         }
         br_sha256_init(&g_ota_sha_ctx);
@@ -394,13 +430,13 @@ void plug_maint_handle_message(const uint8_t* payload, size_t length, const Plug
         g_ota_sha256 = sha256;
         g_ota_last_activity_ms = millis();
         plug_log.logf("OTA begin size=%lu", static_cast<unsigned long>(size));
-        publish_signed_report(tel, "begin", session, 0);
+        publish_ota_ack("begin", session, 0);
         return;
     }
 
     if (strcmp(op, "chunk") == 0) {
         if (!g_ota_active || g_ota_session != session || strcmp(boot, g_boot_id) != 0) {
-            publish_signed_report(tel, "chunk", session, -1, "no_active_session");
+            publish_ota_ack("chunk", session, -1, "no_active_session");
             return;
         }
         uint32_t offset = cmd["offset"] | 0u;
@@ -408,39 +444,39 @@ void plug_maint_handle_message(const uint8_t* payload, size_t length, const Plug
         uint8_t buf[800];
         int decoded = base64_decode(b64, strlen(b64), buf, sizeof(buf));
         if (decoded <= 0) {
-            publish_signed_report(tel, "chunk", session, static_cast<int32_t>(g_ota_offset), "bad_base64");
+            publish_ota_ack("chunk", session, static_cast<int32_t>(g_ota_offset), "bad_base64");
             return;
         }
         g_ota_last_activity_ms = millis();
 
         // 幂等重发保护：若刚好重发了上一块，直接 ACK 不重复写
         if (offset < g_ota_offset && offset + static_cast<uint32_t>(decoded) == g_ota_offset) {
-            publish_signed_report(tel, "chunk", session, static_cast<int32_t>(g_ota_offset));
+            publish_ota_ack("chunk", session, static_cast<int32_t>(g_ota_offset));
             return;
         }
         if (offset != g_ota_offset || g_ota_offset + static_cast<uint32_t>(decoded) > g_ota_size) {
-            publish_signed_report(tel, "chunk", session, static_cast<int32_t>(g_ota_offset), "offset_mismatch");
+            publish_ota_ack("chunk", session, static_cast<int32_t>(g_ota_offset), "offset_mismatch");
             return;
         }
         if (Update.write(buf, static_cast<size_t>(decoded)) != static_cast<size_t>(decoded)) {
             abort_ota_local("flash_write_failed");
-            publish_signed_report(tel, "chunk", session, -1, "flash_write_failed");
+            publish_ota_ack("chunk", session, -1, "flash_write_failed");
             return;
         }
         br_sha256_update(&g_ota_sha_ctx, buf, static_cast<size_t>(decoded));
         g_ota_offset += static_cast<uint32_t>(decoded);
-        publish_signed_report(tel, "chunk", session, static_cast<int32_t>(g_ota_offset));
+        publish_ota_ack("chunk", session, static_cast<int32_t>(g_ota_offset));
         return;
     }
 
     if (strcmp(op, "end") == 0) {
         if (!g_ota_active || g_ota_session != session || strcmp(boot, g_boot_id) != 0) {
-            publish_signed_report(tel, "end", session, -1, "no_active_session");
+            publish_ota_ack("end", session, -1, "no_active_session");
             return;
         }
         if (g_ota_offset != g_ota_size) {
             abort_ota_local("incomplete_image");
-            publish_signed_report(tel, "end", session, -1, "incomplete_image");
+            publish_ota_ack("end", session, -1, "incomplete_image");
             return;
         }
         uint8_t digest[32];
@@ -449,18 +485,18 @@ void plug_maint_handle_message(const uint8_t* payload, size_t length, const Plug
         bytes_to_hex(digest, sizeof(digest), actual_sha);
         if (!ct_equal(actual_sha, g_ota_sha256.c_str())) {
             abort_ota_local("sha256_mismatch");
-            publish_signed_report(tel, "end", session, -1, "sha256_mismatch");
+            publish_ota_ack("end", session, -1, "sha256_mismatch");
             return;
         }
         if (!Update.end(true)) {
             abort_ota_local("update_end_failed");
-            publish_signed_report(tel, "end", session, -1, "update_end_failed");
+            publish_ota_ack("end", session, -1, "update_end_failed");
             return;
         }
         g_ota_active = false;
         plug_log.logf("OTA verified & committed (%lu bytes), rebooting",
                       static_cast<unsigned long>(g_ota_size));
-        publish_signed_report(tel, "end", session, static_cast<int32_t>(g_ota_offset));
+        publish_ota_ack("end", session, static_cast<int32_t>(g_ota_offset));
         g_pending_reboot = true;
         g_reboot_reason = "ota";
         g_reboot_at_ms = millis() + 350u;
@@ -489,26 +525,35 @@ void plug_maint_tick(uint32_t now_ms, bool mqtt_connected, const PlugTelemetry& 
         if (static_cast<int32_t>(now_ms - g_connect_report_at_ms) >= 0) {
             g_pending_connect_report = false;
             g_last_heartbeat_ms = millis();
+            g_last_full_report_ms = g_last_heartbeat_ms;
             g_last_log_pop_ms = g_last_heartbeat_ms;
             publish_signed_report(tel, nullptr, nullptr, -1, nullptr, true, nullptr);
         }
         return;
     }
 
-    // 优先把积压的日志行逐行推出（每 250ms 最多 1 行，避免重连后突发写爆 lwIP 1072B TCP_SND_BUF）
+    // OTA 期间不额外发送日志与心跳，把全部空口留给分片与精简 ACK
+    if (g_ota_active) return;
+
+    // 优先把积压的日志行逐行推出（精简包 ~280B 单 MSS，每 250ms 最多 1 行）
     if (plug::elapsed_since(now_ms, g_last_log_pop_ms) >= 250u) {
         char line[PlugLog::kLineLen];
         if (plug_log.pop(line, sizeof(line))) {
             g_last_log_pop_ms = millis();
             g_last_heartbeat_ms = g_last_log_pop_ms;
-            publish_signed_report(tel, nullptr, nullptr, -1, nullptr, false, line);
+            publish_compact_report(tel, line);
             return;
         }
     }
 
-    // 平时每 10 秒发一次轻量心跳（Pi 20 秒超时判在线，兼顾弱网带宽与实时性）
+    // 平时每 10 秒发一次精简心跳（~260B 单 MSS），每 60 秒补发一次完整快照便于服务端重启后自愈
     if (plug::elapsed_since(now_ms, g_last_heartbeat_ms) >= 10000u) {
         g_last_heartbeat_ms = millis();
-        publish_signed_report(tel);
+        if (plug::elapsed_since(now_ms, g_last_full_report_ms) >= 60000u) {
+            g_last_full_report_ms = g_last_heartbeat_ms;
+            publish_signed_report(tel);
+        } else {
+            publish_compact_report(tel);
+        }
     }
 }

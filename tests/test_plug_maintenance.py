@@ -237,6 +237,25 @@ class PlugMaintenanceTest(unittest.TestCase):
         self.assertEqual(final_job["status"], "succeeded", final_job)
         self.assertEqual(final_job["sent"], len(image))
 
+    def test_compact_heartbeat_and_ack_preserve_full_snapshot_within_same_boot(self):
+        self._emit_heartbeat(
+            boot="boot-a",
+            build="a" * 32,
+            extra={
+                "fw": "dewy-plug-1.0.4",
+                "gpio": {"4": 0, "12": 1},
+                "pins": {"relay_pin": 4},
+            },
+        )
+        # 精简 OTA ACK 仅带 boot / ack / session / offset，不带 fw/pins/gpio
+        compact = {"boot": "boot-a", "ack": "chunk", "session": "s1", "offset": 768}
+        plug_maintenance.receive("aqua_light/plug/state", sign(compact))
+        st = plug_maintenance.status("main")
+        self.assertTrue(st["online"])
+        self.assertEqual(st["device"]["fw"], "dewy-plug-1.0.4")
+        self.assertEqual(st["device"]["gpio"], {"4": 0, "12": 1})
+        self.assertEqual(st["device"]["pins"]["relay_pin"], 4)
+
 
 if __name__ == "__main__":
     unittest.main()

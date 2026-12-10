@@ -9,7 +9,7 @@
 #include <ctime>
 
 #ifndef DEWY_FW_VERSION
-#define DEWY_FW_VERSION "dewy-plug-1.0.3"
+#define DEWY_FW_VERSION "dewy-plug-1.0.4"
 #endif
 
 static RuntimeConfig* g_cfg = nullptr;
@@ -208,11 +208,11 @@ void network_init(RuntimeConfig& cfg,
     g_watchdog_reboots = watchdog_reboots;
     g_crash_streak = crash_streak;
 
-    g_wifi_client.setTimeout(5000);
+    g_wifi_client.setTimeout(8000);
     g_wifi_client.setNoDelay(true);
     g_mqtt.setBufferSize(2048);
     g_mqtt.setKeepAlive(30);
-    g_mqtt.setSocketTimeout(5);
+    g_mqtt.setSocketTimeout(8);
     g_mqtt.setCallback(on_mqtt_callback);
 
     plug_maint_init(cfg, mqtt_publish_raw, network_save_rtc_and_reboot, on_pins_updated);
@@ -267,7 +267,7 @@ void network_loop(uint32_t now_ms) {
             bool ok = g_mqtt.connect(g_cfg->client_id.c_str(),
                                      nullptr, nullptr,
                                      lwt_topic.c_str(), 1, true, lwt_msg, true);
-            g_wifi_client.setTimeout(5000);
+            g_wifi_client.setTimeout(8000);
             if (ok) {
                 g_reconnect.on_mqtt_connected(now_ms);
                 g_watchdog_reboots = 0;
@@ -297,7 +297,7 @@ void network_loop(uint32_t now_ms) {
                 g_pending_maint = false;
                 plug_maint_handle_message(g_pending_maint_buf, g_pending_maint_len, build_telemetry(now_ms));
             }
-            if (!btn_busy && plug::elapsed_since(millis(), g_last_status_pub_ms) >= 60000u) {
+            if (!btn_busy && !plug_maint_ota_active() && plug::elapsed_since(millis(), g_last_status_pub_ms) >= 60000u) {
                 publish_lwt_status(millis());
             }
         }
