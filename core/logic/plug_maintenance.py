@@ -269,7 +269,7 @@ def _transfer(node_id, image, device, job):
             "board": device["board"],
             "md5": hashlib.md5(image).hexdigest(),
             "sha256": job["sha256"],
-        }, expected_offset=0)
+        }, expected_offset=0, retries=6, timeout_sec=3.0)
         for offset in range(0, len(image), CHUNK_SIZE):
             chunk = image[offset:offset + CHUNK_SIZE]
             _exchange(node_id, {
@@ -277,14 +277,14 @@ def _transfer(node_id, image, device, job):
                 "op": "chunk",
                 "offset": offset,
                 "data": base64.b64encode(chunk).decode(),
-            }, expected_offset=offset + len(chunk))
+            }, expected_offset=offset + len(chunk), retries=8, timeout_sec=3.0)
             with _condition:
                 job["sent"] = offset + len(chunk)
 
         with _condition:
             job["status"] = "rebooting"
         _exchange(node_id, {**common, "op": "end", "build": job["build"]},
-                  expected_offset=len(image), retries=2, timeout_sec=8.0)
+                  expected_offset=len(image), retries=4, timeout_sec=6.0)
 
         deadline = time.monotonic() + BOOT_CONFIRM_TIMEOUT
         with _condition:
