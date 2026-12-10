@@ -9,7 +9,7 @@
 #include <ctime>
 
 #ifndef DEWY_FW_VERSION
-#define DEWY_FW_VERSION "dewy-plug-1.0.2"
+#define DEWY_FW_VERSION "dewy-plug-1.0.3"
 #endif
 
 static RuntimeConfig* g_cfg = nullptr;
@@ -243,6 +243,7 @@ void network_loop(uint32_t now_ms) {
 
     bool wifi_ok = (WiFi.status() == WL_CONNECTED);
     bool mqtt_ok = wifi_ok && g_mqtt.connected();
+    const bool btn_busy = hardware_button_busy(now_ms);
 
     g_reconnect.observe_links(now_ms, wifi_ok, mqtt_ok);
     g_ctrl->set_wifi_connecting_fast(g_reconnect.mqtt_down_duration_ms(now_ms) < 60000u);
@@ -258,13 +259,15 @@ void network_loop(uint32_t now_ms) {
         }
         try_sync_ntp(now_ms);
 
-        if (!mqtt_ok && g_reconnect.should_try_mqtt(now_ms)) {
+        if (!mqtt_ok && !btn_busy && g_reconnect.should_try_mqtt(now_ms)) {
+            g_wifi_client.setTimeout(2500);
             g_mqtt.setServer(g_cfg->mqtt_host.c_str(), g_cfg->mqtt_port);
             String lwt_topic = g_cfg->topic + "/status";
             const char* lwt_msg = "{\"online\":false}";
             bool ok = g_mqtt.connect(g_cfg->client_id.c_str(),
                                      nullptr, nullptr,
                                      lwt_topic.c_str(), 1, true, lwt_msg, true);
+            g_wifi_client.setTimeout(5000);
             if (ok) {
                 g_reconnect.on_mqtt_connected(now_ms);
                 g_watchdog_reboots = 0;
@@ -294,7 +297,7 @@ void network_loop(uint32_t now_ms) {
                 g_pending_maint = false;
                 plug_maint_handle_message(g_pending_maint_buf, g_pending_maint_len, build_telemetry(now_ms));
             }
-            if (plug::elapsed_since(millis(), g_last_status_pub_ms) >= 60000u) {
+            if (!btn_busy && plug::elapsed_since(millis(), g_last_status_pub_ms) >= 60000u) {
                 publish_lwt_status(millis());
             }
         }

@@ -122,25 +122,34 @@ ButtonEvent hardware_poll_button(uint32_t now_ms) {
         g_btn_change_ms = now_ms;
     }
 
-    if (static_cast<uint32_t>(now_ms - g_btn_change_ms) >= 50u && pressed != g_btn_stable) {
+    if (plug::elapsed_since(now_ms, g_btn_change_ms) >= 50u && pressed != g_btn_stable) {
         g_btn_stable = pressed;
         if (g_btn_stable) {
             g_btn_press_start_ms = now_ms;
             g_btn_long_fired = false;
         } else {
-            if (!g_btn_long_fired && static_cast<uint32_t>(now_ms - g_btn_press_start_ms) >= 50u) {
+            if (!g_btn_long_fired && plug::elapsed_since(now_ms, g_btn_press_start_ms) >= 50u) {
                 return ButtonEvent::ShortPress;
             }
         }
     }
 
     if (g_btn_stable && !g_btn_long_fired &&
-        static_cast<uint32_t>(now_ms - g_btn_press_start_ms) >= 5000u) {
+        plug::elapsed_since(now_ms, g_btn_press_start_ms) >= 5000u) {
         g_btn_long_fired = true;
         return ButtonEvent::LongPress;
     }
 
     return ButtonEvent::None;
+}
+
+bool hardware_button_busy(uint32_t now_ms) {
+    if (!g_btn_raw_last && !g_btn_stable) return false;
+    // 防物理按键卡死长期阻塞网络：最多让路 7 秒（正常长按 5 秒即进 AP）
+    if (g_btn_stable && plug::elapsed_since(now_ms, g_btn_press_start_ms) >= 7000u) {
+        return false;
+    }
+    return true;
 }
 
 void hardware_read_safe_pins(int8_t levels[plug::kSafePinCount]) {

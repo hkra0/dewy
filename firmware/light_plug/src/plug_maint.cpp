@@ -20,7 +20,7 @@
 #define DEWY_MAINTENANCE_KEY ""
 #endif
 #ifndef DEWY_FW_VERSION
-#define DEWY_FW_VERSION "dewy-plug-1.0.2"
+#define DEWY_FW_VERSION "dewy-plug-1.0.3"
 #endif
 
 // 嵌入 .bin Flash 的身份标记（放 PROGMEM 不占 RAM，且在 init 中通过
@@ -38,6 +38,8 @@ static PlugPinsUpdatedFn g_pins_cb = nullptr;
 static char g_boot_id[17]{};
 static uint32_t g_last_heartbeat_ms = 0;
 static uint32_t g_last_log_pop_ms = 0;
+static bool g_pending_connect_report = false;
+static uint32_t g_connect_report_at_ms = 0;
 
 // OTA 会话状态
 static bool g_ota_active = false;
@@ -250,9 +252,14 @@ void plug_maint_init(RuntimeConfig& cfg,
 }
 
 void plug_maint_on_connected(const PlugTelemetry& tel) {
+    (void)tel;
     if (!plug_maint_enabled()) return;
-    g_last_heartbeat_ms = millis();
-    publish_signed_report(tel, nullptr, nullptr, -1, nullptr, true, nullptr);
+    // 延后 400ms 再发首次大包（含 GPIO 快照），避免与刚连上时的 3×SUBSCRIBE + 状态上报叠加打满 lwIP 1072B TCP_SND_BUF
+    uint32_t now = millis();
+    g_last_heartbeat_ms = now;
+    g_last_log_pop_ms = now;
+    g_pending_connect_report = true;
+    g_connect_report_at_ms = now + 400u;
 }
 
 void plug_maint_handle_message(const uint8_t* payload, size_t length, const PlugTelemetry& tel) {
@@ -476,6 +483,17 @@ void plug_maint_tick(uint32_t now_ms, bool mqtt_connected, const PlugTelemetry& 
     }
 
     if (!plug_maint_enabled() || !mqtt_connected) return;
+    if (hardware_button_busy(now_ms)) return;
+
+    if (g_pending_connect_report) {
+        if (static_cast<int32_t>(now_ms - g_connect_report_at_ms) >= 0) {
+            g_pending_connect_report = false;
+            g_last_heartbeat_ms = millis();
+            g_last_log_pop_ms = g_last_heartbeat_ms;
+            publish_signed_report(tel, nullptr, nullptr, -1, nullptr, true, nullptr);
+        }
+        return;
+    }
 
     // 优先把积压的日志行逐行推出（每 250ms 最多 1 行，避免重连后突发写爆 lwIP 1072B TCP_SND_BUF）
     if (plug::elapsed_since(now_ms, g_last_log_pop_ms) >= 250u) {

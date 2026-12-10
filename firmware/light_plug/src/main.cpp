@@ -85,8 +85,8 @@ void loop() {
     }
 
     hardware_tick_gpio_pulse(now_ms);
-    network_loop(now_ms);
 
+    // 按键检测优先于网络循环，确保弱网重连/发包期间短按与 5 秒长按依然准时响应
     if (!g_safe_mode && !ap_portal_active()) {
         ButtonEvent ev = hardware_poll_button(now_ms);
         if (ev == ButtonEvent::ShortPress) {
@@ -98,7 +98,11 @@ void loop() {
             plug_log.logf("Button 5s long press -> entering AP portal");
             ap_portal_start(g_cfg);
         }
+    }
 
+    network_loop(now_ms);
+
+    if (!g_safe_mode && !ap_portal_active()) {
         if (g_ctrl.tick(now_ms, network_mqtt_connected())) {
             hardware_set_relay(g_ctrl.relay_on());
             plug_log.logf("Auto/pulse -> relay %s (auto=%d)",
