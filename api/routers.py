@@ -5,12 +5,21 @@ import os
 import re
 import time
 from datetime import datetime
-from typing import Optional
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
-from fastapi.responses import FileResponse, Response
-from pydantic import BaseModel
-
+from api.http_server import (
+    FileResponse,
+    HTTPException,
+    Request,
+    Response,
+    Router,
+    parse_bool_field,
+    parse_float_field,
+    parse_int_field,
+    parse_str_field,
+    query_bool,
+    query_int,
+    query_str,
+)
 import core.state as state
 import core.config as config
 import core.database as db
@@ -38,23 +47,34 @@ from core.logic import (
 logger = logging.getLogger(__name__)
 
 
-def verify_pi_token(x_bff_to_pi_token: str = Header(None)):
+def verify_pi_token(request: Request):
     """校验 BFF(Worker) → Pi 的共享密钥。
 
-    挂在 router 上而不是逐个端点写：新增端点自动受保护，
-    漏写一处就是一个鉴权洞——这正是 AGENTS.md「七、鉴权」强调的"无旁路"。
+    挂在 router.before_request 上而不是逐个端点写：新增端点自动受保护，
+    漏写一处就是一个鉴权洞——这正是 AGENTS.md「八、鉴权」强调的"无旁路"。
     要放开某个端点必须显式声明，不会因为忘了粘贴而默默敞开。
     """
-    if not x_bff_to_pi_token or not hmac.compare_digest(x_bff_to_pi_token, state.PI_SECRET_TOKEN):
+    token = request.headers.get("X-BFF-To-Pi-Token")
+    if not token or not hmac.compare_digest(token, state.PI_SECRET_TOKEN):
         raise HTTPException(status_code=403, detail="Forbidden")
 
 
-router = APIRouter(dependencies=[Depends(verify_pi_token)])
+router = Router(before_request=verify_pi_token)
+
+
+def _json_dict(request: Request, allow_empty: bool = False) -> dict:
+    payload = request.json(allow_empty=allow_empty)
+    if payload is None:
+        return {}
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=422, detail="Request body must be a JSON object")
+    return payload
 
 
 @router.get("/api/maintenance/{node_id}")
-def maintenance_status(node_id: str, after: int = 0):
+def maintenance_status(request: Request, node_id: str):
     from core.logic.maintenance import status
+    after = query_int(request.query, "after", 0)
     try:
         return status(node_id, max(0, after))
     except ValueError as exc:
@@ -62,26 +82,31 @@ def maintenance_status(node_id: str, after: int = 0):
 
 
 @router.post("/api/maintenance/{node_id}/firmware", status_code=202)
-async def maintenance_update(node_id: str, request: Request):
+def maintenance_update(request: Request, node_id: str):
     from core.logic.maintenance import MAX_FIRMWARE, start_update
-    if request.headers.get("content-type", "").split(";")[0] != "application/octet-stream":
+    content_type = (request.headers.get("content-type") or "").split(";")[0].strip().lower()
+    if content_type != "application/octet-stream":
         raise HTTPException(status_code=415, detail="Send application/octet-stream firmware.bin")
-    # Bound actual bytes, including requests without Content-Length; no multipart dependency.
-    image = bytearray()
-    async for chunk in request.stream():
-        if len(image) + len(chunk) > MAX_FIRMWARE:
-            raise HTTPException(status_code=413, detail="Firmware exceeds 4 MiB")
-        image.extend(chunk)
+    # 流式落临时文件并按字节上限拦截（兼容无 Content-Length 的 chunked 传输），
+    # 避免 4 MiB 固件在内存里双份拷贝（8 MiB 峰值 → < 64 KB）。
+    tmp_file, _ = request.stream_to_tempfile(MAX_FIRMWARE, too_large_detail="Firmware exceeds 4 MiB")
     try:
-        return start_update(node_id, image)
+        return start_update(node_id, tmp_file)
     except ValueError as exc:
+        tmp_file.close()
         raise HTTPException(status_code=400, detail=str(exc))
     except RuntimeError as exc:
+        tmp_file.close()
         raise HTTPException(status_code=409, detail=str(exc))
+    except Exception:
+        tmp_file.close()
+        raise
+
 
 @router.get("/api/light-plug/{node_id}")
-def light_plug_status(node_id: str, after: int = 0):
+def light_plug_status(request: Request, node_id: str):
     from core.logic.plug_maintenance import status
+    after = query_int(request.query, "after", 0)
     try:
         return status(node_id, max(0, after))
     except ValueError as exc:
@@ -89,13 +114,15 @@ def light_plug_status(node_id: str, after: int = 0):
 
 
 @router.post("/api/light-plug/{node_id}/action")
-async def light_plug_action(node_id: str, request: Request):
+def light_plug_action(request: Request, node_id: str):
     from core.logic.plug_maintenance import send_action
     try:
-        payload = await request.json()
+        payload = request.json()
         if not isinstance(payload, dict) or not isinstance(payload.get("op"), str):
             raise ValueError("Missing action op")
         return send_action(node_id, payload["op"], payload.get("params"))
+    except HTTPException as exc:
+        raise HTTPException(status_code=400, detail=exc.detail)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except RuntimeError as exc:
@@ -103,40 +130,24 @@ async def light_plug_action(node_id: str, request: Request):
 
 
 @router.post("/api/light-plug/{node_id}/firmware", status_code=202)
-async def light_plug_firmware_update(node_id: str, request: Request):
+def light_plug_firmware_update(request: Request, node_id: str):
     from core.logic.plug_maintenance import MAX_FIRMWARE, start_update
-    if request.headers.get("content-type", "").split(";")[0] != "application/octet-stream":
+    content_type = (request.headers.get("content-type") or "").split(";")[0].strip().lower()
+    if content_type != "application/octet-stream":
         raise HTTPException(status_code=415, detail="Send application/octet-stream firmware.bin")
-    image = bytearray()
-    async for chunk in request.stream():
-        if len(image) + len(chunk) > MAX_FIRMWARE:
-            raise HTTPException(status_code=413, detail="Firmware exceeds 1 MiB")
-        image.extend(chunk)
+    tmp_file, _ = request.stream_to_tempfile(MAX_FIRMWARE, too_large_detail="Firmware exceeds 1 MiB")
     try:
-        return start_update(node_id, image)
+        return start_update(node_id, tmp_file)
     except ValueError as exc:
+        tmp_file.close()
         raise HTTPException(status_code=400, detail=str(exc))
     except RuntimeError as exc:
+        tmp_file.close()
         raise HTTPException(status_code=409, detail=str(exc))
+    except Exception:
+        tmp_file.close()
+        raise
 
-
-class WaterRequest(BaseModel):
-    duration: float = 0.5
-    node_id: str = "main"
-
-
-class EmergencyStopRequest(BaseModel):
-    active: bool = True
-    node_id: str = "main"
-
-
-class LightRequest(BaseModel):
-    node_id: str = "main"
-
-
-class FeedingRequest(BaseModel):
-    node_id: str = "aqua"
-    action: str
 
 # 允许发给前端的节点字段。白名单而非黑名单：hardware_config 的节点段里还放着
 # ESP32 的构建参数（wifi_password、mqtt_host…），逐个去黑名单迟早漏一个，
@@ -145,7 +156,7 @@ _PUBLIC_NODE_FIELDS = ("type", "description", "settings_schema", "settings_prese
 
 
 @router.get("/api/nodes")
-def get_nodes():
+def get_nodes(request: Request = None):
     """节点列表与各节点的能力。
 
     前端据此决定显示哪些卡片与页签。能力由 `logic.node_capabilities` 算而不是
@@ -168,16 +179,17 @@ def get_nodes():
 
     return result
 
+
 @router.get("/api/monitor")
-def get_monitor_data():
+def get_monitor_data(request: Request = None):
+    from core.mqtt_handler import node_snapshot
     nodes_data = {}
-    
+
     for node_id in state.hardware_manager.local_sensors:
         if node_id in state.local_latest_data:
             nodes_data[node_id] = state.local_latest_data[node_id].copy()
-        
+
     for node_id, info in state.mqtt_latest_data.items():
-        from core.mqtt_handler import node_snapshot
         snapshot = node_snapshot(info)
         # 积温模式下前端要把 feeding_score 换算成百分比进度，阈值在节点设置里
         # （要浇水密钥才能读 /api/config），只有 viewer key 的访客也该看得到进度。
@@ -194,10 +206,10 @@ def get_monitor_data():
         "lights": {n: light_state(n)["status"] for n in light_nodes()},
         "light_health": {n: light_health(n) for n in light_nodes()},
         "system_health": get_system_stats(),
-        "system": {"device": "Raspberry Pi Zero 2 WH", "status": "Healthy"}
+        "system": {"device": "Raspberry Pi Zero 2 WH", "status": "Healthy"},
     }
 
-@router.get("/api/image")
+
 def get_image(live: bool = False, hq: bool = False, since: int = 0):
     """返回预览图。
 
@@ -236,8 +248,22 @@ def get_image(live: bool = False, hq: bool = False, since: int = 0):
             state.camera_in_progress = False
     if os.path.exists(target_path):
         img_timestamp = str(int(os.path.getmtime(target_path)))
-        return FileResponse(target_path, media_type="image/jpeg", headers={"Cache-Control": "no-store", "X-Image-Timestamp": img_timestamp})
+        return FileResponse(
+            target_path,
+            media_type="image/jpeg",
+            headers={"Cache-Control": "no-store", "X-Image-Timestamp": img_timestamp},
+        )
     raise HTTPException(status_code=404, detail="Image not ready")
+
+
+@router.get("/api/image")
+def _get_image_route(request: Request):
+    return get_image(
+        live=query_bool(request.query, "live", False),
+        hq=query_bool(request.query, "hq", False),
+        since=query_int(request.query, "since", 0),
+    )
+
 
 def _group_metrics(rows):
     """[(时间桶, key, 值), ...] → {时间桶: {key: 值}}。
@@ -253,7 +279,6 @@ def _group_metrics(rows):
     return grouped
 
 
-@router.get("/api/history")
 def get_history_data(hist_type: str = "24h", node_id: str = "main"):
     try:
         if hist_type == "watering":
@@ -264,10 +289,11 @@ def get_history_data(hist_type: str = "24h", node_id: str = "main"):
                      "soil_after": round(r[4], 1) if r[4] is not None else None} for r in rows]
 
         elif hist_type == "daily":
-            rows, water_rows = db.query_daily_history(node_id)
+            with db.get_conn():
+                rows, water_rows = db.query_daily_history(node_id)
+                extra_map = _group_metrics(db.query_daily_metrics(node_id))
+                temp_dist_map = db.query_daily_temp_distribution(node_id)
             watering_map = {r[0]: round(r[1], 1) if r[1] is not None else 0 for r in water_rows}
-            extra_map = _group_metrics(db.query_daily_metrics(node_id))
-            temp_dist_map = db.query_daily_temp_distribution(node_id)
             rows = list(rows)
             rows.reverse()
             return [{"time": r[0][5:], "temp": round(r[1], 1) if r[1] is not None else None,
@@ -279,8 +305,9 @@ def get_history_data(hist_type: str = "24h", node_id: str = "main"):
                      "extra": extra_map.get(r[0], {})} for r in rows]
 
         elif hist_type == "7d":
-            sensor_rows, water_rows = db.query_7d_history(node_id)
-            extra_map = _group_metrics(db.query_7d_metrics(node_id))
+            with db.get_conn():
+                sensor_rows, water_rows = db.query_7d_history(node_id)
+                extra_map = _group_metrics(db.query_7d_metrics(node_id))
 
             timeline = {}
             for r in sensor_rows:
@@ -295,11 +322,12 @@ def get_history_data(hist_type: str = "24h", node_id: str = "main"):
                     "soil": round(r[3], 1) if r[3] is not None else None,
                     "pressure": round(r[4], 1) if r[4] is not None else None,
                     "water": 0,
-                    "extra": extra_map.get(hour_full, {})
+                    "extra": extra_map.get(hour_full, {}),
                 }
 
             for w in water_rows:
-                if w[0] is None or w[1] is None: continue
+                if w[0] is None or w[1] is None:
+                    continue
                 hour_full = w[0]
                 time_str = hour_full[5:]
                 dur = float(w[1])
@@ -318,7 +346,7 @@ def get_history_data(hist_type: str = "24h", node_id: str = "main"):
                         "soil": soil_val,
                         "pressure": None,
                         "water": round(dur, 1),
-                        "extra": extra_map.get(hour_full, {})
+                        "extra": extra_map.get(hour_full, {}),
                     }
 
             sorted_points = sorted(timeline.values(), key=lambda x: x["epoch"])
@@ -330,9 +358,10 @@ def get_history_data(hist_type: str = "24h", node_id: str = "main"):
                      "water": p["water"] if p["water"] > 0 else 0,
                      "extra": p["extra"]} for p in sorted_points]
 
-        else: # 24h
-            sensor_rows, water_rows = db.query_24h_history(node_id)
-            extra_map = _group_metrics(db.query_24h_metrics(node_id))
+        else:  # 24h
+            with db.get_conn():
+                sensor_rows, water_rows = db.query_24h_history(node_id)
+                extra_map = _group_metrics(db.query_24h_metrics(node_id))
 
             timeline = {}
             for r in sensor_rows:
@@ -346,11 +375,12 @@ def get_history_data(hist_type: str = "24h", node_id: str = "main"):
                     "soil": round(r[3], 1) if r[3] is not None else None,
                     "pressure": round(r[4], 1) if r[4] is not None else None,
                     "water": 0,
-                    "extra": extra_map.get(time_str, {})
+                    "extra": extra_map.get(time_str, {}),
                 }
 
             for w in water_rows:
-                if w[0] is None or w[1] is None: continue
+                if w[0] is None or w[1] is None:
+                    continue
                 time_str = w[0]
                 dur = float(w[1])
                 soil_val = round(w[2], 1) if w[2] is not None and w[2] >= 0 else None
@@ -368,7 +398,7 @@ def get_history_data(hist_type: str = "24h", node_id: str = "main"):
                         "soil": soil_val,
                         "pressure": None,
                         "water": dur,
-                        "extra": extra_map.get(time_str, {})
+                        "extra": extra_map.get(time_str, {}),
                     }
 
             sorted_points = sorted(timeline.values(), key=lambda x: x["epoch"])
@@ -383,7 +413,15 @@ def get_history_data(hist_type: str = "24h", node_id: str = "main"):
         logger.exception("查询历史数据失败 (type=%s node=%s)", hist_type, node_id)
         return []
 
-@router.get("/api/metrics")
+
+@router.get("/api/history")
+def _get_history_route(request: Request):
+    return get_history_data(
+        hist_type=query_str(request.query, "hist_type", "24h"),
+        node_id=query_str(request.query, "node_id", "main"),
+    )
+
+
 def get_extra_metrics(node_id: str = "main", key: str = None, hours: int = 24):
     """node_data 固定列之外的测量量（照度、EC、CO₂…）。
 
@@ -395,48 +433,63 @@ def get_extra_metrics(node_id: str = "main", key: str = None, hours: int = 24):
             points = db.query_metric_history(node_id, key, hours=hours)
             return {"node_id": node_id, "key": key,
                     "points": [{"time": t, "value": v} for t, v in points]}
-        return {"node_id": node_id,
-                "keys": db.query_metric_keys(node_id),
-                "latest": db.query_latest_metrics(node_id)}
+        with db.get_conn():
+            return {"node_id": node_id,
+                    "keys": db.query_metric_keys(node_id),
+                    "latest": db.query_latest_metrics(node_id)}
     except Exception:
         logger.exception("查询额外指标失败 (node=%s key=%s)", node_id, key)
         return {"node_id": node_id, "keys": [], "latest": {}}
 
 
+@router.get("/api/metrics")
+def _get_extra_metrics_route(request: Request):
+    return get_extra_metrics(
+        node_id=query_str(request.query, "node_id", "main"),
+        key=query_str(request.query, "key", None),
+        hours=query_int(request.query, "hours", 24),
+    )
+
+
 @router.post("/api/water")
-def trigger_manual_watering(req: WaterRequest):
-    duration = max(0.1, min(req.duration, 1.0))
-    node_id = req.node_id
+def trigger_manual_watering(request: Request):
+    data = _json_dict(request)
+    duration = parse_float_field(data.get("duration", 0.5), "duration")
+    node_id = parse_str_field(data.get("node_id", "main"), "node_id")
+    duration = max(0.1, min(duration, 1.0))
 
     blocked = watering_block_reason(node_id)
     if blocked:
         raise HTTPException(status_code=423, detail=f"Pump safety lock active: {blocked}")
 
     soil_pct = -1.0
-    data = state.hardware_manager.read_local_node(node_id)
-    if data and "soil_moisture" in data and data["soil_moisture"] is not None:
-        soil_pct = data["soil_moisture"]
-        
+    reading = state.hardware_manager.read_local_node(node_id)
+    if reading and "soil_moisture" in reading and reading["soil_moisture"] is not None:
+        soil_pct = reading["soil_moisture"]
+
     success = trigger_watering(node_id, soil_pct, duration)
-    
+
     if success:
         return {"status": "success"}
-    else:
-        raise HTTPException(status_code=500, detail="Hardware error or pump not configured")
+    raise HTTPException(status_code=500, detail="Hardware error or pump not configured")
 
 
 @router.post("/api/water/emergency-stop")
-def set_pump_emergency_stop(req: EmergencyStopRequest):
+def set_pump_emergency_stop(request: Request):
     """落下或解除人工急停。
 
     落闸会先持久化，再立即尝试把执行器切到 OFF；解除只清人工锁，
     传感器异常联锁若仍存在，水泵仍保持锁定。
     """
-    status = set_manual_emergency_stop(req.node_id, req.active)
+    data = _json_dict(request)
+    active = parse_bool_field(data.get("active", True), "active")
+    node_id = parse_str_field(data.get("node_id", "main"), "node_id")
+    status = set_manual_emergency_stop(node_id, active)
     return {"status": "success", "watering_safety": status}
 
+
 @router.get("/api/config")
-def get_config_endpoint():
+def get_config_endpoint(request: Request = None):
     res = config.global_config.copy()
     effective = {}
     for node_id in light_nodes():
@@ -448,10 +501,11 @@ def get_config_endpoint():
     res["node_config_status"] = config_status()
     return res
 
+
 @router.post("/api/config")
-async def update_config(req: Request):
+def update_config(request: Request):
     try:
-        cfg = await req.json()
+        cfg = request.json()
         if not isinstance(cfg, dict):
             raise ValueError("Configuration must be an object")
         from core.logic.node_config import validate_node_settings
@@ -473,14 +527,19 @@ async def update_config(req: Request):
             publish_light_schedule(nid)
 
         return {"status": "success", "node_config_status": config_status()}
+    except HTTPException as exc:
+        logger.warning("配置更新请求体非法: %s", exc.detail)
+        raise HTTPException(status_code=400, detail=exc.detail)
     except ValueError as e:
         logger.warning("配置更新请求体非法: %s", e)
         raise HTTPException(status_code=400, detail=str(e))
 
+
 @router.post("/api/light")
-def toggle_manual_light(req: Optional[LightRequest] = None):
+def toggle_manual_light(request: Request):
     # 请求体可省略：旧版前端不带 node_id，按 main 处理（与 /api/water 的默认一致）
-    node_id = (req or LightRequest()).node_id
+    data = _json_dict(request, allow_empty=True)
+    node_id = parse_str_field(data.get("node_id", "main"), "node_id")
     if node_id not in light_nodes():
         raise HTTPException(status_code=404, detail="No light on this node")
     if not state.global_mqtt_client:
@@ -504,18 +563,20 @@ def toggle_manual_light(req: Optional[LightRequest] = None):
     success = set_light(node_id, turn_on, retain=True)
     if success:
         publish_light_schedule(node_id, now=now)
-
-    if success:
         return {"status": "success"}
-    else:
-        raise HTTPException(status_code=500, detail="Hardware error or light relay not configured")
+    raise HTTPException(status_code=500, detail="Hardware error or light relay not configured")
 
 
 @router.post("/api/feeding")
-def control_feeding(req: FeedingRequest):
+def control_feeding(request: Request):
     """远程记录喂食或撤销当日已喂食/跳过记录，转发给 ESP32 节点状态机执行。"""
+    data = _json_dict(request)
+    if "action" not in data:
+        raise HTTPException(status_code=422, detail="Missing required field: action")
+    node_id = parse_str_field(data.get("node_id", "aqua"), "node_id")
+    action = parse_str_field(data["action"], "action")
     try:
-        return send_feeding_action(req.node_id, req.action)
+        return send_feeding_action(node_id, action)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except KeyError as exc:
@@ -526,8 +587,9 @@ def control_feeding(req: FeedingRequest):
             raise HTTPException(status_code=500, detail=msg)
         raise HTTPException(status_code=409, detail=msg)
 
+
 @router.post("/api/photo/retake")
-def retake_daily_photo(force: bool = False):
+def retake_daily_photo(request: Request):
     """立即重拍当日照片（设置页的手动入口）。
 
     路径特意不写成 `/api/photos/retake`：Worker 里 `/api/photos/` 整个前缀
@@ -538,6 +600,7 @@ def retake_daily_photo(force: bool = False):
       409 当天已有照片，需要用户确认覆盖（前端据此进入"再点一次"状态）
       423 相机正忙，稍后再试
     """
+    force = query_bool(request.query, "force", False)
     if state.camera_in_progress:
         raise HTTPException(status_code=423, detail="Camera capture in progress")
 
@@ -559,7 +622,7 @@ def retake_daily_photo(force: bool = False):
 
 
 @router.get("/api/photos")
-def get_photo_list():
+def get_photo_list(request: Request = None):
     try:
         rows = db.query_photos_desc()
         return [{"date": r[0], "size": r[1], "thumb_size": r[2], "timestamp": str(r[3]) if r[3] else ""} for r in rows]
@@ -567,17 +630,19 @@ def get_photo_list():
         logger.exception("查询照片列表失败")
         return []
 
+
 @router.get("/api/photos/{date}")
-def get_photo(date: str, thumb: bool = False):
+def get_photo(request: Request, date: str):
+    thumb = query_bool(request.query, "thumb", False)
     # 验证日期格式
     if not re.match(r"^\d{4}-\d{2}-\d{2}$", date):
         raise HTTPException(status_code=400, detail="Invalid date format, use YYYY-MM-DD")
-    
+
     if thumb:
         target = os.path.join(state.THUMB_DIR, f"{date}.jpg")
     else:
         target = os.path.join(state.PHOTO_DIR, f"{date}.jpg")
-    
+
     if os.path.exists(target):
         if date == datetime.now().strftime("%Y-%m-%d"):
             cache_header = "no-cache, no-store, must-revalidate"
@@ -587,25 +652,23 @@ def get_photo(date: str, thumb: bool = False):
     raise HTTPException(status_code=404, detail="Photo not found")
 
 
-class ExportTimelapseRequest(BaseModel):
-    format: str = "mp4"
-    quality: str = "hd"
-    fps: float = 4.0
-    watermark: bool = True
-    max_frames: int = 120
-
-
 @router.post("/api/photos/export")
-def export_photos_timelapse(req: ExportTimelapseRequest):
+def export_photos_timelapse(request: Request):
     """启动后台延时导出任务，或直接返回已存在的有效暂存文件。若已有任务正在进行则返回 409。"""
+    data = _json_dict(request, allow_empty=True)
+    fmt = parse_str_field(data.get("format", "mp4"), "format")
+    quality = parse_str_field(data.get("quality", "hd"), "quality")
+    fps = parse_float_field(data.get("fps", 4.0), "fps")
+    watermark = parse_bool_field(data.get("watermark", True), "watermark")
+    max_frames = parse_int_field(data.get("max_frames", 120), "max_frames")
     try:
         from core.logic.photo_export import start_async_export
         result = start_async_export(
-            export_format=req.format,
-            quality=req.quality,
-            fps=req.fps,
-            watermark=req.watermark,
-            max_frames=req.max_frames,
+            export_format=fmt,
+            quality=quality,
+            fps=fps,
+            watermark=watermark,
+            max_frames=max_frames,
         )
         if not result or result.get("status") == "busy":
             raise HTTPException(status_code=409, detail="Export already in progress")
@@ -620,14 +683,14 @@ def export_photos_timelapse(req: ExportTimelapseRequest):
 
 
 @router.get("/api/photos/export/status")
-def get_export_status_endpoint():
+def get_export_status_endpoint(request: Request = None):
     """获取当前延时导出任务的运行状态、进度与完成信息。"""
     from core.logic.photo_export import get_export_status
     return get_export_status()
 
 
 @router.get("/api/photos/export/download")
-def download_export_file():
+def download_export_file(request: Request = None):
     """下载最新生成的延时文件。"""
     from core.logic.photo_export import get_latest_export_file
     res = get_latest_export_file()
@@ -641,7 +704,6 @@ def download_export_file():
         filename=filename,
         headers={
             "Cache-Control": "no-cache",
-            "Content-Disposition": f'attachment; filename="{filename}"'
-        }
+            "Content-Disposition": f'attachment; filename="{filename}"',
+        },
     )
-

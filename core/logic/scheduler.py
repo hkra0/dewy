@@ -14,9 +14,9 @@ import core.database as db
 
 logger = logging.getLogger(__name__)
 from core.database import init_db
+from core.memory import trim_memory
 from core.logic.light import apply_light_schedule
 from core.logic.photo import daily_photo_capture
-from core.logic.photo_export import clean_expired_exports
 from core.logic.sensor_aggregator import aggregator
 from core.logic.soil_abc import run_abc_calibration
 from core.logic.watering import check_auto_watering, clean_soil_anomalies
@@ -39,11 +39,13 @@ def _prune_if_new_day(now, last_prune_date):
     if last_prune_date == today:
         return last_prune_date
     try:
+        from core.logic.photo_export import clean_expired_exports
         removed = db.prune_node_data()
         if removed:
             logger.info("🧹 清理超期采样 %d 条（保留 %d 天）",
                         removed, db.NODE_DATA_RETENTION_DAYS)
         clean_expired_exports()
+        trim_memory()
     except Exception:
         logger.exception("清理超期采样与暂存失败，下一天重试")
     return today

@@ -117,6 +117,35 @@ def node_snapshot(info, now=None):
     return result
 
 
+_actuator_topic_cache_id = None
+_actuator_feedback_map = {}
+_actuator_status_map = {}
+
+
+def _actuator_topic_maps():
+    """按 state.hardware_manager.actuators 对象身份缓存继电器主题映射，避免每包双层扫描。"""
+    global _actuator_topic_cache_id, _actuator_feedback_map, _actuator_status_map
+    actuators = state.hardware_manager.actuators
+    cache_id = id(actuators)
+    if cache_id == _actuator_topic_cache_id:
+        return _actuator_feedback_map, _actuator_status_map
+
+    fb_map = {}
+    st_map = {}
+    for node_id, acts in actuators.items():
+        for act_id, actuator in acts.items():
+            act_topic = getattr(actuator, "topic", None)
+            if not act_topic:
+                continue
+            fb_map[act_topic] = (node_id, act_id, actuator)
+            st_map[f"{act_topic}/status"] = (node_id, act_id)
+
+    _actuator_topic_cache_id = cache_id
+    _actuator_feedback_map = fb_map
+    _actuator_status_map = st_map
+    return fb_map, st_map
+
+
 def on_mqtt_message(client, userdata, msg):
     try:
         payload = msg.payload.decode("utf-8")
@@ -124,56 +153,56 @@ def on_mqtt_message(client, userdata, msg):
         if not isinstance(data, dict):
             raise ValueError("MQTT payload must be an object")
         topic = msg.topic
-        from core.logic.maintenance import receive as maintenance_receive, topics as maintenance_topics
-        if topic in maintenance_topics():
-            if not getattr(msg, "retain", False):
-                maintenance_receive(topic, data)
+
+        # 最高频路径优先：传感器遥测与配置状态走 O(1) 哈希表，不触发维护/执行器逻辑
+        if topic in state.mqtt_topic_to_node:
+            update_node_snapshot(state.mqtt_topic_to_node[topic], data)
             return
-        from core.logic.plug_maintenance import receive as plug_maint_receive, topics as plug_maint_topics
-        if topic in plug_maint_topics():
-            if not getattr(msg, "retain", False):
-                plug_maint_receive(topic, data)
-            return
-        
-        # 判断是否为某个继电器的反馈或状态（LWT）。回报只记到它所属节点的灯上——
-        # 以前全局只有一个 light_status，aqua 插座的回报会覆盖主节点的灯；
-        # 不是灯的继电器（MQTT 水泵之类）的回报也不该被当成灯的状态。
-        for node_id, acts in state.hardware_manager.actuators.items():
-            for act_id, actuator in acts.items():
-                act_topic = getattr(actuator, "topic", None)
-                if not act_topic:
-                    continue
-                if topic == f"{act_topic}/status":
-                    from core.logic.light import light_config, record_light_status
-                    cfg = light_config(node_id)
-                    if cfg is not None and cfg.get("actuator_id", "light") == act_id:
-                        record_light_status(node_id, data)
-                    return
-                if act_topic != topic:
-                    continue
-                from core.logic.light import light_config, record_light_feedback
-                cfg = light_config(node_id)
-                if cfg is None or cfg.get("actuator_id", "light") != act_id:
-                    return
-                # 回报里用什么字面量表示开/关由驱动按配置解析；
-                # 即使处于拍照补光的忽略窗口，收到回报也说明插座在线
-                status = actuator.parse_feedback(data.get("information", ""))
-                if status:
-                    record_light_feedback(node_id, status)
-                return
-        
-        # 判断是否为某个节点的配置状态回报
+
         if topic in state.mqtt_config_topic_to_node:
             node_id = state.mqtt_config_topic_to_node[topic]
             state.node_config_state[node_id] = {**data, "_received_at": time.time()}
             logger.info("📥 收到节点 %s 配置状态回报: %s", node_id, data)
             return
 
-        # 更新传感器节点数据
-        if topic in state.mqtt_topic_to_node:
-            node_id = state.mqtt_topic_to_node[topic]
-            update_node_snapshot(node_id, data)
-            
+        if topic.endswith("/maintenance/state"):
+            from core.logic.maintenance import receive as maintenance_receive, topics as maintenance_topics
+            if topic in maintenance_topics():
+                if not getattr(msg, "retain", False):
+                    maintenance_receive(topic, data)
+                return
+
+        if topic.endswith("/plug/state"):
+            from core.logic.plug_maintenance import receive as plug_maint_receive, topics as plug_maint_topics
+            if topic in plug_maint_topics():
+                if not getattr(msg, "retain", False):
+                    plug_maint_receive(topic, data)
+                return
+
+        # 继电器 LWT/状态 或 开关回报：O(1) 查表，回报只记到所属节点的灯上——
+        # 不是灯的继电器（MQTT 水泵之类）的回报不该被当成灯的状态。
+        fb_map, st_map = _actuator_topic_maps()
+        if topic in st_map:
+            node_id, act_id = st_map[topic]
+            from core.logic.light import light_config, record_light_status
+            cfg = light_config(node_id)
+            if cfg is not None and cfg.get("actuator_id", "light") == act_id:
+                record_light_status(node_id, data)
+            return
+
+        if topic in fb_map:
+            node_id, act_id, actuator = fb_map[topic]
+            from core.logic.light import light_config, record_light_feedback
+            cfg = light_config(node_id)
+            if cfg is None or cfg.get("actuator_id", "light") != act_id:
+                return
+            # 回报里用什么字面量表示开/关由驱动按配置解析；
+            # 即使处于拍照补光的忽略窗口，收到回报也说明插座在线
+            status = actuator.parse_feedback(data.get("information", ""))
+            if status:
+                record_light_feedback(node_id, status)
+            return
+
     except (UnicodeDecodeError, ValueError) as e:
         # 节点发来非 JSON 报文：常见于固件升级期间，不致命但要能查。
         # 固件若持续发坏包，频率等同于其上报频率，同样需要折叠

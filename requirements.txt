@@ -2,16 +2,13 @@
 # 安装 Python 依赖： pip install -r requirements.txt
 # 系统前置工具：
 #   - C 扩展编译（RPi.GPIO 等）：sudo apt install -y python3-dev build-essential
-#   - 延时视频/高质量动图导出：sudo apt install -y ffmpeg
+#   - 每日照片缩略图与延时视频/动图导出：sudo apt install -y ffmpeg
 #
-# 注：ESP32 固件（firmware/）依赖由 platformio.ini 管理。
+# 注：
+#   - HTTP 服务端已使用纯标准库 api/http_server.py，不再需要 fastapi / uvicorn / pydantic。
+#   - ESP32/ESP8266 固件（firmware/）依赖由各自的 platformio.ini 管理。
 
-# ---- Web 服务 ----
-fastapi>=0.110
-uvicorn>=0.27
-pydantic>=2.0
-
-# ---- MQTT（与 ESP32 节点通信）----
+# ---- MQTT（与 ESP32 节点 / 补光灯插座通信）----
 paho-mqtt>=2.0
 
 # ---- 硬件 I/O ----
@@ -21,7 +18,7 @@ smbus2>=0.4; platform_system == "Linux"
 # GPIO 继电器
 RPi.GPIO>=0.7; platform_system == "Linux" and platform_machine in "armv6l armv7l aarch64"
 
-# ---- 图像处理 ----
+# ---- 图像处理（仅延时导出子进程按需加载，主服务进程常驻不导入）----
 Pillow>=10.0
 
 # ---- 配置解析 ----

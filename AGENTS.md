@@ -13,7 +13,7 @@
 ```
 ┌─────────────┐   MQTT    ┌──────────────────┐  HTTPS   ┌────────────────┐  HTTPS  ┌─────────┐
 │ ESP32 节点  │ ────────▶ │  树莓派 (main.py) │ ◀─────── │ Cloudflare     │ ◀────── │ 浏览器  │
-│ firmware/   │           │  FastAPI + SQLite │          │ Worker (BFF)   │         │ 单页应用│
+│ firmware/   │           │  HTTP/1.1 + SQLite│          │ Worker (BFF)   │         │ 单页应用│
 └─────────────┘           └──────────────────┘          └────────────────┘         └─────────┘
                             ▲ I2C / GPIO                   worker.js                app.js
                             │                              纯代理 + 鉴权            index.html
@@ -29,10 +29,11 @@
 ## 二、目录结构
 
 ```
-main.py                  仅做装配：配置日志 → 建 FastAPI → 起后台线程 → 连 MQTT（49 行）
+main.py                  仅做装配：配置日志 → 屏蔽 paho 无用 DNS 级联 → 起后台线程 → 连 MQTT → 起标准库 HTTP 服务
 core/
   paths.py               所有路径由 __file__ 推导，零依赖、无副作用
   logging_setup.py       日志配置，必须在其它 core 模块导入前调用
+  memory.py              Linux glibc malloc_trim(0) + gc.collect() 零依赖内存归还辅助
   state.py               全局状态、硬件锁、密钥加载
   config.py              用户配置（config.json）的读写与默认值合并
   database.py            数据访问层（DAL）——全项目唯一允许出现 sqlite3 的地方
@@ -45,7 +46,9 @@ core/
     watering.py          浇水触发、间隔判定、土壤离群值过滤
     photo.py             每日拍照、磁盘不足时的对数稀疏化清理
     scheduler.py         后台主循环
-api/routers.py           全部 HTTP 接口（11 个端点）
+api/
+  http_server.py         纯标准库 HTTP/1.1 服务端（有界线程池、路由级鉴权、chunked 流式读取、FileResponse）
+  routers.py             全部 HTTP 接口（22 个端点）
 hardware/
   manager.py             硬件抽象层：读配置 → 动态加载驱动 → 统一读写接口
   drivers/               13 个驱动，每个实现 read() 或 trigger()
@@ -545,7 +548,7 @@ WS2812B 各通道只有 8 位整数精度（0 到 255）。如果为了降低呼
    要求请求头 `x-water-key` 匹配 `WATER_MAGIC_KEY`，不匹配返回 403。
    注意 viewer key 不能用于这四个端点，两把钥匙互相独立。
 3. **Worker → Pi**：请求头 `X-BFF-To-Pi-Token` 匹配 `PI_SECRET_TOKEN`。校验挂在
-   `APIRouter(dependencies=[Depends(verify_pi_token)])` 上，**对全部端点默认生效**——
+   `Router(before_request=verify_pi_token)` 上，**对全部请求默认生效（早于路由匹配与请求体读取）**——
    新增端点自动受保护，不会因为忘了粘贴校验代码而默默敞开。要放开某个端点必须显式声明。
    比较用 `hmac.compare_digest`，避免逐字节比较带来的时序差异。
 

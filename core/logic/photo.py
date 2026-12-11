@@ -3,6 +3,9 @@
 import logging
 import math
 import os
+import shutil
+import subprocess
+import sys
 from datetime import datetime
 
 import core.state as state
@@ -16,6 +19,57 @@ logger = logging.getLogger(__name__)
 RECENT_KEEP_DAYS = 7        # 保护区：这段时间内的照片永不删除
 MIN_PHOTOS_TO_CLEAN = 30    # 总数不超过此值时不做任何清理
 DELETE_BATCH_SIZE = 5       # 每删这么多张检查一次磁盘
+
+
+def _generate_thumbnail(photo_path, thumb_path):
+    """在独立短生命周期子进程中生成 320x240 缩略图，避免主进程常驻加载 Pillow。
+
+    优先使用已安装的 ffmpeg（耗时 ~0.1s，退出即 100% 释放内存）；无 ffmpeg 时退回
+    一次性 Python+Pillow 子进程，仍不污染主进程地址空间。
+    """
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin:
+        try:
+            res = subprocess.run(
+                [
+                    ffmpeg_bin, "-y", "-loglevel", "error",
+                    "-i", photo_path,
+                    "-vf", "scale=320:240:force_original_aspect_ratio=decrease",
+                    "-frames:v", "1", "-q:v", "6",
+                    thumb_path,
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                timeout=30,
+            )
+            if res.returncode == 0 and os.path.exists(thumb_path):
+                return os.path.getsize(thumb_path)
+            err = res.stderr.decode("utf-8", errors="replace").strip()
+            logger.warning("⚠️ 缩略图生成失败 (ffmpeg): %s", err or f"exit {res.returncode}")
+            return 0
+        except (OSError, subprocess.TimeoutExpired) as e:
+            logger.warning("⚠️ 缩略图生成失败 (ffmpeg): %s", e)
+            return 0
+
+    try:
+        script = (
+            "import sys; from PIL import Image; "
+            "img = Image.open(sys.argv[1]); img.thumbnail((320, 240)); "
+            "img.save(sys.argv[2], 'JPEG', quality=70)"
+        )
+        res = subprocess.run(
+            [sys.executable, "-c", script, photo_path, thumb_path],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            timeout=30,
+        )
+        if res.returncode == 0 and os.path.exists(thumb_path):
+            return os.path.getsize(thumb_path)
+        err = res.stderr.decode("utf-8", errors="replace").strip()
+        logger.warning("⚠️ 缩略图生成失败: %s", err or f"exit {res.returncode}")
+    except (OSError, subprocess.TimeoutExpired) as e:
+        logger.warning("⚠️ 缩略图生成失败: %s", e)
+    return 0
 
 
 def daily_photo_capture(force=False):
@@ -60,18 +114,8 @@ def daily_photo_capture(force=False):
 
         file_size = os.path.getsize(photo_path)
 
-        # 生成缩略图
-        thumb_size = 0
-        try:
-            from PIL import Image
-            with Image.open(photo_path) as img:
-                img.thumbnail((320, 240))
-                img.save(thumb_path, "JPEG", quality=70)
-            thumb_size = os.path.getsize(thumb_path)
-        except ImportError:
-            logger.warning("⚠️ Pillow 未安装，跳过缩略图生成")
-        except Exception as e:
-            logger.warning("⚠️ 缩略图生成失败: %s", e)
+        # 生成缩略图（独立子进程，不在主进程中加载 Pillow）
+        thumb_size = _generate_thumbnail(photo_path, thumb_path)
 
         # 写入数据库（定时路径的并发重复插入由 DAL 静默忽略；
         # 重拍则必须覆盖，否则文件换了、记录里的体积还是旧的）

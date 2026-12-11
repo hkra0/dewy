@@ -10,7 +10,7 @@ ESP32 新增 OTA、启动验证失败自动回滚与远程串口日志：在网�
 
 ```mermaid
 flowchart LR
-    ESP32["ESP32 节点<br>firmware/"] -- "MQTT" --> Pi["树莓派<br>FastAPI + SQLite"]
+    ESP32["ESP32 节点<br>firmware/"] -- "MQTT" --> Pi["树莓派<br>Python HTTP + SQLite"]
     Browser["浏览器单页应用<br>app.js / index.html"] -- "HTTPS" --> Worker["Cloudflare Worker (BFF)<br>worker.js · 仅鉴权 + 转发"]
     Worker -- "HTTPS" --> Pi
     HW["传感器 / 水泵 / 摄像头"] -- "I2C / GPIO" --> Pi
@@ -35,9 +35,10 @@ flowchart LR
 ## 目录结构
 
 ```
-main.py                  树莓派入口：日志 → FastAPI → 后台线程 → MQTT
+main.py                  树莓派入口：日志 → 后台线程 → MQTT → 纯标准库 HTTP/1.1 服务
 core/                    全局状态、用户配置、SQLite 数据访问层、MQTT 处理
-core/logic/              浇水、灯控、省电、拍照、调度主循环、系统信息
+core/logic/              浇水、灯控、省电、拍照、延时导出子进程、调度主循环、系统信息
+api/http_server.py       纯标准库 HTTP/1.1 服务端（零三方 Web 依赖）
 api/routers.py           全部 HTTP 端点（路由级密钥校验，新端点默认受保护）
 hardware/                硬件抽象层
   manager.py             读配置、按名字发现并加载驱动

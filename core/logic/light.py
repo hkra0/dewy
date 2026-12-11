@@ -8,13 +8,12 @@
 手动切灯会置 manual_override，到下一个开/关边界自动失效。
 """
 
+from functools import lru_cache
 import json
 import logging
 import math
 import threading
 import time
-import urllib.error
-import urllib.request
 from datetime import date, datetime, timedelta
 
 import core.state as state
@@ -56,6 +55,8 @@ def compute_next_boundary(now, on_minutes, off_minutes):
 
 def fetch_ip_location():
     """按出口 IP 猜经纬度。失败返回 (None, None)，调用方会退回默认时段。"""
+    import urllib.error
+    import urllib.request
     try:
         req = urllib.request.urlopen("http://ip-api.com/json", timeout=3)
         data = json.loads(req.read())
@@ -314,6 +315,7 @@ def capture_light_node():
     return state.hardware_manager.camera_node_id() or "main"
 
 
+@lru_cache(maxsize=16)
 def _compute_sun_times_minutes(target_date, lat_f, lng_f, utc_offset_hours):
     """NOAA 标准太阳算法，返回本地时间的 (日出分钟数, 日落分钟数)；极昼/极夜返回 None。"""
     y, m, day = target_date.year, target_date.month, target_date.day

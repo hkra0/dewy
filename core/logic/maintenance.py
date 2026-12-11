@@ -15,8 +15,11 @@ import threading
 import time
 
 import core.state as state
+from core.memory import trim_memory
 
 MAX_FIRMWARE = 4 * 1024 * 1024
+_SCAN_CHUNK_SIZE = 65536
+_SCAN_OVERLAP = 128
 CHUNK_SIZE = 768
 BOOT_CONFIRM_TIMEOUT = 210  # 120s device trial deadline plus rollback/reconnection budget.
 ACTIVE_STATUSES = ("sending", "rebooting", "verifying")
@@ -113,18 +116,74 @@ def _exchange(node, command, expected_offset):
     raise RuntimeError("Node acknowledgement timed out; old firmware remains active until commit")
 
 
-def validate_image(image, node, board):
-    if not 256 <= len(image) <= MAX_FIRMWARE or image[0] != 0xE9:
-        raise ValueError("Select an ESP32 application firmware.bin (256 bytes–4 MiB)")
+def _is_file_like(obj):
+    return hasattr(obj, "read") and hasattr(obj, "seek")
+
+
+def _inspect_image(image, node, board):
+    """校验固件镜像并单遍流式计算 (size, build, sha256_hex, md5_hex)。
+
+    兼容 bytes/bytearray（单元测试）与文件对象（生产 HTTP 流式临时文件，峰值内存 < 64 KB）。
+    """
     marker = f"DEWY_TARGET:{node}:{board}".encode() + b"\x00"
-    if marker not in image:
+    proto = b"DEWY_OTA:2\x00"
+    build_re = re.compile(rb"DEWY_BUILD:([0-9a-f]{32})\x00")
+
+    if not _is_file_like(image):
+        size = len(image)
+        if not 256 <= size <= MAX_FIRMWARE or image[0] != 0xE9:
+            raise ValueError("Select an ESP32 application firmware.bin (256 bytes–4 MiB)")
+        if marker not in image:
+            raise ValueError("Firmware target does not match this node/board; rebuild with DEWY_NODE")
+        if proto not in image:
+            raise ValueError("Firmware lacks delayed boot validation/rollback protocol v2; rebuild before updating")
+        builds = build_re.findall(image)
+        if len(set(builds)) != 1:
+            raise ValueError("Missing or ambiguous firmware build identity")
+        return size, builds[0].decode(), hashlib.sha256(image).hexdigest(), hashlib.md5(image).hexdigest()
+
+    image.seek(0, 2)
+    size = image.tell()
+    image.seek(0)
+    first = image.read(1)
+    if not 256 <= size <= MAX_FIRMWARE or not first or first[0] != 0xE9:
+        raise ValueError("Select an ESP32 application firmware.bin (256 bytes–4 MiB)")
+
+    image.seek(0)
+    sha256_h = hashlib.sha256()
+    md5_h = hashlib.md5()
+    has_marker = False
+    has_proto = False
+    builds = set()
+    tail = b""
+    while True:
+        chunk = image.read(_SCAN_CHUNK_SIZE)
+        if not chunk:
+            break
+        sha256_h.update(chunk)
+        md5_h.update(chunk)
+        window = tail + chunk
+        if not has_marker and marker in window:
+            has_marker = True
+        if not has_proto and proto in window:
+            has_proto = True
+        for b in build_re.findall(window):
+            builds.add(b)
+        tail = window[-_SCAN_OVERLAP:]
+    image.seek(0)
+
+    if not has_marker:
         raise ValueError("Firmware target does not match this node/board; rebuild with DEWY_NODE")
-    if b"DEWY_OTA:2\x00" not in image:
+    if not has_proto:
         raise ValueError("Firmware lacks delayed boot validation/rollback protocol v2; rebuild before updating")
-    builds = re.findall(rb"DEWY_BUILD:([0-9a-f]{32})\x00", image)
-    if len(set(builds)) != 1:
+    if len(builds) != 1:
         raise ValueError("Missing or ambiguous firmware build identity")
-    return builds[0].decode()
+    return size, next(iter(builds)).decode(), sha256_h.hexdigest(), md5_h.hexdigest()
+
+
+def validate_image(image, node, board):
+    _, build, _, _ = _inspect_image(image, node, board)
+    return build
 
 
 def start_update(node_id, image):
@@ -138,17 +197,18 @@ def start_update(node_id, image):
             raise ValueError("Install the rollback-enabled maintenance baseline with USB before remote updates")
         if device.get("boot_state") != "valid":
             raise RuntimeError("Current firmware is still awaiting boot validation")
-        build = validate_image(image, node_id, device.get("board", ""))
-        if len(image) > device.get("ota_max", 0):
+        size, build, sha256_hex, md5_hex = _inspect_image(image, node_id, device.get("board", ""))
+        if size > device.get("ota_max", 0):
             raise ValueError("Firmware exceeds the node's OTA partition")
         if current["job"] and current["job"]["status"] in ACTIVE_STATUSES:
             raise RuntimeError("An update is already running for this node")
         session = secrets.token_hex(16)
-        job = {"id": session, "status": "sending", "sent": 0, "size": len(image),
-               "sha256": hashlib.sha256(image).hexdigest(), "build": build, "error": None,
+        job = {"id": session, "status": "sending", "sent": 0, "size": size,
+               "sha256": sha256_hex, "build": build, "error": None,
                "error_code": None, "boot": device["boot"], "started_at": time.time()}
         _jobs[node_id] = job
-        threading.Thread(target=_transfer, args=(node_id, bytes(image), dict(device), job),
+        source = image if (_is_file_like(image) or isinstance(image, bytes)) else bytes(image)
+        threading.Thread(target=_transfer, args=(node_id, source, dict(device), job, size, md5_hex),
                          daemon=True, name=f"ota-{node_id}").start()
         return dict(job)
 
@@ -174,17 +234,58 @@ def _reconcile_result(job, report):
     return False
 
 
-def _transfer(node, image, device, job):
+def _iter_chunks(image, chunk_size):
+    if _is_file_like(image):
+        image.seek(0)
+        offset = 0
+        while True:
+            chunk = image.read(chunk_size)
+            if not chunk:
+                break
+            yield offset, chunk
+            offset += len(chunk)
+    else:
+        for offset in range(0, len(image), chunk_size):
+            yield offset, image[offset:offset + chunk_size]
+
+
+def _transfer(node, image, device, job, size=None, md5_hex=None):
     common = {"boot": device["boot"], "session": job["id"]}
+    is_file = _is_file_like(image)
     try:
-        _exchange(node, {**common, "op": "begin", "size": len(image), "target": node,
-                         "board": device["board"], "md5": hashlib.md5(image).hexdigest()}, 0)
-        for offset in range(0, len(image), CHUNK_SIZE):
-            chunk = image[offset:offset + CHUNK_SIZE]
+        if size is None:
+            if is_file:
+                image.seek(0, 2)
+                size = image.tell()
+                image.seek(0)
+            else:
+                size = len(image)
+        if md5_hex is None:
+            if is_file:
+                h = hashlib.md5()
+                image.seek(0)
+                while True:
+                    b = image.read(_SCAN_CHUNK_SIZE)
+                    if not b:
+                        break
+                    h.update(b)
+                md5_hex = h.hexdigest()
+                image.seek(0)
+            else:
+                md5_hex = hashlib.md5(image).hexdigest()
+
+        _exchange(node, {**common, "op": "begin", "size": size, "target": node,
+                         "board": device["board"], "md5": md5_hex}, 0)
+        for offset, chunk in _iter_chunks(image, CHUNK_SIZE):
             _exchange(node, {**common, "op": "chunk", "offset": offset,
                              "data": base64.b64encode(chunk).decode()}, offset + len(chunk))
             with _condition:
                 job["sent"] = offset + len(chunk)
+        # 传输完毕立刻释放固件引用/关闭临时文件，不必等到 210s 重启验证结束
+        if is_file:
+            image.close()
+            is_file = False
+        image = None
         # End ACK can be lost as the node restarts; a verified new boot is decisive.
         with _condition:
             job["status"] = "rebooting"
@@ -221,3 +322,10 @@ def _transfer(node, image, device, job):
                 _send(node, {**common, "op": "abort"})
             except Exception:
                 pass  # The device independently aborts an idle transfer after 30 seconds.
+    finally:
+        if is_file and image is not None:
+            try:
+                image.close()
+            except Exception:
+                pass
+        trim_memory()

@@ -83,6 +83,8 @@ def _read_ram_used_pct():
                 name, _, rest = line.partition(":")
                 if name in ("MemTotal", "MemAvailable"):
                     fields[name] = int(rest.split()[0])
+                    if len(fields) == 2:
+                        break
         total, available = fields["MemTotal"], fields["MemAvailable"]
         return round(((total - available) / total) * 100, 1)
     except (OSError, ValueError, KeyError, IndexError, ZeroDivisionError) as e:

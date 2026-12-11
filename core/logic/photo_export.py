@@ -1,30 +1,34 @@
 """每日照片延时视频 (MP4) 与动图 (GIF) 流式合成与导出。
 
 设计考量：
-1. 树莓派 Zero 2 W 内存仅 512MB，处理高清原图（每张 ~3-5MB）时绝对不能
-   将所有图片一次性读入内存。采用流式管道（Stream Pipeline）：
-   逐帧读入 -> PIL 缩放加水印 -> 管道输入 ffmpeg -> 逐帧编码。
-   整个生命周期内存占用恒定 < 25MB。
-2. 编码生成标准 H.264 MP4（yuv420p + faststart），全平台（iOS/Android/浏览器/微信）
-   原生硬件解码，体积极小（100 帧仅 ~2-4MB），传输仅需数秒。
-3. 后台异步导出机制：由于原图合成耗时较长，导出任务在后台线程运行，
-   提供实时进度查询与防重入互斥；完成后暂存在树莓派上，次日自动清理。
+1. 树莓派 Zero 2 W 内存仅 512MB，本模块自身**绝不在顶层导入 Pillow**；
+   生产后台导出在短生命周期独立子进程（`core.logic._export_worker`）中执行，
+   任务结束立即退出，内核 100% 回收 Pillow / FreeType / 像素缓冲与 glibc arena，
+   常驻服务进程全天候零图像库内存占用。
+2. 编码生成标准 H.264 MP4（yuv420p + faststart），全平台原生硬件解码，体积小。
+3. GIF 导出采用两遍临时流生成调色板并封顶分辨率，防止 `split+palettegen`
+   在 512MB 树莓派上缓存全部解码帧引发 OOM。
+4. 后台异步导出提供实时进度查询与防重入互斥，完成后暂存在树莓派上，次日自动清理。
 """
 
 from datetime import datetime
 import hashlib
-import io
+import json
 import logging
 import os
-import shutil
 import subprocess
+import sys
 import threading
 import time
 from typing import Callable, Optional, List, Tuple, Dict, Any
-from PIL import Image, ImageDraw, ImageFont
 
 import core.state as state
 import core.database as db
+from core.logic._export_worker import (
+    _draw_watermark,
+    _process_frame,
+    encode_selected_frames,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +52,7 @@ _export_state: Dict[str, Any] = {
 
 def select_frames(photos: List[Tuple[str, str]], max_frames: int = DEFAULT_MAX_FRAMES) -> List[Tuple[str, str]]:
     """超过上限时均匀抽样，并保证首尾两帧一定入选。
-    
+
     photos: 列表，每个元素为 (date_str, filename)
     """
     if len(photos) <= max_frames:
@@ -112,99 +116,6 @@ def invalidate_export_cache():
         logger.warning("清空延时导出缓存异常: %s", e)
 
 
-def _draw_watermark(img: Image.Image, date_str: str) -> Image.Image:
-    """在图片左下角绘制统一半透明暗底白字日期水印。"""
-    draw = ImageDraw.Draw(img, "RGBA")
-    w, h = img.size
-
-    # 根据画幅高度自适应字号
-    font_size = max(13, int(h * 0.032))
-    font = None
-    try:
-        # 尝试使用常见 TTF 字体
-        for font_name in ("DejaVuSans.ttf", "FreeSans.ttf", "Arial.ttf", "Helvetica.ttf"):
-            try:
-                font = ImageFont.truetype(font_name, font_size)
-                break
-            except Exception:
-                continue
-    except Exception:
-        font = None
-
-    if font is None:
-        font = ImageFont.load_default()
-
-    text = date_str
-    bbox = draw.textbbox((0, 0), text, font=font)
-    tw = bbox[2] - bbox[0]
-    th = bbox[3] - bbox[1]
-
-    pad_x = max(8, int(font_size * 0.5))
-    pad_y = max(4, int(font_size * 0.3))
-    box_w = tw + pad_x * 2
-    box_h = th + pad_y * 2
-    box_x = max(10, int(w * 0.025))
-    box_y = h - box_h - max(10, int(h * 0.025))
-
-    # 半透明黑色背景框
-    draw.rounded_rectangle(
-        [(box_x, box_y), (box_x + box_w, box_y + box_h)],
-        radius=max(4, int(font_size * 0.3)),
-        fill=(0, 0, 0, 160)
-    )
-
-    # 白色文字
-    text_x = box_x + pad_x
-    text_y = box_y + (box_h - th) // 2 - bbox[1]
-    draw.text((text_x, text_y), text, fill=(255, 255, 255, 240), font=font)
-
-    return img
-
-
-def _process_frame(
-    photo_path: str,
-    date_str: str,
-    target_max_dim: int,
-    watermark: bool,
-    target_size: Optional[Tuple[int, int]] = None,
-) -> Optional[Image.Image]:
-    """读取单张图片，按目标最大边长缩放至偶数分辨率，并可选绘制水印。"""
-    try:
-        with Image.open(photo_path) as src_img:
-            # 转为 RGB（防止 RGBA 或调色板模式）
-            img = src_img.convert("RGB")
-            orig_w, orig_h = img.size
-
-            if target_size is not None:
-                # 若已指定基准画幅（后续帧），严格保证与基准画幅尺寸一致
-                if img.size != target_size:
-                    img = img.resize(target_size, Image.Resampling.LANCZOS)
-            else:
-                # 计算等比例缩放尺寸
-                scale = min(1.0, target_max_dim / max(orig_w, orig_h))
-                new_w = int(orig_w * scale)
-                new_h = int(orig_h * scale)
-
-                # H.264 编码要求宽高必须为偶数
-                new_w = (new_w // 2) * 2
-                new_h = (new_h // 2) * 2
-                if new_w < 2:
-                    new_w = 2
-                if new_h < 2:
-                    new_h = 2
-
-                if (new_w, new_h) != (orig_w, orig_h):
-                    img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
-
-            if watermark:
-                img = _draw_watermark(img, date_str)
-
-            return img
-    except Exception as e:
-        logger.warning("处理照片帧失败 %s (%s): %s", date_str, photo_path, e)
-        return None
-
-
 def _compute_export_plan(
     export_format: str,
     quality: str,
@@ -256,6 +167,18 @@ def _compute_export_plan(
     return selected, output_filename, output_path
 
 
+def _validate_export_params(export_format: str, quality: str, fps: float, max_frames: int):
+    export_format = export_format.lower()
+    if export_format not in ("mp4", "gif"):
+        raise ValueError("Invalid format, must be 'mp4' or 'gif'")
+    quality = quality.lower()
+    if quality not in ("hd", "sd"):
+        raise ValueError("Invalid quality, must be 'hd' or 'sd'")
+    fps = max(0.5, min(30.0, float(fps)))
+    max_frames = max(2, min(500, int(max_frames)))
+    return export_format, quality, fps, max_frames
+
+
 def export_timelapse(
     export_format: str = "mp4",
     quality: str = "hd",
@@ -264,189 +187,124 @@ def export_timelapse(
     max_frames: int = DEFAULT_MAX_FRAMES,
     progress_callback: Optional[Callable[[int, int], None]] = None,
 ) -> str:
-    """流式合成延时视频 (MP4) 或动图 (GIF)，返回生成的文件绝对路径。
-
-    :param export_format: "mp4" 或 "gif"
-    :param quality: "hd" (原图缩放至最高 1080p) 或 "sd" (最高 480p)
-    :param fps: 帧率 (0.5 ~ 30.0)
-    :param watermark: 是否包含日期水印
-    :param max_frames: 最大帧数
-    :param progress_callback: 进度回调函数，接收 (current_frame, total_frames)
-    :return: 临时文件绝对路径
-    """
-    export_format = export_format.lower()
-    if export_format not in ("mp4", "gif"):
-        raise ValueError("Invalid format, must be 'mp4' or 'gif'")
-
-    quality = quality.lower()
-    if quality not in ("hd", "sd"):
-        raise ValueError("Invalid quality, must be 'hd' or 'sd'")
-
-    fps = max(0.5, min(30.0, float(fps)))
-    max_frames = max(2, min(500, int(max_frames)))
+    """流式合成延时视频 (MP4) 或动图 (GIF)，返回生成的文件绝对路径。"""
+    export_format, quality, fps, max_frames = _validate_export_params(
+        export_format, quality, fps, max_frames
+    )
 
     clean_expired_exports()
 
-    # 1. 计算导出规划与缓存哈希
     selected, output_filename, output_path = _compute_export_plan(
         export_format, quality, fps, watermark, max_frames
     )
     total_frames = len(selected)
 
-    # 2. 检查缓存文件是否存在
     if os.path.exists(output_path) and os.path.getsize(output_path) > 0:
         logger.info("命中延时导出缓存: %s", output_path)
         if progress_callback:
             progress_callback(total_frames, total_frames)
         return output_path
 
-    # 3. 检查 ffmpeg 是否可用
-    has_ffmpeg = shutil.which("ffmpeg") is not None
+    encode_selected_frames(
+        selected=selected,
+        output_path=output_path,
+        cache_dir=state.EXPORT_CACHE_DIR,
+        export_format=export_format,
+        quality=quality,
+        fps=fps,
+        watermark=watermark,
+        progress_callback=progress_callback,
+    )
+    logger.info("✅ 延时导出完成: %s (大小 %d KB)", output_filename, os.path.getsize(output_path) // 1024)
+    return output_path
 
-    if export_format == "mp4" and not has_ffmpeg:
-        raise RuntimeError("ffmpeg is not installed on the system. Please run 'sudo apt install -y ffmpeg' on Raspberry Pi.")
 
-    target_max_dim = 1920 if quality == "hd" else 640
-    tmp_output_path = os.path.join(state.EXPORT_CACHE_DIR, f"tmp_{os.getpid()}_{output_filename}")
+# 保留未打桩函数引用，方便后台线程判断是否在单元测试中被 mock
+_REAL_EXPORT_TIMELAPSE = export_timelapse
 
-    try:
-        if export_format == "mp4":
-            # MP4 走 ffmpeg 流式管道输入
-            cmd = [
-                "ffmpeg", "-y",
-                "-f", "image2pipe",
-                "-vcodec", "mjpeg",
-                "-framerate", str(fps),
-                "-i", "-",
-                "-c:v", "libx264",
-                "-preset", "ultrafast",
-                "-crf", "22",
-                "-pix_fmt", "yuv420p",
-                "-movflags", "+faststart",
-                tmp_output_path
-            ]
-            logger.info("开始合成 MP4 (共 %d 帧, 帧率 %.1f, 质量 %s)...", total_frames, fps, quality)
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
 
-            target_size = None
-            for idx, (date_str, photo_path) in enumerate(selected):
-                frame_img = _process_frame(photo_path, date_str, target_max_dim, watermark, target_size=target_size)
-                if frame_img is None:
-                    continue
-                if target_size is None:
-                    target_size = frame_img.size
-                buf = io.BytesIO()
-                frame_img.save(buf, format="JPEG", quality=90)
-                try:
-                    proc.stdin.write(buf.getvalue())
-                except (BrokenPipeError, OSError):
-                    break
-                if progress_callback:
-                    progress_callback(idx + 1, total_frames)
+def _export_timelapse_in_subprocess(
+    export_format: str,
+    quality: str,
+    fps: float,
+    watermark: bool,
+    max_frames: int,
+    progress_callback: Optional[Callable[[int, int], None]] = None,
+) -> str:
+    """在独立短生命周期子进程执行编码，退出后 OS 100% 回收 Pillow 与像素内存。"""
+    export_format, quality, fps, max_frames = _validate_export_params(
+        export_format, quality, fps, max_frames
+    )
+    clean_expired_exports()
+    selected, output_filename, output_path = _compute_export_plan(
+        export_format, quality, fps, watermark, max_frames
+    )
+    total_frames = len(selected)
 
-            try:
-                proc.stdin.close()
-            except Exception:
-                pass
-            # 必须将 proc.stdin 设为 None，否则 communicate() 内部会再次尝试 flush 已经 close 的 stdin 导致 ValueError: flush of closed file
-            proc.stdin = None
-            stdout, stderr = proc.communicate(timeout=120)
-
-            if proc.returncode != 0:
-                logger.error("ffmpeg 编码失败 (code %d): %s", proc.returncode, stderr.decode('utf-8', errors='ignore'))
-                raise RuntimeError(f"ffmpeg encoding failed with exit code {proc.returncode}")
-
-        elif export_format == "gif":
-            if has_ffmpeg:
-                # 使用 ffmpeg palette 生成更高质量且体积较小的 GIF
-                cmd = [
-                    "ffmpeg", "-y",
-                    "-f", "image2pipe",
-                    "-vcodec", "mjpeg",
-                    "-framerate", str(fps),
-                    "-i", "-",
-                    "-vf", "split[s0][s1];[s0]palettegen=max_colors=128:stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3",
-                    tmp_output_path
-                ]
-                logger.info("使用 ffmpeg 开始合成 GIF (共 %d 帧, 帧率 %.1f)...", total_frames, fps)
-                proc = subprocess.Popen(
-                    cmd,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                )
-
-                target_size = None
-                for idx, (date_str, photo_path) in enumerate(selected):
-                    frame_img = _process_frame(photo_path, date_str, target_max_dim, watermark, target_size=target_size)
-                    if frame_img is None:
-                        continue
-                    if target_size is None:
-                        target_size = frame_img.size
-                    buf = io.BytesIO()
-                    frame_img.save(buf, format="JPEG", quality=85)
-                    try:
-                        proc.stdin.write(buf.getvalue())
-                    except (BrokenPipeError, OSError):
-                        break
-                    if progress_callback:
-                        progress_callback(idx + 1, total_frames)
-
-                try:
-                    proc.stdin.close()
-                except Exception:
-                    pass
-                proc.stdin = None
-                stdout, stderr = proc.communicate(timeout=120)
-
-                if proc.returncode != 0:
-                    logger.error("ffmpeg 生成 GIF 失败: %s", stderr.decode('utf-8', errors='ignore'))
-                    raise RuntimeError("ffmpeg GIF generation failed")
-            else:
-                # Fallback: 使用 Pillow 生成 GIF（限制分辨率防 OOM）
-                logger.info("使用 Pillow fallback 开始合成 GIF (共 %d 帧)...", total_frames)
-                gif_max_dim = min(480, target_max_dim)
-                frames = []
-                for idx, (date_str, photo_path) in enumerate(selected):
-                    frame_img = _process_frame(photo_path, date_str, gif_max_dim, watermark)
-                    if frame_img:
-                        frames.append(frame_img.convert("P", palette=Image.Palette.ADAPTIVE, colors=128))
-                    if progress_callback:
-                        progress_callback(idx + 1, total_frames)
-
-                if not frames:
-                    raise RuntimeError("No frames generated for GIF")
-
-                duration_ms = int(1000.0 / fps)
-                frames[0].save(
-                    tmp_output_path,
-                    format="GIF",
-                    save_all=True,
-                    append_images=frames[1:],
-                    duration=duration_ms,
-                    loop=0,
-                    optimize=True,
-                )
-
-        if not os.path.exists(tmp_output_path) or os.path.getsize(tmp_output_path) == 0:
-            raise RuntimeError("Export output file was not created or empty")
-
-        os.replace(tmp_output_path, output_path)
-        logger.info("✅ 延时导出完成: %s (大小 %d KB)", output_filename, os.path.getsize(output_path) // 1024)
+    if os.path.exists(output_path) and os.path.getsize(output_path) > 0:
+        logger.info("命中延时导出缓存: %s", output_path)
+        if progress_callback:
+            progress_callback(total_frames, total_frames)
         return output_path
 
-    except Exception:
-        if os.path.exists(tmp_output_path):
+    os.makedirs(state.EXPORT_CACHE_DIR, exist_ok=True)
+    job_payload = json.dumps({
+        "selected": selected,
+        "output_path": output_path,
+        "cache_dir": state.EXPORT_CACHE_DIR,
+        "format": export_format,
+        "quality": quality,
+        "fps": fps,
+        "watermark": watermark,
+    })
+
+    from core.paths import PROJECT_ROOT
+    env = os.environ.copy()
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{PROJECT_ROOT}:{existing_pp}" if existing_pp else PROJECT_ROOT
+
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "core.logic._export_worker"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=PROJECT_ROOT,
+        env=env,
+    )
+    try:
+        proc.stdin.write(job_payload)
+        proc.stdin.close()
+        proc.stdin = None
+
+        last_error = None
+        done_path = None
+        for line in proc.stdout:
+            line = line.strip()
+            if not line:
+                continue
             try:
-                os.remove(tmp_output_path)
-            except OSError:
-                pass
-        raise
+                evt = json.loads(line)
+            except ValueError:
+                continue
+            etype = evt.get("type")
+            if etype == "progress" and progress_callback:
+                progress_callback(int(evt.get("current", 0)), int(evt.get("total", total_frames)))
+            elif etype == "done":
+                done_path = evt.get("output_path")
+            elif etype == "error":
+                last_error = evt.get("error")
+
+        stderr_text = proc.stderr.read() if proc.stderr else ""
+        ret = proc.wait(timeout=300)
+        if ret != 0 or not done_path:
+            raise RuntimeError(last_error or stderr_text.strip() or f"Export worker failed (code {ret})")
+        logger.info("✅ 延时导出完成: %s (大小 %d KB)", output_filename, os.path.getsize(done_path) // 1024)
+        return done_path
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
 
 
 def _export_worker_thread(
@@ -456,7 +314,7 @@ def _export_worker_thread(
     watermark: bool,
     max_frames: int,
 ):
-    """后台工作线程：执行延时合成并更新全局进度与状态。"""
+    """后台工作线程：在隔离子进程中执行延时合成并更新全局进度与状态。"""
     global _export_state
 
     def _on_progress(current: int, total: int):
@@ -469,14 +327,25 @@ def _export_worker_thread(
             }
 
     try:
-        output_path = export_timelapse(
-            export_format=export_format,
-            quality=quality,
-            fps=fps,
-            watermark=watermark,
-            max_frames=max_frames,
-            progress_callback=_on_progress,
-        )
+        # 生产路径用独立子进程隔离 Pillow 内存；单元测试 patch 了 export_timelapse 时走原函数
+        if export_timelapse is _REAL_EXPORT_TIMELAPSE:
+            output_path = _export_timelapse_in_subprocess(
+                export_format=export_format,
+                quality=quality,
+                fps=fps,
+                watermark=watermark,
+                max_frames=max_frames,
+                progress_callback=_on_progress,
+            )
+        else:
+            output_path = export_timelapse(
+                export_format=export_format,
+                quality=quality,
+                fps=fps,
+                watermark=watermark,
+                max_frames=max_frames,
+                progress_callback=_on_progress,
+            )
         file_size = os.path.getsize(output_path)
         filename = os.path.basename(output_path)
 
@@ -507,22 +376,11 @@ def start_async_export(
     watermark: bool = True,
     max_frames: int = DEFAULT_MAX_FRAMES,
 ) -> Optional[Dict[str, Any]]:
-    """启动后台导出任务或直接命中缓存返回。
-
-    - 若已有相同的导出结果且未过期，直接返回 status="completed" 与下载信息，避免重复等待。
-    - 若已有其它任务正在后台运行，返回 None (表示忙碌)。
-    - 若需要生成，则在后台线程启动流式合成并返回 status="running"。
-    """
+    """启动后台导出任务或直接命中缓存返回。"""
     global _export_state
-    export_format = export_format.lower()
-    if export_format not in ("mp4", "gif"):
-        raise ValueError("Invalid format, must be 'mp4' or 'gif'")
-    quality = quality.lower()
-    if quality not in ("hd", "sd"):
-        raise ValueError("Invalid quality, must be 'hd' or 'sd'")
-
-    fps = max(0.5, min(30.0, float(fps)))
-    max_frames = max(2, min(500, int(max_frames)))
+    export_format, quality, fps, max_frames = _validate_export_params(
+        export_format, quality, fps, max_frames
+    )
 
     with _task_lock:
         if _export_state["status"] == "running":

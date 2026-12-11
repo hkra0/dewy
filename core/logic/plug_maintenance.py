@@ -16,9 +16,12 @@ import threading
 import time
 
 import core.state as state
+from core.memory import trim_memory
 from core.logic.light import light_config, publish_light_schedule
 
 MAX_FIRMWARE = 1024 * 1024  # ESP8266 4m1m layout single OTA slot ceiling
+_SCAN_CHUNK_SIZE = 65536
+_SCAN_OVERLAP = 128
 CHUNK_SIZE = 768
 WEAK_SIGNAL_CHUNK_SIZE = 240  # 240B 原文 → 320B base64 → 总包 ~510B < 536B (ESP8266 单 TCP MSS)
 WEAK_RSSI_THRESHOLD = -72
@@ -214,18 +217,71 @@ def send_action(node_id, op, params=None):
     return status(node_id)
 
 
-def validate_image(image, node_id, board):
-    if not 256 <= len(image) <= MAX_FIRMWARE or image[0] != 0xE9:
-        raise ValueError("Select an ESP8266 application firmware.bin (256 bytes–1 MiB)")
+def _is_file_like(obj):
+    return hasattr(obj, "read") and hasattr(obj, "seek")
+
+
+def _inspect_image(image, node_id, board):
+    """校验插座固件镜像并单遍流式计算 (size, build, sha256_hex, md5_hex)。"""
     marker = f"DEWY_PLUG_TARGET:{node_id}:{board}".encode() + b"\x00"
-    if marker not in image:
+    proto = b"DEWY_PLUG_OTA:1\x00"
+    build_re = re.compile(rb"DEWY_PLUG_BUILD:([0-9a-f]{32})\x00")
+
+    if not _is_file_like(image):
+        size = len(image)
+        if not 256 <= size <= MAX_FIRMWARE or image[0] != 0xE9:
+            raise ValueError("Select an ESP8266 application firmware.bin (256 bytes–1 MiB)")
+        if marker not in image:
+            raise ValueError("Firmware target does not match this node/board; rebuild with DEWY_NODE")
+        if proto not in image:
+            raise ValueError("Firmware lacks DEWY_PLUG_OTA:1 protocol marker")
+        builds = build_re.findall(image)
+        if len(set(builds)) != 1:
+            raise ValueError("Missing or ambiguous firmware build identity")
+        return size, builds[0].decode(), hashlib.sha256(image).hexdigest(), hashlib.md5(image).hexdigest()
+
+    image.seek(0, 2)
+    size = image.tell()
+    image.seek(0)
+    first = image.read(1)
+    if not 256 <= size <= MAX_FIRMWARE or not first or first[0] != 0xE9:
+        raise ValueError("Select an ESP8266 application firmware.bin (256 bytes–1 MiB)")
+
+    image.seek(0)
+    sha256_h = hashlib.sha256()
+    md5_h = hashlib.md5()
+    has_marker = False
+    has_proto = False
+    builds = set()
+    tail = b""
+    while True:
+        chunk = image.read(_SCAN_CHUNK_SIZE)
+        if not chunk:
+            break
+        sha256_h.update(chunk)
+        md5_h.update(chunk)
+        window = tail + chunk
+        if not has_marker and marker in window:
+            has_marker = True
+        if not has_proto and proto in window:
+            has_proto = True
+        for b in build_re.findall(window):
+            builds.add(b)
+        tail = window[-_SCAN_OVERLAP:]
+    image.seek(0)
+
+    if not has_marker:
         raise ValueError("Firmware target does not match this node/board; rebuild with DEWY_NODE")
-    if b"DEWY_PLUG_OTA:1\x00" not in image:
+    if not has_proto:
         raise ValueError("Firmware lacks DEWY_PLUG_OTA:1 protocol marker")
-    builds = re.findall(rb"DEWY_PLUG_BUILD:([0-9a-f]{32})\x00", image)
-    if len(set(builds)) != 1:
+    if len(builds) != 1:
         raise ValueError("Missing or ambiguous firmware build identity")
-    return builds[0].decode()
+    return size, next(iter(builds)).decode(), sha256_h.hexdigest(), md5_h.hexdigest()
+
+
+def validate_image(image, node_id, board):
+    _, build, _, _ = _inspect_image(image, node_id, board)
+    return build
 
 
 def start_update(node_id, image):
@@ -237,8 +293,8 @@ def start_update(node_id, image):
         device = current["device"]
         if device.get("ota_protocol") != "DEWY_PLUG_OTA:1":
             raise ValueError("Plug is not running DEWY_PLUG_OTA:1 firmware")
-        build = validate_image(image, node_id, device.get("board", "esp12e"))
-        if len(image) > device.get("ota_max", 0):
+        size, build, sha256_hex, md5_hex = _inspect_image(image, node_id, device.get("board", "esp12e"))
+        if size > device.get("ota_max", 0):
             raise ValueError("Firmware exceeds the plug's available OTA flash space")
         if current["job"] and current["job"]["status"] in ACTIVE_STATUSES:
             raise RuntimeError("An update is already running for this plug")
@@ -247,42 +303,79 @@ def start_update(node_id, image):
             "id": session,
             "status": "sending",
             "sent": 0,
-            "size": len(image),
-            "sha256": hashlib.sha256(image).hexdigest(),
+            "size": size,
+            "sha256": sha256_hex,
             "build": build,
             "error": None,
             "boot": device["boot"],
             "started_at": time.time(),
         }
         _jobs[node_id] = job
+        source = image if (_is_file_like(image) or isinstance(image, bytes)) else bytes(image)
         threading.Thread(
             target=_transfer,
-            args=(node_id, bytes(image), dict(device), job),
+            args=(node_id, source, dict(device), job, size, md5_hex),
             daemon=True,
             name=f"plug-ota-{node_id}",
         ).start()
         return dict(job)
 
 
-def _transfer(node_id, image, device, job):
+def _iter_chunks(image, chunk_size):
+    if _is_file_like(image):
+        image.seek(0)
+        offset = 0
+        while True:
+            chunk = image.read(chunk_size)
+            if not chunk:
+                break
+            yield offset, chunk
+            offset += len(chunk)
+    else:
+        for offset in range(0, len(image), chunk_size):
+            yield offset, image[offset:offset + chunk_size]
+
+
+def _transfer(node_id, image, device, job, size=None, md5_hex=None):
     common = {"boot": device["boot"], "session": job["id"]}
+    is_file = _is_file_like(image)
     rssi = device.get("rssi")
     weak_link = isinstance(rssi, (int, float)) and rssi < 0 and rssi <= WEAK_RSSI_THRESHOLD
     chunk_size = WEAK_SIGNAL_CHUNK_SIZE if weak_link else CHUNK_SIZE
     begin_retries, begin_timeout = (12, 2.5) if weak_link else (6, 3.0)
     chunk_retries, chunk_timeout = (14, 2.0) if weak_link else (6, 3.0)
     try:
+        if size is None:
+            if is_file:
+                image.seek(0, 2)
+                size = image.tell()
+                image.seek(0)
+            else:
+                size = len(image)
+        if md5_hex is None:
+            if is_file:
+                h = hashlib.md5()
+                image.seek(0)
+                while True:
+                    b = image.read(_SCAN_CHUNK_SIZE)
+                    if not b:
+                        break
+                    h.update(b)
+                md5_hex = h.hexdigest()
+                image.seek(0)
+            else:
+                md5_hex = hashlib.md5(image).hexdigest()
+
         _exchange(node_id, {
             **common,
             "op": "begin",
-            "size": len(image),
+            "size": size,
             "target": node_id,
             "board": device["board"],
-            "md5": hashlib.md5(image).hexdigest(),
+            "md5": md5_hex,
             "sha256": job["sha256"],
         }, expected_offset=0, retries=begin_retries, timeout_sec=begin_timeout)
-        for offset in range(0, len(image), chunk_size):
-            chunk = image[offset:offset + chunk_size]
+        for offset, chunk in _iter_chunks(image, chunk_size):
             _exchange(node_id, {
                 **common,
                 "op": "chunk",
@@ -292,10 +385,15 @@ def _transfer(node_id, image, device, job):
             with _condition:
                 job["sent"] = offset + len(chunk)
 
+        if is_file:
+            image.close()
+            is_file = False
+        image = None
+
         with _condition:
             job["status"] = "rebooting"
         _exchange(node_id, {**common, "op": "end", "build": job["build"]},
-                  expected_offset=len(image), retries=6 if weak_link else 4, timeout_sec=5.0)
+                  expected_offset=size, retries=6 if weak_link else 4, timeout_sec=5.0)
 
         deadline = time.monotonic() + (120 if weak_link else BOOT_CONFIRM_TIMEOUT)
         with _condition:
@@ -315,3 +413,10 @@ def _transfer(node_id, image, device, job):
                 _send(node_id, {**common, "op": "abort"})
             except Exception:
                 pass
+    finally:
+        if is_file and image is not None:
+            try:
+                image.close()
+            except Exception:
+                pass
+        trim_memory()

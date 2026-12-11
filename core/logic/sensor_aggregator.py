@@ -11,7 +11,7 @@
 """
 
 import threading
-from collections import defaultdict
+from collections import defaultdict, deque
 from core.metric_metadata import aggregation_mode
 
 # 每个指标在单个 10 分钟窗口内保留的最大样本数，防止极端异常下内存无界膨胀
@@ -52,8 +52,8 @@ def _trimmed_mean(values):
 class SensorAggregator:
     def __init__(self):
         self._lock = threading.Lock()
-        # 结构：{node_id: {metric: [val1, val2, ...]}}
-        self._numeric_buffers = defaultdict(lambda: defaultdict(list))
+        # 结构：{node_id: {metric: deque([val1, val2, ...], maxlen=MAX_WINDOW_SAMPLES)}}
+        self._numeric_buffers = defaultdict(lambda: defaultdict(lambda: deque(maxlen=MAX_WINDOW_SAMPLES)))
         # 结构：{node_id: {metric: latest_val}} 用于状态量或布尔量
         self._state_buffers = defaultdict(dict)
 
@@ -77,12 +77,7 @@ class SensorAggregator:
                 elif isinstance(v, (int, float)):
                     self._state_buffers[node_id].pop(k, None)
                     buf = self._numeric_buffers[node_id][k]
-                    if len(buf) < MAX_WINDOW_SAMPLES:
-                        buf.append(float(v))
-                    else:
-                        # 超过上限时移除最旧的并追加最新
-                        buf.pop(0)
-                        buf.append(float(v))
+                    buf.append(float(v))
                 else:
                     # 字符串或其他离散状态
                     self._state_buffers[node_id][k] = v

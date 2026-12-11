@@ -29,13 +29,15 @@ find_wifi_profile() {
     done < <(nmcli -t -f NAME,TYPE,AUTOCONNECT con show 2>/dev/null | awk -F: '$2=="802-11-wireless" && $3=="yes" {print $1}')
 }
 
-WIFI_CON="$(find_wifi_profile)"
-
-# Detect default gateway dynamically from routing table (or static profile gateway)
+# Detect default gateway dynamically from routing table first (avoids waking nmcli/D-Bus on healthy runs)
+WIFI_CON=""
 GATEWAY="$(ip route show default dev "$IFACE" 2>/dev/null | awk '/default/{print $3; exit}')"
-if [ -z "$GATEWAY" ] && [ -n "$WIFI_CON" ]; then
-    GATEWAY="$(nmcli -g ipv4.gateway con show "$WIFI_CON" 2>/dev/null || true)"
-    [ "$GATEWAY" = "--" ] && GATEWAY=""
+if [ -z "$GATEWAY" ]; then
+    WIFI_CON="$(find_wifi_profile)"
+    if [ -n "$WIFI_CON" ]; then
+        GATEWAY="$(nmcli -g ipv4.gateway con show "$WIFI_CON" 2>/dev/null || true)"
+        [ "$GATEWAY" = "--" ] && GATEWAY=""
+    fi
 fi
 
 # 1. Check Wi-Fi gateway (require consecutive failures before bouncing Wi-Fi)
@@ -50,6 +52,7 @@ if [ -z "$GATEWAY" ] || ! ping -c 2 -W 2 "$GATEWAY" > /dev/null 2>&1; then
         exit 0
     fi
 
+    [ -z "$WIFI_CON" ] && WIFI_CON="$(find_wifi_profile)"
     logger -t dewy-watchdog "Gateway ${GATEWAY:-<none>} unreachable ($fails/$FAIL_THRESHOLD), attempting Wi-Fi reconnect (${WIFI_CON:-auto})..."
     if [ -n "$WIFI_CON" ]; then
         nmcli connection up "$WIFI_CON" > /dev/null 2>&1 || nmcli device connect "$IFACE" > /dev/null 2>&1 || true

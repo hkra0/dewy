@@ -33,8 +33,10 @@ class INA219_UPS:
             return {"voltage": None, "current": None}
             
         try:
-            v_raw = ((self.bus.read_i2c_block_data(self.address, 0x02, 2)[0] << 8) | self.bus.read_i2c_block_data(self.address, 0x02, 2)[1]) >> 3
-            c_raw = (self.bus.read_i2c_block_data(self.address, 0x04, 2)[0] << 8) | self.bus.read_i2c_block_data(self.address, 0x04, 2)[1]
+            v_bytes = self.bus.read_i2c_block_data(self.address, 0x02, 2)
+            c_bytes = self.bus.read_i2c_block_data(self.address, 0x04, 2)
+            v_raw = ((v_bytes[0] << 8) | v_bytes[1]) >> 3
+            c_raw = (c_bytes[0] << 8) | c_bytes[1]
             if c_raw > 32767: c_raw -= 65536
             voltage = v_raw * 0.004
             return {"voltage": round(voltage, 2), "current": round(c_raw * 1.0, 1)}

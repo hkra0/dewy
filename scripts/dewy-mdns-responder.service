@@ -5,7 +5,8 @@ Wants=avahi-daemon.service
 
 [Service]
 Type=simple
-User=root
+User=hkra
+Environment=MALLOC_ARENA_MAX=1
 ExecStart=/usr/bin/python3 /home/hkra/dewy/scripts/mdns_unicast_responder.py
 Restart=always
 RestartSec=5

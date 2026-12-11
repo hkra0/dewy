@@ -39,16 +39,37 @@ NODE_DATA_FIELDS = ("temperature", "humidity", "soil_moisture", "soil_adc_raw", 
 _NON_METRIC_KEYS = frozenset({"node_id", "timestamp", "is_anomaly"})
 
 
+_active_conn = None
+_active_depth = 0
+_active_db_file = None
+
+
 @contextmanager
 def get_conn():
-    """获取一个受锁保护、自动提交/回滚/关闭的连接。
+    """获取一个受锁保护、自动提交/回滚/关闭的可重入连接。
 
-    用法：
-        with get_conn() as conn:
-            conn.execute("INSERT ...", params)
+    - 单层调用：打开连接并设置内存与 WAL 友好的 PRAGMA（cache_size=-512、
+      mmap_size=0、synchronous=NORMAL、busy_timeout=5000），退出时提交并关闭。
+    - 嵌套调用（同一锁内、同一 DB_FILE）：复用外层连接与事务，减少 /api/history
+      等组合查询重复建连与解析 schema 的开销。
     """
+    global _active_conn, _active_depth, _active_db_file
     with state.db_lock:
-        conn = sqlite3.connect(state.DB_FILE)
+        if _active_conn is not None and _active_db_file == state.DB_FILE:
+            _active_depth += 1
+            try:
+                yield _active_conn
+            finally:
+                _active_depth -= 1
+            return
+
+        conn = sqlite3.connect(state.DB_FILE, timeout=5.0)
+        conn.execute("PRAGMA cache_size = -512")
+        conn.execute("PRAGMA mmap_size = 0")
+        conn.execute("PRAGMA synchronous = NORMAL")
+        conn.execute("PRAGMA busy_timeout = 5000")
+        prev_conn, prev_depth, prev_file = _active_conn, _active_depth, _active_db_file
+        _active_conn, _active_depth, _active_db_file = conn, 1, state.DB_FILE
         try:
             yield conn
             conn.commit()
@@ -56,6 +77,7 @@ def get_conn():
             conn.rollback()
             raise
         finally:
+            _active_conn, _active_depth, _active_db_file = prev_conn, prev_depth, prev_file
             conn.close()
 
 
@@ -76,6 +98,7 @@ def execute(sql, params=()):
 def init_db():
     with get_conn() as conn:
         conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA journal_size_limit=2097152")
         conn.execute('''
             CREATE TABLE IF NOT EXISTS node_data (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -561,19 +584,20 @@ def query_daily_history(node_id, limit=30):
     ORDER BY ... DESC LIMIT 会把它挡在结果之外。
     """
     window = f"-{int(limit) + 1} days"
-    rows = query('''
-        SELECT date(timestamp, 'localtime') as day, AVG(temperature), AVG(humidity), AVG(soil_moisture), AVG(pressure)
-        FROM node_data
-        WHERE node_id=? AND (is_anomaly = 0 OR is_anomaly IS NULL)
-          AND timestamp >= datetime('now', ?)
-        GROUP BY day ORDER BY day DESC LIMIT ?
-    ''', (node_id, window, limit))
-    water_rows = query('''
-        SELECT date(timestamp, 'localtime') as day, SUM(duration)
-        FROM watering_log
-        WHERE node_id=? AND timestamp >= datetime('now', ?)
-        GROUP BY day
-    ''', (node_id, window))
+    with get_conn():
+        rows = query('''
+            SELECT date(timestamp, 'localtime') as day, AVG(temperature), AVG(humidity), AVG(soil_moisture), AVG(pressure)
+            FROM node_data
+            WHERE node_id=? AND (is_anomaly = 0 OR is_anomaly IS NULL)
+              AND timestamp >= datetime('now', ?)
+            GROUP BY day ORDER BY day DESC LIMIT ?
+        ''', (node_id, window, limit))
+        water_rows = query('''
+            SELECT date(timestamp, 'localtime') as day, SUM(duration)
+            FROM watering_log
+            WHERE node_id=? AND timestamp >= datetime('now', ?)
+            GROUP BY day
+        ''', (node_id, window))
     return rows, water_rows
 
 
@@ -623,19 +647,20 @@ def query_daily_temp_distribution(node_id, limit=30):
 
 def query_24h_history(node_id):
     """返回 (24 小时内环境采样, 24 小时内浇水记录)。"""
-    sensor_rows = query('''
-        SELECT strftime('%H:%M', timestamp, 'localtime'), temperature, humidity, soil_moisture, pressure, strftime('%s', timestamp)
-        FROM node_data
-        WHERE node_id=? AND (is_anomaly = 0 OR is_anomaly IS NULL)
-          AND timestamp >= datetime('now', '-24 hours')
-        ORDER BY timestamp ASC
-    ''', (node_id,))
-    water_rows = query('''
-        SELECT strftime('%H:%M', timestamp, 'localtime'), duration, soil_before, strftime('%s', timestamp)
-        FROM watering_log
-        WHERE node_id=? AND timestamp >= datetime('now', '-24 hours')
-        ORDER BY timestamp ASC
-    ''', (node_id,))
+    with get_conn():
+        sensor_rows = query('''
+            SELECT strftime('%H:%M', timestamp, 'localtime'), temperature, humidity, soil_moisture, pressure, strftime('%s', timestamp)
+            FROM node_data
+            WHERE node_id=? AND (is_anomaly = 0 OR is_anomaly IS NULL)
+              AND timestamp >= datetime('now', '-24 hours')
+            ORDER BY timestamp ASC
+        ''', (node_id,))
+        water_rows = query('''
+            SELECT strftime('%H:%M', timestamp, 'localtime'), duration, soil_before, strftime('%s', timestamp)
+            FROM watering_log
+            WHERE node_id=? AND timestamp >= datetime('now', '-24 hours')
+            ORDER BY timestamp ASC
+        ''', (node_id,))
     return sensor_rows, water_rows
 
 
@@ -646,22 +671,23 @@ def query_7d_history(node_id, days=7):
     每小时返回 (hour_bucket, avg_temp, avg_hum, avg_soil, avg_pres, min_epoch)。
     """
     window = f"-{int(days)} days"
-    sensor_rows = query('''
-        SELECT strftime('%Y-%m-%d %H:00', timestamp, 'localtime') as hour_bucket,
-               AVG(temperature), AVG(humidity), AVG(soil_moisture), AVG(pressure),
-               MIN(strftime('%s', timestamp))
-        FROM node_data
-        WHERE node_id=? AND (is_anomaly = 0 OR is_anomaly IS NULL)
-          AND timestamp >= datetime('now', ?)
-        GROUP BY hour_bucket
-        ORDER BY hour_bucket ASC
-    ''', (node_id, window))
-    water_rows = query('''
-        SELECT strftime('%Y-%m-%d %H:00', timestamp, 'localtime') as hour_bucket,
-               SUM(duration), AVG(soil_before), MIN(strftime('%s', timestamp))
-        FROM watering_log
-        WHERE node_id=? AND timestamp >= datetime('now', ?)
-        GROUP BY hour_bucket
-        ORDER BY hour_bucket ASC
-    ''', (node_id, window))
+    with get_conn():
+        sensor_rows = query('''
+            SELECT strftime('%Y-%m-%d %H:00', timestamp, 'localtime') as hour_bucket,
+                   AVG(temperature), AVG(humidity), AVG(soil_moisture), AVG(pressure),
+                   MIN(strftime('%s', timestamp))
+            FROM node_data
+            WHERE node_id=? AND (is_anomaly = 0 OR is_anomaly IS NULL)
+              AND timestamp >= datetime('now', ?)
+            GROUP BY hour_bucket
+            ORDER BY hour_bucket ASC
+        ''', (node_id, window))
+        water_rows = query('''
+            SELECT strftime('%Y-%m-%d %H:00', timestamp, 'localtime') as hour_bucket,
+                   SUM(duration), AVG(soil_before), MIN(strftime('%s', timestamp))
+            FROM watering_log
+            WHERE node_id=? AND timestamp >= datetime('now', ?)
+            GROUP BY hour_bucket
+            ORDER BY hour_bucket ASC
+        ''', (node_id, window))
     return sensor_rows, water_rows
