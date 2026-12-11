@@ -77,6 +77,7 @@ class PlugMaintenanceTest(unittest.TestCase):
         }
 
     def tearDown(self):
+        light.cancel_lwt_log_timers()
         plug_maintenance._nodes.clear()
         plug_maintenance._jobs.clear()
         config.global_config = {}

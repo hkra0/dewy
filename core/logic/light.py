@@ -11,6 +11,7 @@
 import json
 import logging
 import math
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -25,6 +26,11 @@ logger = logging.getLogger(__name__)
 DEFAULT_ON_MINUTES = 7 * 60 + 30    # 推算失败时的兜底：07:30
 DEFAULT_OFF_MINUTES = 21 * 60 + 30  # 兜底：21:30
 LIGHT_ACK_TIMEOUT_SEC = 15          # 下发指令/查询后超过该秒数未收到回报，判为离线
+LIGHT_LWT_LOG_DEBOUNCE_SEC = 15     # LWT 瞬时抖动日志防抖：持续离线满该秒数才记告警与恢复日志
+
+_lwt_log_lock = threading.Lock()
+_lwt_timers = {}
+_lwt_gens = {}
 
 
 def compute_next_boundary(now, on_minutes, off_minutes):
@@ -84,8 +90,78 @@ def light_state(node_id):
         "last_feedback_at": None,
         "pending_since": None,
         "lwt_online": None,
+        "lwt_offline_since": None,
         "plug_meta": {},
     })
+
+
+def _emit_debounced_lwt_offline(node_id, gen):
+    should_log = False
+    with _lwt_log_lock:
+        if _lwt_gens.get(node_id) == gen:
+            cur = _lwt_timers.get(node_id)
+            if cur and cur[0] == gen:
+                _lwt_timers.pop(node_id, None)
+            ls = state.lights.get(node_id)
+            if ls is not None and ls.get("lwt_online") is False:
+                should_log = True
+    if should_log:
+        log_failure(logger, f"light:offline:{node_id}", "⚠️ 节点 %s 补光灯插座已离线 (LWT)", node_id)
+
+
+def _schedule_lwt_offline_log(node_id, now_ts):
+    emit_now = False
+    with _lwt_log_lock:
+        ls = light_state(node_id)
+        if ls.get("lwt_offline_since") is None:
+            ls["lwt_offline_since"] = now_ts
+        if node_id in _lwt_timers:
+            return
+        gen = _lwt_gens.get(node_id, 0) + 1
+        _lwt_gens[node_id] = gen
+        delay = LIGHT_LWT_LOG_DEBOUNCE_SEC
+        if delay <= 0:
+            emit_now = True
+        else:
+            timer = threading.Timer(delay, _emit_debounced_lwt_offline, args=(node_id, gen))
+            timer.daemon = True
+            _lwt_timers[node_id] = (gen, timer)
+            timer.start()
+    if emit_now:
+        log_failure(logger, f"light:offline:{node_id}", "⚠️ 节点 %s 补光灯插座已离线 (LWT)", node_id)
+
+
+def _cancel_lwt_offline_log(node_id):
+    with _lwt_log_lock:
+        _lwt_gens[node_id] = _lwt_gens.get(node_id, 0) + 1
+        prev = _lwt_timers.pop(node_id, None)
+        if prev is not None:
+            prev[1].cancel()
+        ls = state.lights.get(node_id)
+        if ls is not None:
+            ls["lwt_offline_since"] = None
+
+
+def cancel_lwt_log_timers():
+    """取消所有待触发的 LWT 防抖定时器（供测试清理使用）。"""
+    with _lwt_log_lock:
+        for node_id in list(_lwt_timers.keys()):
+            _lwt_gens[node_id] = _lwt_gens.get(node_id, 0) + 1
+            _, timer = _lwt_timers.pop(node_id)
+            timer.cancel()
+
+
+def _should_log_schedule_offline(node_id, now_ts=None):
+    """定时巡检发现离线时，与 LWT 日志防抖保持一致，避免 2-12s 瞬断撞上整分巡检误刷屏。"""
+    ls = light_state(node_id)
+    ts = time.time() if now_ts is None else now_ts
+    pending_since = ls.get("pending_since")
+    if pending_since is not None and (ts - pending_since) >= LIGHT_ACK_TIMEOUT_SEC:
+        return True
+    if ls.get("lwt_online") is False:
+        since = ls.get("lwt_offline_since")
+        return since is None or (ts - since) >= LIGHT_LWT_LOG_DEBOUNCE_SEC
+    return False
 
 
 def mark_light_command_sent(node_id, now_ts=None):
@@ -107,6 +183,7 @@ def record_light_feedback(node_id, status, now_ts=None):
     ls["pending_since"] = None
     if ls.get("lwt_online") is False:
         ls["lwt_online"] = True
+    _cancel_lwt_offline_log(node_id)
     log_recovery(logger, f"light:offline:{node_id}", "✅ 节点 %s 补光灯插座已恢复在线", node_id)
     if status and ts > ls.get("ignore_feedback_until", 0):
         ls["status"] = status
@@ -121,12 +198,13 @@ def record_light_status(node_id, data, now_ts=None):
     online = data.get("online")
     if online is False:
         ls["lwt_online"] = False
-        log_failure(logger, f"light:offline:{node_id}", "⚠️ 节点 %s 补光灯插座已离线 (LWT)", node_id)
+        _schedule_lwt_offline_log(node_id, ts)
         return
     if online is True:
         ls["lwt_online"] = True
         ls["last_feedback_at"] = ts
         ls["pending_since"] = None
+        _cancel_lwt_offline_log(node_id)
         meta = {}
         for k in ("rssi", "ip", "mode", "fw", "build", "time_valid", "schedule_valid", "uptime_s"):
             if k in data:
@@ -404,7 +482,7 @@ def apply_light_schedule(now, force_republish=True):
 
 def _apply_node_schedule(node_id, now, force_republish=True):
     is_offline = light_health(node_id)["online"] is False
-    if is_offline:
+    if is_offline and _should_log_schedule_offline(node_id):
         log_failure(logger, f"light:offline:{node_id}", "⚠️ 节点 %s 补光灯插座无响应（可能已离线）", node_id)
 
     if not light_config(node_id).get("enabled", True):

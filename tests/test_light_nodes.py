@@ -97,6 +97,7 @@ class LightFeedbackRoutingTest(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
     def tearDown(self):
+        light.cancel_lwt_log_timers()
         config.global_config = {}
 
     def send(self, topic, info="n1"):
@@ -138,6 +139,7 @@ class ApplyLightScheduleTest(unittest.TestCase):
         self.hm = hm
 
     def tearDown(self):
+        light.cancel_lwt_log_timers()
         config.global_config = {}
 
     def commands(self):
@@ -257,6 +259,7 @@ class LightOfflineDetectionTest(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
     def tearDown(self):
+        light.cancel_lwt_log_timers()
         config.global_config = {}
 
     def test_unknown_before_first_probe_then_offline_after_timeout(self):
@@ -305,6 +308,38 @@ class LightOfflineDetectionTest(unittest.TestCase):
         light.apply_light_schedule(datetime(2026, 10, 26, 12, 0), force_republish=True)
         self.main_relay.query.assert_called_once_with(state.global_mqtt_client)
         state.hardware_manager.trigger_actuator.assert_not_called()
+
+    def test_transient_lwt_blip_within_debounce_emits_no_logs(self):
+        with patch.object(light, "LIGHT_LWT_LOG_DEBOUNCE_SEC", 0.08), \
+             patch("core.logic.light.log_failure") as mock_fail, \
+             patch("core.logic.light.log_recovery") as mock_rec:
+            light.record_light_status("main", {"online": False}, now_ts=1000.0)
+            self.assertFalse(light.light_health("main", now_ts=1001.0)["online"])
+            # 宽限期内定时巡检也不应越过防抖输出无响应告警
+            with patch("core.logic.light.time.time", return_value=1000.02):
+                self.assertFalse(light._should_log_schedule_offline("main"))
+            light.record_light_status("main", {"online": True, "state": "ON"}, now_ts=1002.0)
+            import time as _t
+            _t.sleep(0.12)
+            mock_fail.assert_not_called()
+            # 恢复时会调用 log_recovery，但因 log_failure 未触发，真实 logfold 保持静默
+            mock_rec.assert_called_once()
+
+    def test_persistent_lwt_offline_beyond_debounce_emits_failure_and_recovery(self):
+        import time as _t
+        from core.logfold import _default_folder
+        _default_folder.record_success("light:offline:main")
+        with patch.object(light, "LIGHT_LWT_LOG_DEBOUNCE_SEC", 0.05), \
+             patch.object(light.logger, "log") as mock_log:
+            light.record_light_status("main", {"online": False}, now_ts=1000.0)
+            self.assertEqual(mock_log.call_count, 0)
+            _t.sleep(0.1)
+            self.assertEqual(mock_log.call_count, 1)
+            self.assertIn("已离线 (LWT)", mock_log.call_args_list[0].args[1])
+
+            light.record_light_status("main", {"online": True, "state": "ON"}, now_ts=1020.0)
+            self.assertEqual(mock_log.call_count, 2)
+            self.assertIn("已恢复在线", mock_log.call_args_list[1].args[1])
 
 
 if __name__ == "__main__":
