@@ -185,7 +185,7 @@ const translations = {
         water_clamped: "Duration must be {min}–{max}s, adjusted",
 
         // 系统视图
-        power_status: "power status", cpu_temp: "cpu temp", ram_used: "ram used", disk_used: "disk storage used",
+        power_status: "power status", cpu_temp: "cpu temp", ram_used: "ram used", disk_used: "disk used",
 
         // 历史视图
         env_trends: "environmental trends", past_24h: "24h", past_7d: "7d", daily_avg: "day", watering_log: "water",

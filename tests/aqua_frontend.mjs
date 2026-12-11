@@ -295,4 +295,60 @@ assert.match(element('dynamic-cards').innerHTML, /该喂食了[\s\S]*上次 昨�
     assert.ok(placed.indexOf('cfg-ns-feeding_mode') < placed.indexOf('data-preset-group="feeding"'));
     assert.match(placed, /data-show-if="\{&quot;feeding_mode&quot;:&quot;temperature_accumulation&quot;\}"[\s\S]*data-preset-group="feeding"/);
 }
-console.log('PASS: boolean/select serialization, retained settings, bilingual status, metadata filtering, legacy card, presets, feeding click/undo');
+
+// 系统视图：2×2 逻辑分组结构（供电+温度 / 内存+存储）与 fetchSensorData 渲染
+{
+    const indexHtml = fs.readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+    const sysMatch = indexHtml.match(/<div[^>]*id="view-system"[^>]*>([\s\S]*?)<\/div>\s*\n\s*<!-- History View -->/);
+    assert.ok(sysMatch, 'view-system section exists');
+    const sysHtml = sysMatch[1];
+    assert.doesNotMatch(sysHtml, /\bfull-width\b/, '2x2 system cards must not span full-width');
+    const ids = ['power-status', 'sys-temp', 'sys-ram', 'sys-disk'].map(id => sysHtml.indexOf(`id="${id}"`));
+    assert.ok(ids.every(i => i >= 0), 'all 4 system cards present');
+    assert.deepEqual(ids, [...ids].sort((a, b) => a - b), 'logical 2x2 order: power, cpu temp, ram, disk');
+
+    context.getViewerKey = () => 'viewer';
+    context.state.currentDevice = 'main';
+    context.apiGet = async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+            timestamp: 1700000000,
+            nodes: { main: { voltage: 4.124, current: -2.4 } },
+            system_health: { cpu_temperature: 29.5, ram_usage_percent: 41.4, disk_usage_percent: 11.1 },
+        }),
+    });
+    await vm.runInContext('fetchSensorData()', context);
+    assert.equal(element('power-voltage').textContent, '4.12 V');
+    assert.equal(element('power-current').textContent, '-2 mA');
+    assert.equal(element('sys-temp').innerText, '29.5 ℃');
+    assert.equal(element('sys-ram').innerText, '41.4 %');
+    assert.equal(element('sys-disk').innerText, '11.1 %');
+
+    context.apiGet = async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+            timestamp: 1700000000,
+            nodes: { main: { voltage: 4.1, current: 150.2 } },
+            system_health: { cpu_temperature: 30, ram_usage_percent: 40, disk_usage_percent: 12 },
+        }),
+    });
+    await vm.runInContext('fetchSensorData()', context);
+    assert.equal(element('power-voltage').textContent, '4.1 V');
+    assert.equal(element('power-current').textContent, '+150 mA');
+
+    context.apiGet = async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+            timestamp: 1700000000,
+            nodes: { main: { voltage: null, current: null } },
+            system_health: { cpu_temperature: 30, ram_usage_percent: 40, disk_usage_percent: 12 },
+        }),
+    });
+    await vm.runInContext('fetchSensorData()', context);
+    assert.equal(element('power-voltage').textContent, '-- V');
+    assert.equal(element('power-current').textContent, '-- mA');
+}
+console.log('PASS: boolean/select serialization, retained settings, bilingual status, metadata filtering, legacy card, presets, feeding click/undo, system 2x2');

@@ -314,12 +314,26 @@ export async function fetchSensorData() {
             document.getElementById('sys-ram').innerText = formatVal(data.system_health.ram_usage_percent, '%');
             document.getElementById('sys-disk').innerText = formatVal(data.system_health.disk_usage_percent, '%');
         }
+        const voltEl = document.getElementById('power-voltage');
+        const currEl = document.getElementById('power-current');
         if (nodeData && nodeData.voltage != null && nodeData.current != null) {
             // 电压是 4.0x V 量级，一位小数会把电量变化抹平，保留两位；电流按整数 mA
             const cVal = Math.round(nodeData.current);
-            document.getElementById('power-status').innerText = fmtNum(nodeData.voltage, 2) + ' V / ' + (cVal > 0 ? '+' + cVal : cVal) + ' mA';
+            const voltText = fmtNum(nodeData.voltage, 2) + ' V';
+            const currText = (cVal > 0 ? '+' + cVal : cVal) + ' mA';
+            if (voltEl && currEl) {
+                voltEl.textContent = voltText;
+                currEl.textContent = currText;
+            } else {
+                document.getElementById('power-status').innerText = `${voltText} / ${currText}`;
+            }
         } else {
-            document.getElementById('power-status').innerText = '-- V / -- mA';
+            if (voltEl && currEl) {
+                voltEl.textContent = '-- V';
+                currEl.textContent = '-- mA';
+            } else {
+                document.getElementById('power-status').innerText = '-- V / -- mA';
+            }
         }
         const time = new Date((nodeData?.received_at || data.timestamp) * 1000);
         const statusEl = document.getElementById('update-time');

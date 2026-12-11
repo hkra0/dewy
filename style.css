@@ -250,6 +250,64 @@ body {
     grid-column: span 2;
 }
 
+/* System View 2×2 逻辑分组网格：
+   第一行硬件体征（供电 / 温度），第二行系统资源（内存 / 存储）。
+   minmax(0, 1fr) 保证两列严格等宽；container-type: inline-size 让复合电源读数按
+   卡片自身宽度缩放，避免移动端窄屏把数值和单位拆行。 */
+.system-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.system-card {
+    container: system-card / inline-size;
+    display: grid;
+    grid-template-rows: auto 1fr;
+    align-items: center;
+}
+
+.system-card .card-value {
+    font-variant-numeric: tabular-nums;
+    line-height: 1.25;
+}
+
+.system-value--power {
+    color: var(--metric-power);
+}
+
+.system-value--cpu {
+    color: var(--metric-cpu);
+}
+
+.system-value--compound {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: center;
+    column-gap: 0.24em;
+    row-gap: 2px;
+    font-size: clamp(0.9375rem, 10cqi, 1.375rem);
+}
+
+.metric-part {
+    white-space: nowrap;
+}
+
+.metric-sep {
+    opacity: 0.45;
+    font-weight: 500;
+}
+
+@container system-card (inline-size < 135px) {
+    .system-value--compound {
+        flex-direction: column;
+        align-items: center;
+    }
+
+    .system-value--compound .metric-sep {
+        display: none;
+    }
+}
+
 /* ========== Flip Card ========== */
 .flip-card {
     perspective: 1000px;
