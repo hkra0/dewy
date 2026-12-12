@@ -291,7 +291,9 @@ public:
         int slot=c.slotStartMinute(done);
         return (n.hour*60+n.minute<slot) ? slot : -1;
     }
-    bool canUndo(uint32_t ms) const { return undoAvailable && uint32_t(ms-undoAt)<=10000; }
+    bool canUndo(uint32_t ms, uint32_t windowMs=10000) const {
+        return undoAvailable && uint32_t(ms-undoAt)<=windowMs;
+    }
     void feed(const Config& c,const Time& n) {
         before=state; hasBefore=true; undoAt=n.ms; undoAvailable=true;
         int m=c.effectiveMeals();
@@ -368,25 +370,64 @@ public:
         return prompting(c,n,s) ? "due" : "waiting";
     }
 };
-// Debounced gesture recogniser: Long fires immediately once held >= 1500 ms (before release);
-// Short and Acknowledge fire on release. Alarm capture belongs to the whole gesture.
+enum class HoldIntent { None, Feed, Skip, Undo };
+
+inline HoldIntent resolve_hold_intent(const Feeding& f, const Config& c, const Time& n, const Sample& s,
+                                      uint32_t multiMealUndoWindowMs=15000) {
+    if(f.prompting(c,n,s)) return HoldIntent::Skip;
+    bool canF=f.canFeed(c,n,s);
+    bool canU=f.canUndoToday(n);
+    if(canF && canU) {
+        return f.canUndo(n.ms, multiMealUndoWindowMs) ? HoldIntent::Undo : HoldIntent::Feed;
+    }
+    if(canF) return HoldIntent::Feed;
+    if(canU) return HoldIntent::Undo;
+    return HoldIntent::None;
+}
+
+// Debounced gesture recogniser with continuous hold tracking, intent morph window, and cooldown:
+// - 80 ms debounce filters capacitive brushes and splashes.
+// - Short fires on release when held < HoldIntentMs (550 ms).
+// - Between HoldIntentMs and LongPressMs (1600 ms): release emits Cancelled (regret window).
+// - Long fires immediately once held >= LongPressMs (if longAllowed); subsequent release emits nothing.
+// - Alarm capture belongs to the whole gesture and only emits Acknowledge on release.
 class Touch {
-    bool raw=false, stable=false, alarmGesture=false, longFired=false;
-    uint32_t changed=0, pressed=0;
+    bool raw=false, stable=false, alarmGesture=false, longFired=false, inCooldown=false;
+    uint32_t changed=0, pressed=0, cooldownAt=0, cooldownDur=0;
 public:
-    enum Gesture { NoGesture, Short, Long, Acknowledge };
-    Gesture update(bool high,uint32_t ms,bool alarmShowing) {
+    static constexpr uint32_t DebounceMs=80, HoldIntentMs=550, LongPressMs=1600, CooldownMs=900;
+    enum Gesture { NoGesture, Short, Long, Acknowledge, Cancelled };
+
+    void armCooldown(uint32_t ms, uint32_t dur=CooldownMs) {
+        inCooldown=true; cooldownAt=ms; cooldownDur=dur;
+    }
+    bool coolingDown(uint32_t ms) const {
+        return inCooldown && uint32_t(ms-cooldownAt)<cooldownDur;
+    }
+    bool holding() const { return stable && !longFired && !alarmGesture; }
+    uint32_t holdMs(uint32_t ms) const { return stable ? uint32_t(ms-pressed) : 0; }
+    float morphProgress(uint32_t ms) const {
+        if(!holding()) return 0.f;
+        uint32_t h=uint32_t(ms-pressed);
+        if(h<=HoldIntentMs) return 0.f;
+        if(h>=LongPressMs) return 1.f;
+        return float(h-HoldIntentMs)/float(LongPressMs-HoldIntentMs);
+    }
+    Gesture update(bool high,uint32_t ms,bool alarmShowing,bool longAllowed=true) {
+        if(inCooldown && uint32_t(ms-cooldownAt)>=cooldownDur) inCooldown=false;
         if(high!=raw) { raw=high; changed=ms; }
         if(stable && alarmShowing) alarmGesture=true;
-        if(stable && !alarmGesture && !longFired && uint32_t(ms-pressed)>=1500) {
+        if(stable && !alarmGesture && !longFired && longAllowed && uint32_t(ms-pressed)>=LongPressMs) {
             longFired=true;
             return Long;
         }
-        if(raw==stable || uint32_t(ms-changed)<50) return NoGesture;
+        if(inCooldown && raw && !stable) { changed=ms; return NoGesture; }
+        if(raw==stable || uint32_t(ms-changed)<DebounceMs) return NoGesture;
         stable=raw;
         if(stable) { pressed=ms; alarmGesture=alarmShowing; longFired=false; return NoGesture; }
         if(longFired) { longFired=false; return NoGesture; }
-        if(alarmGesture) return Acknowledge;
+        if(alarmGesture) { alarmGesture=false; return Acknowledge; }
+        if(uint32_t(ms-pressed)>=HoldIntentMs) return Cancelled;
         return Short;
     }
 };

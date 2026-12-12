@@ -6,6 +6,7 @@
 #include <Adafruit_BMP280.h>
 #include <OneWire.h>
 #include <DallasTemperature.h>
+#include <algorithm>
 
 static Adafruit_AHTX0 aht;
 static Adafruit_BMP280 bmp;
@@ -16,8 +17,24 @@ static bool aht_online = false;
 static bool bmp_online = false;
 static aqua::Sample water;
 static aqua::ProbeQuality probe;
-static bool converting=true;
-static uint32_t conversion_started=0;
+static bool converting = true;
+static uint32_t conversion_started = 0;
+
+// Non-blocking environment sampling state machine (keeps LED & touch loop at ~200 Hz).
+enum class EnvPhase { Idle, AhtTrigger, AhtWait, AhtGap, BmpSample };
+static EnvPhase env_phase = EnvPhase::Idle;
+static bool env_started = false;
+static uint32_t env_cycle_start = 0;
+static uint32_t env_step_at = 0;
+static float aht_temps[5];
+static float aht_hums[5];
+static int aht_idx = 0;
+static int aht_valid = 0;
+static float bmp_samples[3];
+static int bmp_idx = 0;
+static int bmp_valid = 0;
+static SensorReadings staging = {};
+static SensorReadings latest = {};
 
 static bool scan_i2c_bus(int sda, int scl) {
     Wire.end();
@@ -83,108 +100,175 @@ void sensors_init() {
     ds18b20.setWaitForConversion(false); // 非阻塞转换请求
     ds18b20.setResolution(12);
     ds18b20.requestTemperatures();
-    conversion_started=millis();
+    conversion_started = millis();
 }
 
-#include <algorithm>
-
 aqua::Sample sensors_water() {
-    const uint32_t now=millis();
-    water=probe.snapshot(now);
-    if(converting && uint32_t(now-conversion_started)>=750) {
+    const uint32_t now = millis();
+    water = probe.snapshot(now);
+    if (converting && uint32_t(now - conversion_started) >= 750) {
         // Completed 12-bit conversion (750 ms); 85 C indicates a possible reset.
-        water=probe.converted(ds18b20.getTempCByIndex(0),now);
-        converting=false;
+        water = probe.converted(ds18b20.getTempCByIndex(0), now);
+        converting = false;
     }
-    if(!converting && uint32_t(now-conversion_started)>=SENSOR_INTERVAL_MS) {
-        ds18b20.requestTemperatures(); conversion_started=now; converting=true;
+    if (!converting && uint32_t(now - conversion_started) >= SENSOR_INTERVAL_MS) {
+        ds18b20.requestTemperatures();
+        conversion_started = now;
+        converting = true;
     }
     return water;
 }
 
-SensorReadings sensors_read() {
-    SensorReadings r = {};
+static void finish_aht() {
+    if (aht_valid >= 3) {
+        std::sort(aht_temps, aht_temps + aht_valid);
+        std::sort(aht_hums, aht_hums + aht_valid);
+        // 掐头去尾：剔除最小与最大值各 1 个，取中间均值
+        float sum_t = 0.0f, sum_h = 0.0f;
+        for (int i = 1; i < aht_valid - 1; i++) {
+            sum_t += aht_temps[i];
+            sum_h += aht_hums[i];
+        }
+        int trimmed = aht_valid - 2;
+        staging.temperature = sum_t / trimmed;
+        staging.humidity = sum_h / trimmed;
+        staging.temp_ok = true;
+        staging.hum_ok = true;
+    } else if (aht_valid > 0) {
+        float sum_t = 0.0f, sum_h = 0.0f;
+        for (int i = 0; i < aht_valid; i++) {
+            sum_t += aht_temps[i];
+            sum_h += aht_hums[i];
+        }
+        staging.temperature = sum_t / aht_valid;
+        staging.humidity = sum_h / aht_valid;
+        staging.temp_ok = true;
+        staging.hum_ok = true;
+    } else {
+        aht_online = false;
+    }
+}
 
-    // 尝试重新检测未初始化的传感器 (热插拔容错)
-    if (!aht_online) aht_online = aht.begin();
-    if (!bmp_online) bmp_online = (bmp.begin(0x77) || bmp.begin(0x76));
+static void finish_bmp() {
+    if (bmp_valid >= 3) {
+        std::sort(bmp_samples, bmp_samples + bmp_valid);
+        staging.pressure = bmp_samples[1]; // 中位数
+        staging.press_ok = true;
+    } else if (bmp_valid > 0) {
+        staging.pressure = bmp_samples[0];
+        staging.press_ok = true;
+    } else {
+        bmp_online = false;
+    }
+}
 
-    // 1. 读取 AHT20 (5 次微采样修剪均值滤波)
-    if (aht_online) {
-        float temps[5];
-        float hums[5];
-        int valid_count = 0;
+static void commit_env() {
+    latest.temperature = staging.temperature;
+    latest.temp_ok = staging.temp_ok;
+    latest.humidity = staging.humidity;
+    latest.hum_ok = staging.hum_ok;
+    latest.pressure = staging.pressure;
+    latest.press_ok = staging.press_ok;
+    env_phase = EnvPhase::Idle;
+}
 
-        for (int i = 0; i < 5; i++) {
-            sensors_event_t hum_ev, temp_ev;
-            if (aht.getEvent(&hum_ev, &temp_ev)) {
-                // 物理合理性初步检查
-                if (temp_ev.temperature > -40.0f && temp_ev.temperature < 85.0f &&
-                    hum_ev.relative_humidity >= 0.0f && hum_ev.relative_humidity <= 100.0f) {
-                    temps[valid_count] = temp_ev.temperature;
-                    hums[valid_count] = hum_ev.relative_humidity;
-                    valid_count++;
+static void start_bmp_or_commit(uint32_t now) {
+    if (bmp_online) {
+        bmp_idx = 0;
+        bmp_valid = 0;
+        env_step_at = now;
+        env_phase = EnvPhase::BmpSample;
+    } else {
+        commit_env();
+    }
+}
+
+void sensors_tick() {
+    const uint32_t now = millis();
+    if (env_phase == EnvPhase::Idle) {
+        if (env_started && uint32_t(now - env_cycle_start) < SENSOR_INTERVAL_MS) return;
+        env_started = true;
+        env_cycle_start = now;
+        staging = {};
+        if (!aht_online) aht_online = aht.begin();
+        if (!bmp_online) bmp_online = (bmp.begin(0x77) || bmp.begin(0x76));
+        if (aht_online) {
+            aht_idx = 0;
+            aht_valid = 0;
+            env_phase = EnvPhase::AhtTrigger;
+        } else {
+            start_bmp_or_commit(now);
+        }
+        return;
+    }
+
+    if (env_phase == EnvPhase::AhtTrigger) {
+        Wire.beginTransmission(uint8_t(AHTX0_I2CADDR_DEFAULT));
+        Wire.write(uint8_t(AHTX0_CMD_TRIGGER));
+        Wire.write(uint8_t(0x33));
+        Wire.write(uint8_t(0x00));
+        if (Wire.endTransmission() == 0) {
+            env_step_at = now;
+            env_phase = EnvPhase::AhtWait;
+        } else {
+            aht_idx++;
+            if (aht_idx < 5) { env_step_at = now; env_phase = EnvPhase::AhtGap; }
+            else { finish_aht(); start_bmp_or_commit(now); }
+        }
+        return;
+    }
+
+    if (env_phase == EnvPhase::AhtWait) {
+        uint32_t waited = uint32_t(now - env_step_at);
+        if (waited < 80) return;
+        uint8_t data[6] = {};
+        if (Wire.requestFrom(uint8_t(AHTX0_I2CADDR_DEFAULT), uint8_t(6)) == 6) {
+            for (int i = 0; i < 6; i++) data[i] = Wire.read();
+            if ((data[0] & AHTX0_STATUS_BUSY) && waited < 160) return;
+            if (!(data[0] & AHTX0_STATUS_BUSY)) {
+                uint32_t h = (uint32_t(data[1]) << 12) | (uint32_t(data[2]) << 4) | (data[3] >> 4);
+                float hum = (float(h) * 100.0f) / 1048576.0f;
+                uint32_t t = (uint32_t(data[3] & 0x0F) << 16) | (uint32_t(data[4]) << 8) | data[5];
+                float temp = (float(t) * 200.0f / 1048576.0f) - 50.0f;
+                if (temp > -40.0f && temp < 85.0f && hum >= 0.0f && hum <= 100.0f) {
+                    aht_temps[aht_valid] = temp;
+                    aht_hums[aht_valid] = hum;
+                    aht_valid++;
                 }
             }
-            if (i < 4) delay(25); // 25ms 间隔，总耗时 ~100ms
+        } else if (waited < 160) {
+            return;
         }
-
-        if (valid_count >= 3) {
-            std::sort(temps, temps + valid_count);
-            std::sort(hums, hums + valid_count);
-            // 掐头去尾：剔除最小与最大值各 1 个，取中间均值
-            float sum_t = 0.0f, sum_h = 0.0f;
-            for (int i = 1; i < valid_count - 1; i++) {
-                sum_t += temps[i];
-                sum_h += hums[i];
-            }
-            int trimmed_count = valid_count - 2;
-            r.temperature = sum_t / trimmed_count;
-            r.humidity = sum_h / trimmed_count;
-            r.temp_ok = true;
-            r.hum_ok = true;
-        } else if (valid_count > 0) {
-            // 样本不足 3 个时优雅降级为简单均值
-            float sum_t = 0.0f, sum_h = 0.0f;
-            for (int i = 0; i < valid_count; i++) {
-                sum_t += temps[i];
-                sum_h += hums[i];
-            }
-            r.temperature = sum_t / valid_count;
-            r.humidity = sum_h / valid_count;
-            r.temp_ok = true;
-            r.hum_ok = true;
-        } else {
-            aht_online = false;
-        }
+        aht_idx++;
+        if (aht_idx < 5) { env_step_at = now; env_phase = EnvPhase::AhtGap; }
+        else { finish_aht(); start_bmp_or_commit(now); }
+        return;
     }
 
-    // 2. 读取 BMP280 气压 (3 次采样中位数滤波)
-    if (bmp_online) {
-        float p_samples[3];
-        int p_count = 0;
-        for (int i = 0; i < 3; i++) {
-            float pres = bmp.readPressure();
-            if (!isnan(pres) && pres > 30000.0f && pres < 120000.0f) {
-                p_samples[p_count++] = pres / 100.0f; // 转换为 hPa
-            }
-            if (i < 2) delay(20);
-        }
-
-        if (p_count >= 3) {
-            std::sort(p_samples, p_samples + p_count);
-            r.pressure = p_samples[1]; // 中位数
-            r.press_ok = true;
-        } else if (p_count > 0) {
-            r.pressure = p_samples[0];
-            r.press_ok = true;
-        } else {
-            bmp_online = false;
-        }
+    if (env_phase == EnvPhase::AhtGap) {
+        if (uint32_t(now - env_step_at) >= 25) env_phase = EnvPhase::AhtTrigger;
+        return;
     }
 
-    r.water_temp=water.value;
-    r.water_temp_ok=water.valid;
-    r.water_temp_age=water.age;
+    if (env_phase == EnvPhase::BmpSample) {
+        if (bmp_idx > 0 && uint32_t(now - env_step_at) < 20) return;
+        float pres = bmp.readPressure();
+        if (!isnan(pres) && pres > 30000.0f && pres < 120000.0f) {
+            bmp_samples[bmp_valid++] = pres / 100.0f; // 转换为 hPa
+        }
+        bmp_idx++;
+        env_step_at = now;
+        if (bmp_idx >= 3) {
+            finish_bmp();
+            commit_env();
+        }
+    }
+}
+
+SensorReadings sensors_read() {
+    SensorReadings r = latest;
+    r.water_temp = water.value;
+    r.water_temp_ok = water.valid;
+    r.water_temp_age = water.age;
     return r;
 }

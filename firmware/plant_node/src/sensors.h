@@ -15,6 +15,7 @@ struct SensorReadings {
 };
 
 void sensors_init();
+void sensors_tick();
 SensorReadings sensors_read();
 
 aqua::Sample sensors_water();

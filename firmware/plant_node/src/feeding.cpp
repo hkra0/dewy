@@ -5,13 +5,19 @@
 #include <Preferences.h>
 #include <ArduinoJson.h>
 #include <time.h>
+
 static aqua::Feeding policy;
 static aqua::Touch touch;
 static FeedingState view;
+static LedTouchOverlay touch_overlay{};
 static uint32_t checkpoint=0;
 static float saved_score=0;
 static bool legacy_pending=false;
 static char pending_cmd[16]="";
+static bool was_holding=false;
+static bool latched_prompting=false;
+static aqua::HoldIntent latched_intent=aqua::HoldIntent::None;
+
 static void save_state() {
     auto& r=policy.state;
     StaticJsonDocument<1024> d;
@@ -33,6 +39,7 @@ static void save_state() {
     Preferences p; p.begin("feed_st",false); p.putString("v2",json); p.end();
     policy.dirty=false; checkpoint=millis(); saved_score=r.score;
 }
+
 void feeding_init() {
     pinMode(TOUCH_PIN,INPUT);
     Preferences p; p.begin("feed_st",true); String json=p.getString("v2",""); p.end();
@@ -69,12 +76,16 @@ void feeding_init() {
     }
     temperature_alarm_init();
 }
+
 void feeding_remote_command(const char* action) {
     if(!action || !action[0]) return;
     strncpy(pending_cmd,action,sizeof(pending_cmd)-1);
     pending_cmd[sizeof(pending_cmd)-1]='\0';
 }
+
 FeedingState feeding_get_state() { return view; }
+LedTouchOverlay feeding_get_touch_overlay() { return touch_overlay; }
+
 void feeding_update(const aqua::Sample& s) {
     const auto n=local_time_now();
     if(legacy_pending && n.date) {
@@ -84,28 +95,82 @@ void feeding_update(const aqua::Sample& s) {
     }
     policy.sample(rtConfig,n,s);
     policy.tick(rtConfig,n,s);
+
     const auto alarm=temperature_alarms.showing(n);
-    auto gesture=touch.update(digitalRead(TOUCH_PIN)==HIGH,n.ms,alarm!=aqua::None);
+    const auto liveIntent=aqua::resolve_hold_intent(policy,rtConfig,n,s,FEED_CANCEL_WINDOW_MS);
+    const bool longAllowed=was_holding ? (latched_intent!=aqua::HoldIntent::None)
+                                       : (liveIntent!=aqua::HoldIntent::None);
+
+    auto gesture=touch.update(digitalRead(TOUCH_PIN)==HIGH,n.ms,alarm!=aqua::None,longAllowed);
+    bool nowHolding=touch.holding();
+    if(nowHolding && !was_holding) {
+        latched_prompting=policy.prompting(rtConfig,n,s);
+        latched_intent=liveIntent;
+    }
+    was_holding=nowHolding;
+
     if(gesture==aqua::Touch::Acknowledge) {
         temperature_alarms.silence(alarm,n);
-    } else if(gesture==aqua::Touch::Short && policy.canUndo(n.ms)) {
-        policy.undo(n);
-    } else if(gesture==aqua::Touch::Long && policy.prompting(rtConfig,n,s)) {
-        policy.skip(rtConfig,n);
+        touch.armCooldown(n.ms,TOUCH_COOLDOWN_MS);
+        led_trigger_effect(aqua::led::EffectKind::AlarmAck);
     } else if(gesture==aqua::Touch::Short) {
-        if(policy.canFeed(rtConfig,n,s)) policy.feed(rtConfig,n);
-        else led_trigger_temp_flash(s.value,s.valid);
+        // Short tap only confirms feeding when the reminder breathing light is active;
+        // when the LED is dark, short tap is strictly a safe, read-only water-temp view.
+        if(latched_prompting && policy.prompting(rtConfig,n,s) && policy.canFeed(rtConfig,n,s)) {
+            policy.feed(rtConfig,n);
+            touch.armCooldown(n.ms,TOUCH_COOLDOWN_MS);
+            led_trigger_effect(aqua::led::EffectKind::FeedConfirm);
+        } else {
+            led_trigger_temp_flash(s.value,s.valid);
+        }
+    } else if(gesture==aqua::Touch::Long) {
+        if(latched_intent==aqua::HoldIntent::Skip) {
+            if(policy.prompting(rtConfig,n,s)) {
+                policy.skip(rtConfig,n);
+                touch.armCooldown(n.ms,TOUCH_COOLDOWN_MS);
+                led_trigger_effect(aqua::led::EffectKind::SkipConfirm);
+            }
+        } else if(latched_intent==aqua::HoldIntent::Feed) {
+            if(policy.canFeed(rtConfig,n,s)) {
+                policy.feed(rtConfig,n);
+                touch.armCooldown(n.ms,TOUCH_COOLDOWN_MS);
+                led_trigger_effect(aqua::led::EffectKind::FeedConfirm);
+            }
+        } else if(latched_intent==aqua::HoldIntent::Undo) {
+            if(policy.undoToday(rtConfig,n)) {
+                policy.tick(rtConfig,n,s);
+                touch.armCooldown(n.ms,TOUCH_COOLDOWN_MS);
+                led_trigger_effect(aqua::led::EffectKind::UndoConfirm);
+            }
+        }
     }
+    // Touch::Cancelled intentionally performs no write; LedEngine glides smoothly back to idle/breath.
+
     if(pending_cmd[0]) {
         if(strcmp(pending_cmd,"feed")==0) {
-            if(policy.canFeed(rtConfig,n,s)) policy.feed(rtConfig,n);
+            if(policy.canFeed(rtConfig,n,s)) {
+                policy.feed(rtConfig,n);
+                led_trigger_effect(aqua::led::EffectKind::FeedConfirm);
+            }
         } else if(strcmp(pending_cmd,"skip")==0) {
-            if(policy.prompting(rtConfig,n,s)) policy.skip(rtConfig,n);
+            if(policy.prompting(rtConfig,n,s)) {
+                policy.skip(rtConfig,n);
+                led_trigger_effect(aqua::led::EffectKind::SkipConfirm);
+            }
         } else if(strcmp(pending_cmd,"undo")==0) {
-            if(policy.undoToday(rtConfig,n)) policy.tick(rtConfig,n,s);
+            if(policy.undoToday(rtConfig,n)) {
+                policy.tick(rtConfig,n,s);
+                led_trigger_effect(aqua::led::EffectKind::UndoConfirm);
+            }
         }
         pending_cmd[0]='\0';
     }
+
+    touch_overlay.holding=nowHolding;
+    touch_overlay.prompting_at_press=latched_prompting;
+    touch_overlay.hold_intent=nowHolding ? latched_intent : aqua::HoldIntent::None;
+    touch_overlay.morph_progress=nowHolding ? touch.morphProgress(n.ms) : 0.f;
+
     if(policy.dirty || (uint32_t(n.ms-checkpoint)>=1800000 && policy.state.score!=saved_score)) save_state();
     temperature_alarm_save();
     view.status=policy.status(rtConfig,n,s); view.score=policy.state.score;

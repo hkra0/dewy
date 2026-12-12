@@ -1,6 +1,7 @@
 #include <unity.h>
 #include "aqua_model.h"
 #include "config_protocol.h"
+#include "led_engine.h"
 using namespace aqua;
 void setUp() {}
 void tearDown() {}
@@ -91,19 +92,45 @@ void temperature_window_and_gap() {
 void release_only_gestures_and_rollover() {
     Touch t; uint32_t start=0xfffffff0u;
     TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(true,start,true));
-    TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(true,start+60,true));
+    TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(true,start+80,true));
     TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(false,start+2000,false));
-    TEST_ASSERT_EQUAL(Touch::Acknowledge,t.update(false,start+2060,false));
-    // Long press fires as soon as held >= 1500 ms (before release), and release emits nothing.
+    TEST_ASSERT_EQUAL(Touch::Acknowledge,t.update(false,start+2080,false));
+    // Long press fires as soon as held >= 1600 ms (before release), and release emits nothing.
     TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(true,3000,false));
-    TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(true,3060,false));
-    TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(true,4559,false));
-    TEST_ASSERT_EQUAL(Touch::Long,t.update(true,4560,false));
+    TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(true,3080,false));
+    TEST_ASSERT_TRUE(t.holding());
+    TEST_ASSERT_FLOAT_WITHIN(.001f,0.f,t.morphProgress(3630)); // 550 ms: morph begins
+    TEST_ASSERT_GREATER_THAN_FLOAT(0.4f,t.morphProgress(4155));
+    TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(true,4679,false));
+    TEST_ASSERT_EQUAL(Touch::Long,t.update(true,4680,false));
+    TEST_ASSERT_FALSE(t.holding());
     TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(true,5000,false));
     TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(false,5000,false));
-    TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(false,5060,false));
-    t.update(true,6000,false); t.update(true,6060,false); t.update(false,6200,false);
-    TEST_ASSERT_EQUAL(Touch::Short,t.update(false,6260,false));
+    TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(false,5080,false));
+    // Brief <80 ms capacitive brush is filtered out.
+    TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(true,6000,false));
+    TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(true,6079,false));
+    TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(false,6079,false));
+    TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(false,6200,false));
+    // Clean short tap (< 550 ms held) emits Short on release.
+    t.update(true,7000,false); t.update(true,7080,false);
+    t.update(false,7280,false);
+    TEST_ASSERT_EQUAL(Touch::Short,t.update(false,7360,false));
+    // Releasing inside regret window (550..1600 ms) emits Cancelled, never Short or Long.
+    t.update(true,8000,false); t.update(true,8080,false);
+    t.update(false,8800,false);
+    TEST_ASSERT_EQUAL(Touch::Cancelled,t.update(false,8880,false));
+    // Cooldown suppresses bounces for 900 ms and expires cleanly.
+    t.armCooldown(8880,900);
+    t.update(true,9000,false); t.update(true,9100,false);
+    TEST_ASSERT_FALSE(t.holding());
+    t.update(false,9200,false);
+    t.update(true,9800,false); t.update(true,9880,false);
+    TEST_ASSERT_TRUE(t.holding());
+    // When longAllowed=false, holding past 1600 ms does not fire Long.
+    TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(true,12000,false,false));
+    t.update(false,12100,false,false);
+    TEST_ASSERT_EQUAL(Touch::Cancelled,t.update(false,12180,false,false));
 }
 void restart_year_and_clock_correction() {
     Config c; c.low_alarm_enabled=false; Feeding f; Time n=at(0); n.date=20261231; n.tomorrow=20270101;
@@ -279,6 +306,124 @@ void fixed_interval_days_and_multi_meal() {
     TEST_ASSERT_FALSE(parse_config("{\"feed_interval_days\":15}",Config{},out,err));
     TEST_ASSERT_FALSE(parse_config("{\"feed_meals_per_day\":5}",Config{},out,err));
 }
+void hold_intent_resolution_and_multi_meal_priority() {
+    // Accumulation mode: waiting -> Feed, due -> Skip, fed/skipped -> Undo, cold -> None
+    Config c; c.low_alarm_enabled=false; c.accumulation=true;
+    Feeding f; auto warm=good(15); auto cold=good(8);
+    f.tick(c,at(0),warm); // score=0 -> waiting
+    TEST_ASSERT_EQUAL(int(HoldIntent::Feed),int(resolve_hold_intent(f,c,at(0),warm)));
+    TEST_ASSERT_EQUAL(int(HoldIntent::None),int(resolve_hold_intent(f,c,at(0),cold)));
+    // Early feed -> now fed -> long press resolves to Undo all day
+    f.feed(c,at(10));
+    TEST_ASSERT_EQUAL(int(HoldIntent::Undo),int(resolve_hold_intent(f,c,at(3600),warm)));
+    TEST_ASSERT_TRUE(f.undoToday(c,at(3600)));
+    TEST_ASSERT_EQUAL_STRING("waiting",f.status(c,at(3600),warm));
+    // Due day -> Skip
+    f.state.score=110; f.tick(c,at(86400),warm);
+    TEST_ASSERT_TRUE(f.prompting(c,at(86400),warm));
+    TEST_ASSERT_EQUAL(int(HoldIntent::Skip),int(resolve_hold_intent(f,c,at(86400),warm)));
+    f.skip(c,at(86400));
+    TEST_ASSERT_EQUAL(int(HoldIntent::Undo),int(resolve_hold_intent(f,c,at(90000),warm)));
+    // Multi-meal intermediate waiting: Undo within 15s, early Feed afterwards
+    Config m; m.low_alarm_enabled=false; m.accumulation=false; m.interval_days=1; m.meals_per_day=2;
+    Feeding mf; Time t1=at(0); t1.hour=7; t1.minute=0;
+    mf.tick(m,t1,warm);
+    TEST_ASSERT_EQUAL(int(HoldIntent::Skip),int(resolve_hold_intent(mf,m,t1,warm)));
+    mf.feed(m,t1);
+    Time tSoon=t1; tSoon.ms+=10000;
+    TEST_ASSERT_EQUAL(int(HoldIntent::Undo),int(resolve_hold_intent(mf,m,tSoon,warm,15000)));
+    Time tLater=t1; tLater.ms+=20000;
+    TEST_ASSERT_EQUAL(int(HoldIntent::Feed),int(resolve_hold_intent(mf,m,tLater,warm,15000)));
+    mf.feed(m,tLater); // meal 2 done -> full day fed -> Undo
+    TEST_ASSERT_EQUAL(int(HoldIntent::Undo),int(resolve_hold_intent(mf,m,tLater,warm,15000)));
+}
+void led_engine_oklab_temp_spectrum_and_motion() {
+    using namespace aqua::led;
+    // 1. Oklab round-trip accuracy
+    Rgb sample{0.35f,0.62f,0.88f};
+    Rgb back=oklab_to_linear(linear_to_oklab(sample));
+    TEST_ASSERT_FLOAT_WITHIN(1e-3f,sample.r,back.r);
+    TEST_ASSERT_FLOAT_WITHIN(1e-3f,sample.g,back.g);
+    TEST_ASSERT_FLOAT_WITHIN(1e-3f,sample.b,back.b);
+
+    // 2. Coolwarm diverging temperature spectrum: cool=blue, mid=neutral white, hot=red/orange (never green!)
+    Config cfg; cfg.temp_alarm_low=10; cfg.temp_alarm_high=30; cfg.feed_min_temp=10; cfg.feed_max_temp=30;
+    auto coolRgb=oklab_to_linear(temp_visual(cfg,11.f,true).color);
+    TEST_ASSERT_GREATER_THAN_FLOAT(coolRgb.r,coolRgb.b);
+    auto midRgb=oklab_to_linear(temp_visual(cfg,20.f,true).color);
+    TEST_ASSERT_GREATER_THAN_FLOAT(0.75f,midRgb.r);
+    TEST_ASSERT_GREATER_THAN_FLOAT(0.75f,midRgb.g);
+    TEST_ASSERT_GREATER_THAN_FLOAT(0.75f,midRgb.b);
+    auto hotRgb=oklab_to_linear(temp_visual(cfg,29.f,true).color);
+    TEST_ASSERT_GREATER_THAN_FLOAT(hotRgb.b,hotRgb.r);
+    TEST_ASSERT_TRUE(temp_visual(cfg,8.f,true).restricted);
+    TEST_ASSERT_TRUE(temp_visual(cfg,31.f,true).restricted);
+    TEST_ASSERT_TRUE(temp_visual(cfg,20.f,false).restricted);
+
+    // 3. Smooth hold preview -> Oklab morph -> release fade without jumps or stale-color leak
+    Engine eng;
+    Inputs in; in.water_temp=12.f; in.water_temp_ok=true; in.holding=true; in.hold_intent=HoldIntent::Feed;
+    float prevB=0.f;
+    for(uint32_t ms=0; ms<=500; ms+=5) {
+        in.now_ms=ms; in.morph_progress=0.f;
+        eng.update_float_pwm(in,cfg);
+        TEST_ASSERT_GREATER_OR_EQUAL_FLOAT(prevB-1e-4f,eng.brightness());
+        prevB=eng.brightness();
+    }
+    TEST_ASSERT_FLOAT_WITHIN(0.05f,Engine::PREVIEW_B,eng.brightness());
+    Rgb previewColor=oklab_to_linear(eng.current_oklab());
+    TEST_ASSERT_GREATER_THAN_FLOAT(previewColor.r,previewColor.b); // cool blue for 12 C
+
+    // Morph 550..1600 ms smoothly shifts toward mint green and climbs toward MORPH_PEAK_B
+    for(uint32_t ms=505; ms<=1600; ms+=5) {
+        in.now_ms=ms; in.morph_progress=float(ms-500)/1100.f;
+        eng.update_float_pwm(in,cfg);
+    }
+    Rgb morphColor=oklab_to_linear(eng.current_oklab());
+    TEST_ASSERT_GREATER_THAN_FLOAT(morphColor.r,morphColor.g); // morphed cleanly to mint green
+    TEST_ASSERT_GREATER_THAN_FLOAT(0.55f,eng.brightness());
+
+    // Release cancels/fades cleanly to zero
+    in.holding=false; in.morph_progress=0.f;
+    for(uint32_t ms=1605; ms<=2800; ms+=5) {
+        in.now_ms=ms;
+        eng.update_float_pwm(in,cfg);
+    }
+    TEST_ASSERT_FLOAT_WITHIN(1e-4f,0.f,eng.brightness());
+
+    // 4. Sigma-Delta temporal dithering preserves low-brightness warm-white R:G:B ratio accurately
+    Engine dither;
+    Inputs breathe; breathe.prompting=true;
+    // Settle into breathing valley (sin(3*PI/2) = -1 -> wave=0 -> BREATH_MIN_B at ms=2400)
+    for(uint32_t ms=0; ms<2400; ms+=5) { breathe.now_ms=ms; dither.render(breathe,cfg); }
+    // Sample 200 frames at fixed valley phase by measuring float vs quantized average
+    double sumR=0,sumG=0,sumB=0,refR=0,refG=0,refB=0;
+    Engine refEng;
+    for(uint32_t ms=0; ms<2400; ms+=5) { breathe.now_ms=ms; refEng.update_float_pwm(breathe,cfg); }
+    for(uint32_t i=0; i<200; i++) {
+        breathe.now_ms=2400+i*5;
+        auto q=dither.render(breathe,cfg);
+        auto f=refEng.update_float_pwm(breathe,cfg);
+        sumR+=q.r; sumG+=q.g; sumB+=q.b;
+        refR+=f.r; refG+=f.g; refB+=f.b;
+    }
+    TEST_ASSERT_FLOAT_WITHIN(0.3f,float(refR/200.0),float(sumR/200.0));
+    TEST_ASSERT_FLOAT_WITHIN(0.3f,float(refG/200.0),float(sumG/200.0));
+    TEST_ASSERT_FLOAT_WITHIN(0.3f,float(refB/200.0),float(sumB/200.0));
+    TEST_ASSERT_GREATER_THAN_FLOAT(0.5f,float(sumB/200.0)); // Blue channel preserved in valley, not truncated to 0
+
+    // 5. Alarm peak stays moderate (no harsh 220/255 glare)
+    Engine alarmEng;
+    Inputs al; al.alarm=AlarmKind::High;
+    uint8_t maxAlarmR=0;
+    for(uint32_t ms=0; ms<220; ms+=5) {
+        al.now_ms=ms;
+        auto q=alarmEng.render(al,cfg);
+        if(q.r>maxAlarmR) maxAlarmR=q.r;
+    }
+    TEST_ASSERT_GREATER_THAN_UINT8(80,maxAlarmR);
+    TEST_ASSERT_LESS_THAN_UINT8(135,maxAlarmR);
+}
 int main() {
     UNITY_BEGIN();
     RUN_TEST(cool_third_morning); RUN_TEST(warm_next_morning); RUN_TEST(skip_dates_and_auto_skip);
@@ -288,5 +433,7 @@ int main() {
     RUN_TEST(config_protocol_is_atomic_and_replay_stable); RUN_TEST(active_alarm_pause_and_low_alarm);
     RUN_TEST(ota_trial_requires_stability_and_live_main_loop); RUN_TEST(remote_feed_and_same_day_undo);
     RUN_TEST(fixed_interval_days_and_multi_meal);
+    RUN_TEST(hold_intent_resolution_and_multi_meal_priority);
+    RUN_TEST(led_engine_oklab_temp_spectrum_and_motion);
     return UNITY_END();
 }
