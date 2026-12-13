@@ -134,13 +134,13 @@ void feeding_update(const aqua::Sample& s) {
             if(policy.canFeed(rtConfig,n,s)) {
                 policy.feed(rtConfig,n);
                 touch.armCooldown(n.ms,TOUCH_COOLDOWN_MS);
-                led_trigger_effect(aqua::led::EffectKind::FeedConfirm);
+                led_trigger_effect(aqua::led::EffectKind::FeedLongConfirm);
             }
         } else if(latched_intent==aqua::HoldIntent::Undo) {
             if(policy.undoToday(rtConfig,n)) {
                 policy.tick(rtConfig,n,s);
                 touch.armCooldown(n.ms,TOUCH_COOLDOWN_MS);
-                led_trigger_effect(aqua::led::EffectKind::UndoConfirm);
+                led_trigger_effect(aqua::led::EffectKind::UndoLongConfirm);
             }
         }
     }

@@ -387,15 +387,15 @@ inline HoldIntent resolve_hold_intent(const Feeding& f, const Config& c, const T
 
 // Debounced gesture recogniser with continuous hold tracking, intent morph window, and cooldown:
 // - 80 ms debounce filters capacitive brushes and splashes.
-// - Short fires on release when held < HoldIntentMs (550 ms).
-// - Between HoldIntentMs and LongPressMs (1600 ms): release emits Cancelled (regret window).
+// - Short fires on release when held < HoldIntentMs (500 ms).
+// - Between HoldIntentMs and LongPressMs (1550 ms): release emits Cancelled (regret window).
 // - Long fires immediately once held >= LongPressMs (if longAllowed); subsequent release emits nothing.
 // - Alarm capture belongs to the whole gesture and only emits Acknowledge on release.
 class Touch {
     bool raw=false, stable=false, alarmGesture=false, longFired=false, inCooldown=false;
     uint32_t changed=0, pressed=0, cooldownAt=0, cooldownDur=0;
 public:
-    static constexpr uint32_t DebounceMs=80, HoldIntentMs=550, LongPressMs=1600, CooldownMs=900;
+    static constexpr uint32_t DebounceMs=80, HoldIntentMs=500, LongPressMs=1550, CooldownMs=900;
     enum Gesture { NoGesture, Short, Long, Acknowledge, Cancelled };
 
     void armCooldown(uint32_t ms, uint32_t dur=CooldownMs) {

@@ -95,14 +95,14 @@ void release_only_gestures_and_rollover() {
     TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(true,start+80,true));
     TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(false,start+2000,false));
     TEST_ASSERT_EQUAL(Touch::Acknowledge,t.update(false,start+2080,false));
-    // Long press fires as soon as held >= 1600 ms (before release), and release emits nothing.
+    // Long press fires as soon as held >= 1550 ms (before release), and release emits nothing.
     TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(true,3000,false));
     TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(true,3080,false));
     TEST_ASSERT_TRUE(t.holding());
-    TEST_ASSERT_FLOAT_WITHIN(.001f,0.f,t.morphProgress(3630)); // 550 ms: morph begins
-    TEST_ASSERT_GREATER_THAN_FLOAT(0.4f,t.morphProgress(4155));
-    TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(true,4679,false));
-    TEST_ASSERT_EQUAL(Touch::Long,t.update(true,4680,false));
+    TEST_ASSERT_FLOAT_WITHIN(.001f,0.f,t.morphProgress(3580)); // 500 ms: morph begins
+    TEST_ASSERT_GREATER_THAN_FLOAT(0.4f,t.morphProgress(4105));
+    TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(true,4629,false));
+    TEST_ASSERT_EQUAL(Touch::Long,t.update(true,4630,false));
     TEST_ASSERT_FALSE(t.holding());
     TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(true,5000,false));
     TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(false,5000,false));
@@ -374,22 +374,57 @@ void led_engine_oklab_temp_spectrum_and_motion() {
     Rgb previewColor=oklab_to_linear(eng.current_oklab());
     TEST_ASSERT_GREATER_THAN_FLOAT(previewColor.r,previewColor.b); // cool blue for 12 C
 
-    // Morph 550..1600 ms smoothly shifts toward mint green and climbs toward MORPH_PEAK_B
-    for(uint32_t ms=505; ms<=1600; ms+=5) {
-        in.now_ms=ms; in.morph_progress=float(ms-500)/1100.f;
+    // Morph 500..1550 ms smoothly shifts toward mint green and climbs modestly to MORPH_PEAK_B
+    for(uint32_t ms=505; ms<=1550; ms+=5) {
+        in.now_ms=ms; in.morph_progress=float(ms-500)/1050.f;
         eng.update_float_pwm(in,cfg);
     }
     Rgb morphColor=oklab_to_linear(eng.current_oklab());
     TEST_ASSERT_GREATER_THAN_FLOAT(morphColor.r,morphColor.g); // morphed cleanly to mint green
-    TEST_ASSERT_GREATER_THAN_FLOAT(0.55f,eng.brightness());
+    TEST_ASSERT_FLOAT_WITHIN(0.05f,Engine::MORPH_PEAK_B,eng.brightness());
 
-    // Release cancels/fades cleanly to zero
+    // Long-press commit triggers subtle micro-dip (~0.41) -> soft candle-out flick (~0.59, glare-free) -> fade out
     in.holding=false; in.morph_progress=0.f;
-    for(uint32_t ms=1605; ms<=2800; ms+=5) {
+    eng.trigger_effect(EffectKind::FeedLongConfirm,1550);
+    float dipMin=1.f, flickMax=0.f;
+    for(uint32_t ms=1555; ms<=1745; ms+=5) {
+        in.now_ms=ms;
+        eng.update_float_pwm(in,cfg);
+        if(ms<=1620 && eng.brightness()<dipMin) dipMin=eng.brightness();
+        if(ms>=1620 && eng.brightness()>flickMax) flickMax=eng.brightness();
+    }
+    TEST_ASSERT_GREATER_THAN_FLOAT(0.36f,dipMin);
+    TEST_ASSERT_LESS_THAN_FLOAT(0.46f,dipMin);
+    TEST_ASSERT_GREATER_THAN_FLOAT(0.56f,flickMax);
+    TEST_ASSERT_LESS_THAN_FLOAT(0.62f,flickMax);
+
+    // Graceful candle-out fade to zero after flick
+    for(uint32_t ms=1750; ms<=2700; ms+=5) {
         in.now_ms=ms;
         eng.update_float_pwm(in,cfg);
     }
     TEST_ASSERT_FLOAT_WITHIN(1e-4f,0.f,eng.brightness());
+
+    // Skip commit produces a subtle ember flick from dimmed state then extinguishes
+    Engine skipEng;
+    Inputs sk; sk.prompting=true; sk.holding=true; sk.hold_intent=HoldIntent::Skip;
+    for(uint32_t ms=0; ms<=1550; ms+=5) {
+        sk.now_ms=ms; sk.morph_progress=(ms<=500) ? 0.f : float(ms-500)/1050.f;
+        skipEng.update_float_pwm(sk,cfg);
+    }
+    TEST_ASSERT_LESS_THAN_FLOAT(0.18f,skipEng.brightness());
+    sk.prompting=false; sk.holding=false; sk.morph_progress=0.f;
+    skipEng.trigger_effect(EffectKind::SkipConfirm,1550);
+    float skipEcho=0.f;
+    for(uint32_t ms=1555; ms<=1680; ms+=5) {
+        sk.now_ms=ms;
+        skipEng.update_float_pwm(sk,cfg);
+        if(skipEng.brightness()>skipEcho) skipEcho=skipEng.brightness();
+    }
+    TEST_ASSERT_GREATER_THAN_FLOAT(0.22f,skipEcho);
+    TEST_ASSERT_LESS_THAN_FLOAT(0.32f,skipEcho);
+    for(uint32_t ms=1685; ms<=2600; ms+=5) { sk.now_ms=ms; skipEng.update_float_pwm(sk,cfg); }
+    TEST_ASSERT_FLOAT_WITHIN(1e-4f,0.f,skipEng.brightness());
 
     // 4. Sigma-Delta temporal dithering preserves low-brightness warm-white R:G:B ratio accurately
     Engine dither;

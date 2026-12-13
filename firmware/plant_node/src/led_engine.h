@@ -137,9 +137,11 @@ enum class EffectKind {
     None,
     TempPreview,
     TempRestricted,
-    FeedConfirm,
-    SkipConfirm,
-    UndoConfirm,
+    FeedConfirm,      // Short-tap / remote feed bloom
+    FeedLongConfirm,  // Long-press feed commit with mechanical dip-snap detent
+    SkipConfirm,      // Long-press skip commit with soft cool-white detent echo
+    UndoConfirm,      // Remote undo bloom
+    UndoLongConfirm,  // Long-press undo commit with mechanical dip-snap detent
     AlarmAck,
 };
 
@@ -207,8 +209,11 @@ public:
     static constexpr float BREATH_MIN_B     = 0.19f; // ~0.026 linear (~6/255 PWM)
     static constexpr float BREATH_MAX_B     = 0.52f; // ~0.237 linear (~60/255 PWM)
     static constexpr float PREVIEW_B        = 0.47f; // ~0.190 linear (~48/255 PWM)
-    static constexpr float MORPH_PEAK_B     = 0.62f; // ~0.350 linear (~89/255 PWM)
-    static constexpr float CONFIRM_B        = 0.62f; // ~0.350 linear (~89/255 PWM)
+    static constexpr float MORPH_PEAK_B     = 0.51f; // ~0.227 linear (~58/255 PWM); calm plateau before commit
+    static constexpr float CONFIRM_B        = 0.56f; // ~0.279 linear (~71/255 PWM) for short-tap bloom
+    static constexpr float CANDLE_DIP_B     = 0.35f; // tiny gentle inhale right at threshold (~36/255 trough)
+    static constexpr float CANDLE_FLICK_B   = 0.61f; // ~0.337 linear (~80/255 actual peak), soft & glare-free
+    static constexpr float SKIP_FLICK_B     = 0.28f; // ~0.061 linear (~16/255 PWM) gentle ember flick before sleep
     static constexpr float ALARM_PEAK_B     = 0.70f; // ~0.456 linear (~116/255 PWM)
 
     void set_gain(ChannelGain g) { gain_ = g; }
@@ -229,12 +234,20 @@ public:
                 effectDur_ = 360UL;
                 effectColor_ = color_feed_confirm();
                 break;
+            case EffectKind::FeedLongConfirm:
+                effectDur_ = 185UL; // 55 ms tiny micro-dip + 130 ms gentle candle-out flick
+                effectColor_ = color_feed_confirm();
+                break;
             case EffectKind::UndoConfirm:
                 effectDur_ = 320UL;
                 effectColor_ = color_undo_confirm();
                 break;
+            case EffectKind::UndoLongConfirm:
+                effectDur_ = 185UL; // 55 ms tiny micro-dip + 130 ms gentle candle-out flick
+                effectColor_ = color_undo_confirm();
+                break;
             case EffectKind::SkipConfirm:
-                effectDur_ = 160UL;
+                effectDur_ = 120UL; // subtle ember flick before extinguishing cleanly
                 effectColor_ = color_skip_dim();
                 break;
             case EffectKind::AlarmAck:
@@ -308,15 +321,29 @@ public:
                 targetB = dip ? 0.15f : PREVIEW_B;
                 riseTau = 0.032f;
                 fallTau = 0.036f;
-            } else if (effect_ == EffectKind::FeedConfirm) {
+            } else if (effect_ == EffectKind::FeedLongConfirm || effect_ == EffectKind::UndoLongConfirm) {
+                // Candle blow-out feel: tiny gentle inhale (0..55ms) -> soft muted flick (55..185ms) -> clean fade out
+                if (el < 55UL) {
+                    targetB = CANDLE_DIP_B;
+                    fallTau = 0.028f;
+                    colorTau = 0.035f;
+                } else {
+                    targetColor = oklab_lerp(effectColor_, color_temp_neutral(), 0.14f);
+                    targetB = CANDLE_FLICK_B;
+                    riseTau = 0.032f;
+                    colorTau = 0.035f;
+                }
+            } else if (effect_ == EffectKind::FeedConfirm || effect_ == EffectKind::UndoConfirm) {
                 targetB = CONFIRM_B;
                 riseTau = 0.045f;
                 colorTau = 0.055f;
-            } else if (effect_ == EffectKind::UndoConfirm) {
-                targetB = CONFIRM_B;
-                riseTau = 0.045f;
-                colorTau = 0.055f;
-            } else { // SkipConfirm / AlarmAck: glide cleanly down to dark
+            } else if (effect_ == EffectKind::SkipConfirm) {
+                // Subtle candle-out ember flick then clean fade to dark
+                targetColor = oklab_lerp(color_skip_dim(), color_temp_neutral(), 0.20f);
+                targetB = SKIP_FLICK_B;
+                riseTau = 0.030f;
+                colorTau = 0.035f;
+            } else { // AlarmAck: glide cleanly down to dark
                 targetB = 0.f;
                 fallTau = 0.075f;
             }
@@ -331,7 +358,7 @@ public:
                     : color_warm_white();
                 hasTargetColor = true;
                 targetB = (in.hold_intent == HoldIntent::Skip)
-                    ? (BREATH_MAX_B * (1.f - 0.88f * u))
+                    ? (BREATH_MAX_B * (1.f - 0.77f * u))
                     : BREATH_MAX_B;
                 riseTau = 0.065f;
                 fallTau = 0.095f;
@@ -365,7 +392,7 @@ public:
         // 5. Quiet / dark state: graceful incandescent fade to black
         else {
             targetB = 0.f;
-            fallTau = 0.115f;
+            fallTau = 0.095f;
         }
 
         // Snap hidden color cleanly when dark so fade-in never leaks stale color from a prior gesture.

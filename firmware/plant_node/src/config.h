@@ -18,8 +18,8 @@
 // 常量
 #define SENSOR_INTERVAL_MS      5000UL
 #define TOUCH_DEBOUNCE_MS       80UL
-#define TOUCH_HOLD_INTENT_MS    550UL
-#define LONG_PRESS_MS           1600UL
+#define TOUCH_HOLD_INTENT_MS    500UL
+#define LONG_PRESS_MS           1550UL
 #define TOUCH_COOLDOWN_MS       900UL
 #define FEED_CANCEL_WINDOW_MS   15000UL
 
