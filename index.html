@@ -384,13 +384,24 @@
                             <div class="form-row-stacked">
                                 <div class="dual-slider-header">
                                     <span data-i18n="water_thresholds">Moisture Thresholds</span>
-                                    <span class="dual-slider-values"><span id="water-thresh-val">65</span>% ~ <span
-                                            id="water-target-val">85</span>%</span>
+                                    <span class="dual-slider-values">
+                                        <input type="number" id="water-thresh-val" class="dual-slider-num"
+                                            min="0" max="95" step="1" value="65" inputmode="numeric"
+                                            data-i18n-aria="threshold" aria-label="Trigger Threshold (%)"><span
+                                            class="dual-slider-unit">%</span>
+                                        <span class="dual-slider-sep" aria-hidden="true">~</span>
+                                        <input type="number" id="water-target-val" class="dual-slider-num"
+                                            min="5" max="100" step="1" value="85" inputmode="numeric"
+                                            data-i18n-aria="water_target" aria-label="Target Moisture (%)"><span
+                                            class="dual-slider-unit">%</span>
+                                    </span>
                                 </div>
                                 <div class="dual-slider-container">
                                     <div class="dual-slider-track" id="water-slider-track"></div>
-                                    <input type="range" id="cfg-water-threshold" min="0" max="100" step="1" value="65">
-                                    <input type="range" id="cfg-water-target" min="0" max="100" step="1" value="85">
+                                    <input type="range" id="cfg-water-threshold" min="0" max="100" step="1" value="65"
+                                        data-i18n-aria="threshold" aria-label="Trigger Threshold (%)">
+                                    <input type="range" id="cfg-water-target" min="0" max="100" step="1" value="85"
+                                        data-i18n-aria="water_target" aria-label="Target Moisture (%)">
                                 </div>
                                 <div class="form-desc" data-i18n="water_threshold_hint" style="margin-top: 8px;"></div>
                             </div>

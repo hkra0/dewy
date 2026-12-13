@@ -110,39 +110,187 @@ export async function togglePumpEmergencyStop() {
     }
 }
 
+let commitDualSlider = null;
+
+const DUAL_SLIDER_MIN_GAP = 5;
+
+function clampInt(val, min, max) {
+    return Math.min(max, Math.max(min, Math.round(val)));
+}
+
 function initDualSlider() {
     const threshInput = document.getElementById('cfg-water-threshold');
     const targetInput = document.getElementById('cfg-water-target');
-    const threshVal = document.getElementById('water-thresh-val');
-    const targetVal = document.getElementById('water-target-val');
-    const container = document.getElementById('cfg-water-group').querySelector('.dual-slider-container');
-    
-    function updateSlider() {
-        let minVal = parseInt(threshInput.value);
-        let maxVal = parseInt(targetInput.value);
-        
-        if (maxVal - minVal < 5) {
-            if (this === threshInput) {
-                threshInput.value = maxVal - 5;
-                minVal = parseInt(threshInput.value);
-            } else {
-                targetInput.value = minVal + 5;
-                maxVal = parseInt(targetInput.value);
-            }
+    const threshNum = document.getElementById('water-thresh-val');
+    const targetNum = document.getElementById('water-target-val');
+    const group = document.getElementById('cfg-water-group');
+    const container = group?.querySelector?.('.dual-slider-container');
+    if (!threshInput || !targetInput || !container) return;
+
+    function syncDisplay(minVal, maxVal, { skipNum } = {}) {
+        threshInput.value = String(minVal);
+        targetInput.value = String(maxVal);
+        threshInput.setAttribute?.('aria-valuetext', `${minVal}%`);
+        targetInput.setAttribute?.('aria-valuetext', `${maxVal}%`);
+        if (threshNum && skipNum !== 'threshold') {
+            if ('value' in threshNum && threshNum.tagName === 'INPUT') threshNum.value = String(minVal);
+            else threshNum.innerText = String(minVal);
         }
-        
-        threshVal.innerText = minVal;
-        targetVal.innerText = maxVal;
+        if (targetNum && skipNum !== 'target') {
+            if ('value' in targetNum && targetNum.tagName === 'INPUT') targetNum.value = String(maxVal);
+            else targetNum.innerText = String(maxVal);
+        }
         container.style.setProperty('--track-fill-start', minVal + '%');
         container.style.setProperty('--track-fill-end', maxVal + '%');
+        container.style.setProperty('--slider-min-ratio', String(minVal / 100));
+        container.style.setProperty('--slider-max-ratio', String(maxVal / 100));
+        // 两头都靠近右端时把下限旋钮抬到上层，避免视觉遮挡
+        threshInput.style.zIndex = minVal > 50 ? '3' : '2';
     }
-    
-    if (!dualSliderInitialized && container) {
-        threshInput.addEventListener('input', updateSlider);
-        targetInput.addEventListener('input', updateSlider);
+
+    function applyRangeUpdate(source) {
+        let minVal = clampInt(parseFloat(threshInput.value), 0, 100);
+        let maxVal = clampInt(parseFloat(targetInput.value), 0, 100);
+        if (!Number.isFinite(minVal)) minVal = 35;
+        if (!Number.isFinite(maxVal)) maxVal = 60;
+
+        if (maxVal - minVal < DUAL_SLIDER_MIN_GAP) {
+            if (source === 'threshold') {
+                minVal = Math.max(0, maxVal - DUAL_SLIDER_MIN_GAP);
+                if (maxVal - minVal < DUAL_SLIDER_MIN_GAP) maxVal = minVal + DUAL_SLIDER_MIN_GAP;
+            } else {
+                maxVal = Math.min(100, minVal + DUAL_SLIDER_MIN_GAP);
+                if (maxVal - minVal < DUAL_SLIDER_MIN_GAP) minVal = maxVal - DUAL_SLIDER_MIN_GAP;
+            }
+        }
+        syncDisplay(minVal, maxVal);
+    }
+
+    function applyNumericInput(which, commit) {
+        const inputEl = which === 'threshold' ? threshNum : targetNum;
+        if (!inputEl) return;
+        const parsed = parseFloat(inputEl.value);
+        let minVal = clampInt(parseFloat(threshInput.value), 0, 100);
+        let maxVal = clampInt(parseFloat(targetInput.value), 0, 100);
+        if (!Number.isFinite(minVal)) minVal = 35;
+        if (!Number.isFinite(maxVal)) maxVal = 60;
+
+        if (!Number.isFinite(parsed)) {
+            if (commit) syncDisplay(minVal, maxVal);
+            return;
+        }
+        if (!commit) {
+            // 输入中不粗暴改写用户正在敲的数字；仅当值合法且满足最小间距时即时同步滑轨
+            if (which === 'threshold' && parsed >= 0 && parsed <= maxVal - DUAL_SLIDER_MIN_GAP) {
+                syncDisplay(Math.round(parsed), maxVal, { skipNum: 'threshold' });
+            } else if (which === 'target' && parsed <= 100 && parsed >= minVal + DUAL_SLIDER_MIN_GAP) {
+                syncDisplay(minVal, Math.round(parsed), { skipNum: 'target' });
+            }
+            return;
+        }
+        // 失焦/回车提交时钳制范围，若跨过另一端则顺带推开，不把用户刚输入的值悄悄弹回
+        if (which === 'threshold') {
+            minVal = clampInt(parsed, 0, 100 - DUAL_SLIDER_MIN_GAP);
+            if (maxVal - minVal < DUAL_SLIDER_MIN_GAP) maxVal = minVal + DUAL_SLIDER_MIN_GAP;
+        } else {
+            maxVal = clampInt(parsed, DUAL_SLIDER_MIN_GAP, 100);
+            if (maxVal - minVal < DUAL_SLIDER_MIN_GAP) minVal = maxVal - DUAL_SLIDER_MIN_GAP;
+        }
+        syncDisplay(minVal, maxVal);
+    }
+
+    if (!dualSliderInitialized) {
+        threshInput.addEventListener('input', () => applyRangeUpdate('threshold'));
+        targetInput.addEventListener('input', () => applyRangeUpdate('target'));
+
+        const bindNumInput = (el, which) => {
+            if (!el || el.tagName !== 'INPUT') return;
+            el.addEventListener('input', () => applyNumericInput(which, false));
+            el.addEventListener('change', () => applyNumericInput(which, true));
+            el.addEventListener('blur', () => applyNumericInput(which, true));
+            el.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter' && !e.isComposing) {
+                    applyNumericInput(which, true);
+                    el.blur?.();
+                }
+            });
+        };
+        bindNumInput(threshNum, 'threshold');
+        bindNumInput(targetNum, 'target');
+
+        commitDualSlider = () => {
+            if (threshNum?.tagName === 'INPUT' && threshNum.value !== threshInput.value) {
+                applyNumericInput('threshold', true);
+            }
+            if (targetNum?.tagName === 'INPUT' && targetNum.value !== targetInput.value) {
+                applyNumericInput('target', true);
+            }
+        };
+
+        // 统一由容器接管指针/触摸拖拽与轨道点选，解决 Safari/iOS WebKit 及 Firefox 拖不动的问题
+        let activeHandle = null;
+        let activePointerId = null;
+
+        function valueFromClientX(clientX) {
+            const rect = container.getBoundingClientRect();
+            const thumbSize = parseFloat(
+                typeof getComputedStyle === 'function'
+                    ? getComputedStyle(container).getPropertyValue('--slider-thumb-size')
+                    : ''
+            ) || 20;
+            const usable = rect.width - thumbSize;
+            const ratio = usable > 0
+                ? (clientX - (rect.left + thumbSize / 2)) / usable
+                : (rect.width > 0 ? (clientX - rect.left) / rect.width : 0);
+            return clampInt(ratio * 100, 0, 100);
+        }
+
+        function setHandleValue(handle, val) {
+            const targetEl = handle === 'threshold' ? threshInput : targetInput;
+            targetEl.value = String(val);
+            applyRangeUpdate(handle);
+        }
+
+        container.addEventListener('pointerdown', (e) => {
+            if (e.pointerType === 'mouse' && e.button !== 0) return;
+            e.preventDefault();
+            const val = valueFromClientX(e.clientX);
+            const minVal = parseInt(threshInput.value, 10);
+            const maxVal = parseInt(targetInput.value, 10);
+            const dMin = Math.abs(val - minVal);
+            const dMax = Math.abs(val - maxVal);
+            activeHandle = (dMin < dMax || (dMin === dMax && val <= minVal)) ? 'threshold' : 'target';
+            activePointerId = e.pointerId;
+            container.setPointerCapture?.(e.pointerId);
+            const activeEl = activeHandle === 'threshold' ? threshInput : targetInput;
+            const otherEl = activeHandle === 'threshold' ? targetInput : threshInput;
+            activeEl.classList.add('is-active');
+            otherEl.classList.remove('is-active');
+            activeEl.focus?.({ preventScroll: true });
+            setHandleValue(activeHandle, val);
+        });
+
+        container.addEventListener('pointermove', (e) => {
+            if (!activeHandle || e.pointerId !== activePointerId) return;
+            setHandleValue(activeHandle, valueFromClientX(e.clientX));
+        });
+
+        const endDrag = (e) => {
+            if (!activeHandle || (e.pointerId !== undefined && e.pointerId !== activePointerId)) return;
+            if (activePointerId !== null && container.hasPointerCapture?.(activePointerId)) {
+                container.releasePointerCapture(activePointerId);
+            }
+            threshInput.classList.remove('is-active');
+            targetInput.classList.remove('is-active');
+            activeHandle = null;
+            activePointerId = null;
+        };
+        container.addEventListener('pointerup', endDrag);
+        container.addEventListener('pointercancel', endDrag);
+
         dualSliderInitialized = true;
     }
-    if (container) updateSlider.call(threshInput);
+    applyRangeUpdate('threshold');
 }
 
 export function toggleLightMode() {
@@ -532,12 +680,17 @@ export async function saveConfig() {
         };
     }
 
+    // Safari 点击按钮时未必先触发当前输入框的 blur，保存前先提交可能未落盘的数字框编辑
+    commitDualSlider?.();
+
+    const rawThresh = parseFloat(document.getElementById('cfg-water-threshold').value);
+    const rawTarget = parseFloat(document.getElementById('cfg-water-target').value);
     const cfg = {
         auto_water: {
             ...(loadedConfig.auto_water || {}),
             enabled: document.getElementById('cfg-water-enabled').checked,
-            threshold: Math.min(100, Math.max(0, parseFloat(document.getElementById('cfg-water-threshold').value) || 65.0)),
-            target_moisture: Math.min(100, Math.max(0, parseFloat(document.getElementById('cfg-water-target').value) || 85.0)),
+            threshold: Math.min(100, Math.max(0, Number.isFinite(rawThresh) ? rawThresh : 65.0)),
+            target_moisture: Math.min(100, Math.max(0, Number.isFinite(rawTarget) ? rawTarget : 85.0)),
             duration: Math.min(5.0, Math.max(0.1, parseFloat(document.getElementById('cfg-water-duration').value) || 0.5)),
             pulse_interval: Math.min(300, Math.max(10, parseInt(document.getElementById('cfg-water-pulse-interval').value) || 60)),
             max_pulses: Math.min(30, Math.max(1, parseInt(document.getElementById('cfg-water-max-pulses').value) || 10)),

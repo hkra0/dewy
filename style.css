@@ -1823,67 +1823,171 @@ input:checked+.slider:before {
 .dual-slider-header {
     display: flex;
     justify-content: space-between;
+    align-items: center;
+    gap: 8px;
     font-size: 13px;
     font-weight: 500;
     color: var(--text-main);
-    margin-bottom: 12px;
+    margin-bottom: 10px;
 }
 .dual-slider-values {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
     color: var(--accent);
     font-weight: 600;
 }
-.dual-slider-container {
-    position: relative;
-    height: 24px;
-    display: flex;
-    align-items: center;
+.dual-slider-num {
+    width: 3.2em;
+    padding: 2px 4px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--surface-color);
+    color: var(--accent);
+    font: inherit;
+    font-weight: 600;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+    appearance: textfield;
+    -moz-appearance: textfield;
 }
-.dual-slider-track {
-    position: absolute;
-    width: 100%;
-    height: 6px;
-    background: var(--border);
-    border-radius: 4px;
-    z-index: 1;
+.dual-slider-num::-webkit-inner-spin-button,
+.dual-slider-num::-webkit-outer-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+}
+.dual-slider-num:hover {
+    border-color: var(--border-hover);
+}
+.dual-slider-num:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+    border-color: var(--accent);
+}
+.dual-slider-unit {
+    color: var(--text-muted);
+    font-weight: 500;
+}
+.dual-slider-sep {
+    margin: 0 2px;
+    color: var(--text-muted);
 }
 .dual-slider-container {
+    --slider-track-size: 6px;
+    --slider-thumb-size: 20px;
     --track-fill-start: 65%;
     --track-fill-end: 85%;
+    --slider-min-ratio: 0.65;
+    --slider-max-ratio: 0.85;
+    position: relative;
+    height: 36px;
+    display: flex;
+    align-items: center;
+    cursor: pointer;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+}
+.dual-slider-track {
+    position: relative;
+    width: 100%;
+    height: var(--slider-track-size);
+    background: var(--border);
+    border-radius: 999px;
+    z-index: 1;
+    pointer-events: none;
 }
 .dual-slider-track::before {
     content: '';
     position: absolute;
     height: 100%;
     background: var(--accent);
-    border-radius: 4px;
-    left: var(--track-fill-start);
-    right: calc(100% - var(--track-fill-end));
+    border-radius: 999px;
+    left: calc(var(--slider-thumb-size) / 2 + (100% - var(--slider-thumb-size)) * var(--slider-min-ratio));
+    right: calc(var(--slider-thumb-size) / 2 + (100% - var(--slider-thumb-size)) * (1 - var(--slider-max-ratio)));
 }
+/* 指针/触摸交互统一由 .dual-slider-container 的 Pointer Events 接管，
+   绕开 Safari/iOS WebKit 与 Firefox 下 input[pointer-events:none]+thumb 拖不动的兼容坑；
+   原生 <input type="range"> 仍保留完整键盘 Tab / 方向键与无障碍语义。 */
 .dual-slider-container input[type="range"] {
     position: absolute;
+    inset-inline: 0;
     width: 100%;
+    height: 100%;
     -webkit-appearance: none;
     appearance: none;
     background: transparent;
+    border: 0;
+    margin: 0;
+    padding: 0;
     pointer-events: none;
     z-index: 2;
-    margin: 0;
+}
+.dual-slider-container input[type="range"].is-active {
+    z-index: 4;
+}
+.dual-slider-container input[type="range"]:focus-visible {
+    outline: none;
+}
+/* WebKit / Blink */
+.dual-slider-container input[type="range"]::-webkit-slider-runnable-track {
+    height: var(--slider-track-size);
+    background: transparent;
+    border: 0;
 }
 .dual-slider-container input[type="range"]::-webkit-slider-thumb {
     -webkit-appearance: none;
-    pointer-events: all;
-    width: 20px;
-    height: 20px;
+    appearance: none;
+    width: var(--slider-thumb-size);
+    height: var(--slider-thumb-size);
+    margin-block-start: calc((var(--slider-track-size) - var(--slider-thumb-size)) / 2);
     background: var(--surface-color);
     border: 2px solid var(--accent);
     border-radius: 50%;
-    cursor: pointer;
-    box-shadow: 0 1px 4px rgba(0,0,0,0.2);
-    position: relative;
-    z-index: 3;
+    box-shadow: 0 1px 4px var(--shadow-color);
+    transition: transform 0.12s ease, box-shadow 0.12s ease;
 }
-.dual-slider-container input[type="range"]:active::-webkit-slider-thumb {
-    z-index: 4;
+.dual-slider-container input[type="range"].is-active::-webkit-slider-thumb {
+    transform: scale(1.14);
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+.dual-slider-container input[type="range"]:focus-visible::-webkit-slider-thumb {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+}
+/* Firefox（必须与 WebKit 分开声明，否则未识别伪元素会让整条规则被丢弃） */
+.dual-slider-container input[type="range"]::-moz-range-track {
+    height: var(--slider-track-size);
+    background: transparent;
+    border: 0;
+}
+.dual-slider-container input[type="range"]::-moz-range-thumb {
+    width: var(--slider-thumb-size);
+    height: var(--slider-thumb-size);
+    box-sizing: border-box;
+    background: var(--surface-color);
+    border: 2px solid var(--accent);
+    border-radius: 50%;
+    box-shadow: 0 1px 4px var(--shadow-color);
+    transition: transform 0.12s ease, box-shadow 0.12s ease;
+}
+.dual-slider-container input[type="range"].is-active::-moz-range-thumb {
+    transform: scale(1.14);
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+.dual-slider-container input[type="range"]:focus-visible::-moz-range-thumb {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+}
+@media (pointer: coarse) {
+    .dual-slider-container {
+        --slider-thumb-size: 24px;
+        height: 44px;
+    }
+    .dual-slider-num {
+        font-size: max(16px, 1em);
+        min-height: 32px;
+    }
 }
 /* Multi Input Row */
 .form-row-stacked {
