@@ -19,6 +19,18 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_PUMP_ACTUATOR_ID = "pump"
 
+# 离线浇水过冲补偿默认参数：统计近 30 天内最近 5 次有效自动浇水在 2–3 小时后的
+# 稳态回落中位数（正值表示瞬时水峰偏高、负值表示慢渗透后继续爬升），做安全夹紧后
+# 偏置停泵目标，避免“半截水”或系统性浇过头。
+OVERSHOOT_WINDOW_DAYS = 30
+OVERSHOOT_RECENT_SAMPLES = 5
+OVERSHOOT_MIN_SAMPLES = 2
+OVERSHOOT_DEFAULT_MAX_UP = 15.0
+OVERSHOOT_MAX_UP_CAP = 25.0
+OVERSHOOT_MAX_DOWN = 10.0
+OVERSHOOT_TARGET_CEILING = 95.0
+OVERSHOOT_THRESHOLD_MARGIN = 2.0
+
 
 def _pump_actuator_id():
     """水泵执行器在 hardware_config 里的 id。
@@ -204,11 +216,89 @@ def _read_soil_moisture(node_id):
     return None
 
 
+def estimate_watering_overshoot(
+    samples,
+    max_up=OVERSHOOT_DEFAULT_MAX_UP,
+    max_down=OVERSHOOT_MAX_DOWN,
+    min_samples=OVERSHOOT_MIN_SAMPLES,
+):
+    """由历史 (soil_after, settled_moisture) 样本估计稳态过冲补偿量（纯函数）。
+
+    正值表示浇完瞬间读数高于 2–3 小时后的稳态（瞬时水峰回落），需要适当抬高停泵线；
+    负值表示浇完后水分继续横向渗透爬升，可适度下调停泵线。
+    使用中位数过滤单次异常，并按 [-max_down, +max_up] 严格夹紧。
+
+    返回 (compensation, valid_sample_count)。样本不足时返回 (0.0, valid_sample_count)。
+    """
+    if not isinstance(samples, (list, tuple)):
+        return 0.0, 0
+
+    diffs = []
+    for item in samples:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            continue
+        after, settled = item
+        if after is None or settled is None:
+            continue
+        diffs.append(float(after) - float(settled))
+
+    n = len(diffs)
+    if n < max(1, int(min_samples)):
+        return 0.0, n
+
+    diffs.sort()
+    mid = n // 2
+    median_diff = diffs[mid] if n % 2 == 1 else (diffs[mid - 1] + diffs[mid]) / 2.0
+
+    up_bound = min(OVERSHOOT_MAX_UP_CAP, max(0.0, float(max_up)))
+    down_bound = max(0.0, float(max_down))
+    comp = max(-down_bound, min(up_bound, median_diff))
+    return round(comp, 1), n
+
+
+def compute_effective_target(node_id, target, threshold, cfg):
+    """计算带离线过冲补偿的实际停泵湿度。
+
+    任何查库异常都 fail-safe 退回未补偿的 target，绝不阻断浇水或放大风险。
+    返回 (effective_target, applied_compensation, sample_count)。
+    """
+    target_f = float(target)
+    threshold_f = float(threshold)
+    if not cfg.get("overshoot_compensation", True):
+        return target_f, 0.0, 0
+
+    try:
+        samples = db.query_watering_overshoot_samples(
+            node_id,
+            days=OVERSHOOT_WINDOW_DAYS,
+            limit=OVERSHOOT_RECENT_SAMPLES,
+        )
+    except Exception:
+        logger.warning("查询历史浇水过冲样本失败，退回原始目标湿度 %.1f%% (Node: %s)", target_f, node_id)
+        return target_f, 0.0, 0
+
+    max_up = cfg.get("overshoot_max")
+    if max_up is None:
+        max_up = OVERSHOOT_DEFAULT_MAX_UP
+    comp, sample_count = estimate_watering_overshoot(samples, max_up=max_up)
+    if comp == 0.0:
+        return target_f, 0.0, sample_count
+
+    # 绝对护栏：正补偿不推过 95%（防止传感器饱和区打满脉冲溢水）；
+    # 负补偿不压到触发阈值 + 2% 以下（防止刚触发就提前停泵）。
+    ceiling = max(target_f, OVERSHOOT_TARGET_CEILING)
+    floor = min(target_f, threshold_f + OVERSHOOT_THRESHOLD_MARGIN)
+    effective = round(max(floor, min(ceiling, target_f + comp)), 1)
+    applied = round(effective - target_f, 1)
+    return effective, applied, sample_count
+
+
 def pulse_watering(node_id, soil_before):
     """脉冲式闭环浇水。
 
     循环：启泵 → 等待渗透 → 读湿度 → 判断是否达标。
-    达到目标上限或用完最大脉冲数后停止，记录一条带脉冲数和浇后湿度的日志。
+    达到目标上限（含可选离线过冲补偿）或用完最大脉冲数后停止，
+    记录一条带脉冲数和浇后湿度的日志。
 
     在 background_logger 的主循环里调用，会阻塞主循环（最多 max_pulses ×
     pulse_interval 秒）。考虑到浇水最多每天一次，且阻塞时间与正常采样间隔
@@ -217,17 +307,28 @@ def pulse_watering(node_id, soil_before):
     """
     cfg = config.global_config["auto_water"]
     duration = cfg["duration"]
-    target = cfg.get("target_moisture", 85.0)
+    target = float(cfg.get("target_moisture", 85.0))
+    threshold = float(cfg.get("threshold", 65.0))
     interval = cfg.get("pulse_interval", 60)
     max_pulses = cfg.get("max_pulses", 10)
+    effective_target, overshoot_comp, overshoot_samples = compute_effective_target(
+        node_id, target, threshold, cfg,
+    )
 
     pump_id = _pump_actuator_id()
     pulse_count = 0
     soil_current = soil_before
 
-    logger.info("🌊 开始脉冲浇水 (Node: %s) 起始湿度: %.1f%%, 目标: %.1f%%, "
-                "每脉冲 %.1fs, 间隔 %ds, 上限 %d 次",
-                node_id, soil_before, target, duration, interval, max_pulses)
+    if overshoot_comp:
+        logger.info("🌊 开始脉冲浇水 (Node: %s) 起始湿度: %.1f%%, 目标: %.1f%% "
+                    "(过冲补偿 %+.1f%% → 停泵线 %.1f%%, 近 %d 次样本), "
+                    "每脉冲 %.1fs, 间隔 %ds, 上限 %d 次",
+                    node_id, soil_before, target, overshoot_comp, effective_target,
+                    overshoot_samples, duration, interval, max_pulses)
+    else:
+        logger.info("🌊 开始脉冲浇水 (Node: %s) 起始湿度: %.1f%%, 目标: %.1f%%, "
+                    "每脉冲 %.1fs, 间隔 %ds, 上限 %d 次",
+                    node_id, soil_before, target, duration, interval, max_pulses)
 
     for i in range(max_pulses):
         # “复查安全状态 → 启泵”在同一把锁内完成；急停接口也持这把锁，
@@ -264,12 +365,12 @@ def pulse_watering(node_id, soil_before):
             logger.warning("脉冲后触发传感器安全联锁，终止本次浇水 (Node: %s)", node_id)
             break
 
-        logger.info("📊 脉冲 %d 后湿度: %.1f%% (目标: %.1f%%)",
-                     i + 1, soil_current, target)
+        logger.info("📊 脉冲 %d 后湿度: %.1f%% (停泵线: %.1f%%)",
+                     i + 1, soil_current, effective_target)
 
-        if soil_current >= target:
-            logger.info("✅ 达到目标湿度 (%.1f%% >= %.1f%%)，停止浇水",
-                        soil_current, target)
+        if soil_current >= effective_target:
+            logger.info("✅ 达到停泵线 (%.1f%% >= %.1f%%)，停止浇水",
+                        soil_current, effective_target)
             break
     else:
         logger.warning("⚠️ 已达最大脉冲数 %d 次 (当前湿度: %s%%)",

@@ -20,6 +20,10 @@ DEFAULT_CONFIG = {
         "sensor_recovery_threshold": 30.0,
         "sensor_recovery_rise": 15.0,
         "sensor_recovery_samples": 3,
+        # 离线浇水过冲补偿：根据近期有效自动浇水在 2–3 小时渗透均衡后的回落量，
+        # 自动偏置脉冲停泵线，使稳态湿度贴近用户设定的 target_moisture。
+        "overshoot_compensation": True,
+        "overshoot_max": 15.0,
     },
     # 补光灯按节点分段：{node_id: {...LIGHT_DEFAULTS}}。每株植物（每个鱼缸）
     # 的光照时段各不相同，一份全局时段管不了两盏灯。具体分段由 merge_defaults
@@ -33,7 +37,11 @@ DEFAULT_CONFIG = {
     # 土壤湿度 ABC（自动基准校准）的用户可调项，全局生效于所有可校准传感器
     # （见 core/logic/soil_abc.py）——没有多株植物需要各自不同窗口期的真实
     # 场景，一个全局开关比每传感器一份配置更简单。
-    "soil_calibration": {"enabled": True, "window_days": 30, "max_drift_ratio": 0.15},
+    "soil_calibration": {
+        "enabled": True, "window_days": 30, "max_drift_ratio": 0.15,
+        # 仅当自动浇水启用且目标湿度不低于该值时，允许 ABC 向更干方向调整 100% 基准
+        "drier_min_target": 85.0,
+    },
     # 远程 ESP32 节点设置（按 node_id 分组，值由 settings_schema.default 补齐）
     "node_settings": {},
 }

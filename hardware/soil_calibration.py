@@ -123,10 +123,14 @@ def evaluate_update(old_val_water, factory_val_water, val_air, candidate,
                      max_drift_ratio=DEFAULT_MAX_DRIFT_RATIO,
                      absolute_bound_ratio=ABSOLUTE_BOUND_RATIO,
                      val_air_margin_ratio=VAL_AIR_MARGIN_RATIO,
-                     ema_alpha=DEFAULT_EMA_ALPHA):
+                     ema_alpha=DEFAULT_EMA_ALPHA,
+                     allow_drier_update=True):
     """防错门控 + EMA 融合，决定是否接受候选基准以及融合后的新值。
 
-    三道门槛依次检查，任意一道未过直接拒绝：
+    门槛依次检查，任意一道未过直接拒绝：
+      0. 非对称控水门控：allow_drier_update=False 时禁止向更干（candidate > old_val_water）
+         方向更新，防止冬季/控水期压低 target_moisture 时把 100% 基准悄悄拉干；
+         测到更湿的稳定值（candidate <= old_val_water）始终放行进入后续门控
       1. 单次漂移率 <= max_drift_ratio（挡单次跳变/异常周期）
       2. 候选值落在出厂值 ±absolute_bound_ratio 范围内（挡多次同向漂移累积）
       3. 候选值 < VAL_AIR * (1 - val_air_margin_ratio)（挡分母趋零/变号）
@@ -138,6 +142,10 @@ def evaluate_update(old_val_water, factory_val_water, val_air, candidate,
     """
     if candidate is None:
         return None, "样本不足，跳过本轮"
+
+    if not allow_drier_update and candidate > old_val_water:
+        return None, (f"已禁止向干方向更新基准"
+                      f"（候选={candidate:.1f} > 旧值={old_val_water:.1f}）")
 
     if old_val_water:
         drift_ratio = abs(candidate - old_val_water) / abs(old_val_water)

@@ -188,6 +188,24 @@ class EvaluateUpdateTest(unittest.TestCase):
         self.assertIsNotNone(accepted)
         self.assertIsNone(reason)
 
+    def test_asymmetric_blocks_drier_candidate_even_within_drift_ratio(self):
+        """allow_drier_update=False 时，哪怕向干偏移远小于 15%，也必须拦截。"""
+        candidate = 7000.0  # 比 6883 干 1.7%（远低于 15% 门控）
+        new_val, reason = cal.evaluate_update(
+            6883.0, 6883.0, 17545.0, candidate, allow_drier_update=False,
+        )
+        self.assertIsNone(new_val)
+        self.assertIn("向干", reason)
+
+    def test_asymmetric_still_allows_wetter_candidate(self):
+        """allow_drier_update=False 时，测到比旧基准更湿的稳定值仍允许更新。"""
+        candidate = 6500.0  # 比 6883 湿 5.6%
+        new_val, reason = cal.evaluate_update(
+            6883.0, 6883.0, 17545.0, candidate, allow_drier_update=False,
+        )
+        self.assertIsNone(reason)
+        self.assertAlmostEqual(new_val, round(0.2 * 6500.0 + 0.8 * 6883.0, 1))
+
 
 # ==================== 持久化 ====================
 
@@ -372,13 +390,15 @@ class ABCOrchestrationTest(unittest.TestCase):
     def _day_values(center, days=10, samples_per_day=60):
         return [(f"d{d}", center) for d in range(days) for _ in range(samples_per_day)]
 
-    def _run_with(self, sensors, day_values, calib_cfg=None):
+    def _run_with(self, sensors, day_values, calib_cfg=None, auto_water_cfg=None):
         hm = MagicMock(local_sensors={"main": {}},
                         calibratable_sensors=lambda node_id: sensors)
-        cfg = {"soil_calibration": calib_cfg or self.DEFAULT_CFG}
+        cfg = {"soil_calibration": calib_cfg if calib_cfg is not None else self.DEFAULT_CFG}
+        if auto_water_cfg is not None:
+            cfg["auto_water"] = auto_water_cfg
         with patch.object(soil_abc.state, "hardware_manager", hm), \
              patch.object(soil_abc.db, "query_soil_adc_series", return_value=day_values), \
-             patch.dict(soil_abc.config.global_config, cfg, clear=False):
+             patch.dict(soil_abc.config.global_config, cfg, clear=True):
             soil_abc.run_abc_calibration()
 
     def test_globally_disabled_skips_before_touching_any_sensor(self):
@@ -431,6 +451,61 @@ class ABCOrchestrationTest(unittest.TestCase):
 
         self._run_with({"bad": bad, "good": good}, self._day_values(7000.0))
         good.apply_calibration.assert_called_once()
+
+    def test_drier_update_skipped_during_low_target_watering(self):
+        """冬季/控水期 target_moisture < 85% 时，即使向干漂移很小也不拉偏基准，且只记 INFO。"""
+        sensor = self._sensor(val_water=6883.0, factory=6883.0)
+        with self.assertLogs(soil_abc.logger, level="INFO") as cm:
+            self._run_with(
+                {"soil": sensor},
+                self._day_values(7000.0),  # 仅干 1.7%，旧逻辑会放行并缓慢拉干基准
+                auto_water_cfg={"enabled": True, "node_id": "main", "target_moisture": 60.0},
+            )
+        sensor.apply_calibration.assert_not_called()
+        self.assertTrue(any("INFO:" in m and "跳过向干更新" in m for m in cm.output))
+        self.assertFalse(any("WARNING:" in m for m in cm.output))
+
+    def test_wetter_update_still_applies_during_low_target_watering(self):
+        """控水期如果测到比旧 100% 更湿的真实稳定值（如手动浇透），仍应允许校准。"""
+        sensor = self._sensor(val_water=6883.0, factory=6883.0)
+        self._run_with(
+            {"soil": sensor},
+            self._day_values(6500.0),
+            auto_water_cfg={"enabled": True, "node_id": "main", "target_moisture": 60.0},
+        )
+        sensor.apply_calibration.assert_called_once()
+        self.assertAlmostEqual(sensor.apply_calibration.call_args[0][0],
+                               round(0.2 * 6500.0 + 0.8 * 6883.0, 1))
+
+    def test_drier_update_skipped_when_auto_water_disabled(self):
+        """休眠期关闭自动浇水时，同样不向干方向拉偏基准。"""
+        sensor = self._sensor(val_water=6883.0, factory=6883.0)
+        self._run_with(
+            {"soil": sensor},
+            self._day_values(7000.0),
+            auto_water_cfg={"enabled": False, "node_id": "main", "target_moisture": 90.0},
+        )
+        sensor.apply_calibration.assert_not_called()
+
+    def test_drier_update_allowed_when_target_reaches_field_capacity_threshold(self):
+        """生长期启用自动浇水且 target_moisture >= 85% 时，允许正常向干方向跟踪微漂移。"""
+        sensor = self._sensor(val_water=6883.0, factory=6883.0)
+        self._run_with(
+            {"soil": sensor},
+            self._day_values(7000.0),
+            auto_water_cfg={"enabled": True, "node_id": "main", "target_moisture": 85.0},
+        )
+        sensor.apply_calibration.assert_called_once()
+
+    def test_other_node_auto_water_does_not_block_main_sensor(self):
+        """auto_water 绑定的是别的节点时，不影响 main 节点正常校准。"""
+        sensor = self._sensor(val_water=6883.0, factory=6883.0)
+        self._run_with(
+            {"soil": sensor},
+            self._day_values(7000.0),
+            auto_water_cfg={"enabled": True, "node_id": "other", "target_moisture": 50.0},
+        )
+        sensor.apply_calibration.assert_called_once()
 
 
 # ==================== 数据库 schema 迁移 ====================

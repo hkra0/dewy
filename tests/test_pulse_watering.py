@@ -302,6 +302,9 @@ class TestMergeDefaults(unittest.TestCase):
         self.assertNotIn("hour", aw)
         # 老的 threshold 值保留，不被覆盖
         self.assertEqual(aw["threshold"], 50.0)
+        self.assertTrue(aw["overshoot_compensation"])
+        self.assertEqual(aw["overshoot_max"], 15.0)
+        self.assertEqual(result["soil_calibration"]["drier_min_target"], 85.0)
 
     def test_existing_fields_not_overwritten(self):
         """已有的字段不会被默认值覆盖。"""
@@ -327,6 +330,217 @@ class TestMergeDefaults(unittest.TestCase):
         self.assertEqual(aw["target_moisture"], 90.0)
         self.assertEqual(aw["pulse_interval"], 120)
         self.assertEqual(aw["max_pulses"], 5)
+
+
+# ---- 离线过冲补偿测试 ----
+
+class TestWateringOvershootCompensation(unittest.TestCase):
+    """estimate_watering_overshoot / compute_effective_target / pulse_watering / DAL 查询。"""
+
+    def setUp(self):
+        config.global_config = {
+            "auto_water": {
+                "enabled": True,
+                "duration": 1.0,
+                "threshold": 35.0,
+                "target_moisture": 60.0,
+                "pulse_interval": 0,
+                "max_pulses": 10,
+                "min_interval_hours": 12,
+                "start_hour": 6,
+                "end_hour": 23,
+                "node_id": "main",
+                "actuator_id": "pump",
+                "overshoot_compensation": True,
+                "overshoot_max": 15.0,
+            },
+        }
+        state.hardware_manager = MagicMock()
+        state.local_latest_data = {}
+        state.power_save_mode = False
+        db.insert_watering = MagicMock()
+        db.query_watering_safety = MagicMock(return_value={})
+        db.query_latest_soil = MagicMock(return_value=35.0)
+        db.query_watering_overshoot_samples = MagicMock(return_value=[])
+
+    def test_estimate_requires_min_samples(self):
+        from core.logic.watering import estimate_watering_overshoot
+        self.assertEqual(estimate_watering_overshoot([]), (0.0, 0))
+        self.assertEqual(estimate_watering_overshoot([(62.0, 50.0)]), (0.0, 1))
+        self.assertEqual(estimate_watering_overshoot(MagicMock()), (0.0, 0))
+
+    def test_estimate_uses_median_and_clamps_bounds(self):
+        from core.logic.watering import estimate_watering_overshoot
+        # 含一个极端离群值（+40%），中位数应取 11.5
+        samples = [
+            (61.7, 50.6),  # +11.1
+            (61.6, 50.8),  # +10.8
+            (61.8, 50.3),  # +11.5
+            (62.2, 50.1),  # +12.1
+            (90.0, 50.0),  # +40.0 离群
+        ]
+        comp, count = estimate_watering_overshoot(samples, max_up=15.0)
+        self.assertEqual(count, 5)
+        self.assertAlmostEqual(comp, 11.5)
+
+        # 超出上限夹紧到 max_up（15.0）
+        comp_hi, _ = estimate_watering_overshoot([(70.0, 45.0), (72.0, 48.0)], max_up=15.0)
+        self.assertAlmostEqual(comp_hi, 15.0)
+
+        # 慢渗透后继续爬升（负过冲）夹紧到 -10.0
+        comp_lo, _ = estimate_watering_overshoot([(60.0, 76.0), (62.0, 77.0)])
+        self.assertAlmostEqual(comp_lo, -10.0)
+
+    def test_compute_effective_target_respects_switch_and_guardrails(self):
+        from core.logic.watering import compute_effective_target
+
+        # 开关关闭时不查库、不做补偿
+        eff, comp, n = compute_effective_target(
+            "main", 60.0, 35.0, {"overshoot_compensation": False},
+        )
+        self.assertEqual((eff, comp, n), (60.0, 0.0, 0))
+        db.query_watering_overshoot_samples.assert_not_called()
+
+        # 正补偿：60 + 11.0 -> 71.0
+        db.query_watering_overshoot_samples.return_value = [(61.7, 50.7), (61.8, 50.8)]
+        eff, comp, n = compute_effective_target(
+            "main", 60.0, 35.0, {"overshoot_compensation": True, "overshoot_max": 15.0},
+        )
+        self.assertEqual((eff, comp, n), (71.0, 11.0, 2))
+
+        # 顶棚护栏：90 + 11 -> 钳在 95.0
+        eff, comp, _ = compute_effective_target(
+            "main", 90.0, 50.0, {"overshoot_compensation": True, "overshoot_max": 15.0},
+        )
+        self.assertEqual((eff, comp), (95.0, 5.0))
+
+        # 地板护栏：负补偿不能低于 threshold + 2
+        db.query_watering_overshoot_samples.return_value = [(40.0, 49.0), (41.0, 50.0)]
+        eff, comp, _ = compute_effective_target(
+            "main", 40.0, 35.0, {"overshoot_compensation": True},
+        )
+        self.assertEqual((eff, comp), (37.0, -3.0))
+
+        # 查库抛异常时 fail-safe 退回原目标
+        db.query_watering_overshoot_samples.side_effect = RuntimeError("db locked")
+        eff, comp, n = compute_effective_target(
+            "main", 60.0, 35.0, {"overshoot_compensation": True},
+        )
+        self.assertEqual((eff, comp, n), (60.0, 0.0, 0))
+
+    @patch("time.sleep")
+    def test_pulse_watering_applies_overshoot_compensation(self, mock_sleep):
+        """35%→60% 且历史过冲 +11%：第 1 脉冲飙到 62% 不应早停，补第 2 脉冲到 73% 后停泵。"""
+        db.query_watering_overshoot_samples.return_value = [
+            (61.7, 50.7),
+            (61.6, 50.6),
+            (62.2, 51.2),
+        ]
+        state.hardware_manager.trigger_actuator.return_value = True
+        state.hardware_manager.read_local_node.side_effect = [
+            {"soil_moisture": 62.0},  # < 71.0，继续补脉冲
+            {"soil_moisture": 73.0},  # >= 71.0，停泵
+        ]
+
+        from core.logic.watering import pulse_watering
+        pulse_watering("main", 34.8)
+
+        self.assertEqual(state.hardware_manager.trigger_actuator.call_count, 2)
+        self.assertEqual(db.insert_watering.call_args[1]["pulse_count"], 2)
+        self.assertAlmostEqual(db.insert_watering.call_args[1]["soil_after"], 73.0)
+
+    def test_dal_query_filters_invalid_and_contaminated_waterings(self):
+        """真实 SQLite 验证 query_watering_overshoot_samples 的全部过滤与中位数计算。"""
+        import importlib.util
+        import os
+        import pathlib
+        import tempfile
+        import threading
+
+        tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp.close()
+        old_db_file = getattr(state, "DB_FILE", None)
+        old_db_lock = getattr(state, "db_lock", None)
+        try:
+            state.DB_FILE = tmp.name
+            state.db_lock = threading.RLock()
+            spec = importlib.util.spec_from_file_location(
+                "tests._real_db_overshoot",
+                pathlib.Path(__file__).resolve().parent.parent / "core" / "database.py",
+            )
+            real_db = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(real_db)
+            real_db.init_db()
+
+            with real_db.get_conn() as conn:
+                # 1. 有效浇水（2 天前）：34.8 -> 61.7，稳态窗 [51.0, 50.6, 50.4, 99.0(异常)] -> 中位数 50.6
+                conn.execute("""
+                    INSERT INTO watering_log (timestamp, node_id, duration, soil_before, pulse_count, soil_after)
+                    VALUES (datetime('now', '-2 days'), 'main', 1.0, 34.8, 1, 61.7)
+                """)
+                for mins, val, anom in [(125, 51.0, 0), (145, 50.6, 0), (165, 50.4, 0), (170, 99.0, 1)]:
+                    conn.execute(f"""
+                        INSERT INTO node_data (timestamp, node_id, soil_moisture, is_anomaly)
+                        VALUES (datetime('now', '-2 days', '+{mins} minutes'), 'main', ?, ?)
+                    """, (val, anom))
+
+                # 2. 水箱空转（4 天前）：34.3 -> 33.9（涨幅 < 3%），必须剔除
+                conn.execute("""
+                    INSERT INTO watering_log (timestamp, node_id, duration, soil_before, pulse_count, soil_after)
+                    VALUES (datetime('now', '-4 days'), 'main', 10.0, 34.3, 10, 33.9)
+                """)
+                for mins in (130, 150):
+                    conn.execute(f"""
+                        INSERT INTO node_data (timestamp, node_id, soil_moisture)
+                        VALUES (datetime('now', '-4 days', '+{mins} minutes'), 'main', 33.5)
+                    """)
+
+                # 3. 手动浇水（soil_after IS NULL，5 天前），必须剔除
+                conn.execute("""
+                    INSERT INTO watering_log (timestamp, node_id, duration, soil_before, pulse_count, soil_after)
+                    VALUES (datetime('now', '-5 days'), 'main', 1.0, 40.0, 1, NULL)
+                """)
+
+                # 4. 稳态窗内被手动补水污染（6 天前，浇后 60 分钟又浇一次），必须剔除
+                conn.execute("""
+                    INSERT INTO watering_log (timestamp, node_id, duration, soil_before, pulse_count, soil_after)
+                    VALUES (datetime('now', '-6 days'), 'main', 1.0, 35.0, 1, 60.0)
+                """)
+                conn.execute("""
+                    INSERT INTO watering_log (timestamp, node_id, duration, soil_before, pulse_count, soil_after)
+                    VALUES (datetime('now', '-6 days', '+60 minutes'), 'main', 1.0, 55.0, 1, NULL)
+                """)
+                for mins in (130, 150):
+                    conn.execute(f"""
+                        INSERT INTO node_data (timestamp, node_id, soil_moisture)
+                        VALUES (datetime('now', '-6 days', '+{mins} minutes'), 'main', 75.0)
+                    """)
+
+                # 5. 另一条有效浇水（8 天前）：46.6 -> 85.3，稳态窗 [83.5, 81.5] -> 中位数 82.5
+                conn.execute("""
+                    INSERT INTO watering_log (timestamp, node_id, duration, soil_before, pulse_count, soil_after)
+                    VALUES (datetime('now', '-8 days'), 'main', 5.0, 46.6, 5, 85.3)
+                """)
+                for mins, val in [(130, 83.5), (160, 81.5)]:
+                    conn.execute(f"""
+                        INSERT INTO node_data (timestamp, node_id, soil_moisture)
+                        VALUES (datetime('now', '-8 days', '+{mins} minutes'), 'main', ?)
+                    """, (val,))
+
+                # 6. 刚浇完 30 分钟（稳态窗无样本），必须跳过
+                conn.execute("""
+                    INSERT INTO watering_log (timestamp, node_id, duration, soil_before, pulse_count, soil_after)
+                    VALUES (datetime('now', '-30 minutes'), 'main', 1.0, 35.0, 1, 62.0)
+                """)
+
+            samples = real_db.query_watering_overshoot_samples("main", days=30, limit=5)
+            self.assertEqual(samples, [(61.7, 50.6), (85.3, 82.5)])
+        finally:
+            if old_db_file is not None:
+                state.DB_FILE = old_db_file
+            if old_db_lock is not None:
+                state.db_lock = old_db_lock
+            os.unlink(tmp.name)
 
 
 if __name__ == "__main__":

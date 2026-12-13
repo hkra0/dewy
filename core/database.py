@@ -431,6 +431,77 @@ def insert_watering(node_id, duration, soil_before, pulse_count=1, soil_after=No
     )
 
 
+def query_watering_overshoot_samples(
+    node_id, days=30, limit=5,
+    settle_start_min=120, settle_end_min=180,
+    min_rise=3.0, min_settle_samples=2,
+):
+    """取近期有效自动浇水的 (soil_after, 稳态湿度中位数) 样本，供离线过冲补偿使用。
+
+    过滤条件：
+      1. 仅自动脉冲浇水（soil_before / soil_after 非空且 pulse_count >= 1）；
+      2. 有效进水（soil_after - soil_before >= min_rise），剔除水箱空转或管路进气；
+      3. 浇后 settle_end_min 分钟内没有紧接着发生下一次浇水，避免手动补水污染稳态窗；
+      4. 稳态窗 [settle_start_min, settle_end_min] 内至少有 min_settle_samples 条
+         正常归档样本（自然剔除刚浇完尚未稳定或树莓派离线期间的记录）。
+
+    返回 [(soil_after, settled_median), ...]（按时间倒序，最多 limit 条）。
+    """
+    days = max(1, int(days))
+    limit = max(1, int(limit))
+    settle_start_min = max(1, int(settle_start_min))
+    settle_end_min = max(settle_start_min + 1, int(settle_end_min))
+    min_settle_samples = max(1, int(min_settle_samples))
+
+    results = []
+    with get_conn() as conn:
+        candidates = conn.execute('''
+            SELECT w.id, w.timestamp, w.soil_after
+            FROM watering_log w
+            WHERE w.node_id = ?
+              AND w.timestamp >= datetime('now', ?)
+              AND w.soil_before IS NOT NULL
+              AND w.soil_after IS NOT NULL
+              AND COALESCE(w.pulse_count, 1) >= 1
+              AND (w.soil_after - w.soil_before) >= ?
+              AND NOT EXISTS (
+                  SELECT 1 FROM watering_log w2
+                  WHERE w2.node_id = w.node_id
+                    AND w2.id != w.id
+                    AND w2.timestamp >= w.timestamp
+                    AND w2.timestamp <= datetime(w.timestamp, ?)
+              )
+            ORDER BY w.timestamp DESC
+            LIMIT ?
+        ''', (
+            node_id, f"-{days} days", float(min_rise),
+            f"+{settle_end_min} minutes", limit * 4,
+        )).fetchall()
+
+        start_mod = f"+{settle_start_min} minutes"
+        end_mod = f"+{settle_end_min} minutes"
+        for _, ts, soil_after in candidates:
+            rows = conn.execute('''
+                SELECT soil_moisture
+                FROM node_data
+                WHERE node_id = ?
+                  AND (is_anomaly = 0 OR is_anomaly IS NULL)
+                  AND soil_moisture IS NOT NULL
+                  AND timestamp >= datetime(?, ?)
+                  AND timestamp <= datetime(?, ?)
+                ORDER BY soil_moisture ASC
+            ''', (node_id, ts, start_mod, ts, end_mod)).fetchall()
+            if len(rows) < min_settle_samples:
+                continue
+            vals = [r[0] for r in rows]
+            mid = len(vals) // 2
+            settled = vals[mid] if len(vals) % 2 == 1 else (vals[mid - 1] + vals[mid]) / 2.0
+            results.append((float(soil_after), round(float(settled), 2)))
+            if len(results) >= limit:
+                break
+    return results
+
+
 # ==================== watering_safety（水泵安全联锁） ====================
 
 def query_watering_safety(node_id):

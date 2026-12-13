@@ -16,6 +16,36 @@ from hardware import soil_calibration
 
 logger = logging.getLogger(__name__)
 
+# 仅当自动浇水启用且目标湿度不低于该值时，才认为窗口期内尝试过浇透至田间持水量，
+# 允许 ABC 将 100% 基准向更干（更大 ADC）方向调整。
+DEFAULT_DRIER_MIN_TARGET = 85.0
+
+
+def _allow_drier_update(node_id, calib_cfg):
+    """判断本轮 ABC 是否允许向更干（candidate > old_val）方向更新基准。
+
+    非对称逻辑：
+      - 向更湿方向（candidate <= old_val）：不可能靠“少浇水”凭空造出更湿的稳定值，
+        始终允许（仍受单步漂移率、出厂值夹紧与 VAL_AIR 安全余量约束）。
+      - 向更干方向（candidate > old_val）：若该节点受自动浇水托管，且自动浇水已关
+        或目标湿度低于 drier_min_target，窗口期最湿读数本来就是主动控水的结果，
+        而非传感器老化漂移，此时禁止向干更新。
+
+    返回 (allow: bool, skip_reason: str | None)。
+    """
+    aw = config.global_config.get("auto_water")
+    if not isinstance(aw, dict) or aw.get("node_id", "main") != node_id:
+        return True, None
+    if not aw.get("enabled", True):
+        return False, "自动浇水已关闭，不假设窗口期内曾浇透"
+    min_target = calib_cfg.get("drier_min_target")
+    if min_target is None:
+        min_target = DEFAULT_DRIER_MIN_TARGET
+    target = aw.get("target_moisture")
+    if target is not None and float(target) < float(min_target):
+        return False, f"当前浇水目标 {float(target):.1f}% < {float(min_target):.1f}%（控水期）"
+    return True, None
+
 
 def _calibrate_sensor(node_id, sensor_id, sensor, cfg):
     """对单个传感器执行一轮 ABC 校准。
@@ -42,14 +72,23 @@ def _calibrate_sensor(node_id, sensor_id, sensor, cfg):
         )
         return
 
+    allow_drier, dry_skip_reason = _allow_drier_update(node_id, cfg)
     new_val, reason = soil_calibration.evaluate_update(
-        old_val, factory_val, val_air, candidate, max_drift_ratio=max_drift_ratio,
+        old_val, factory_val, val_air, candidate,
+        max_drift_ratio=max_drift_ratio,
+        allow_drier_update=allow_drier,
     )
 
     if new_val is None:
-        logger.warning(
-            "⚠️ ABC 校准拒绝更新 (节点 %s 传感器 %s): %s", node_id, sensor_id, reason,
-        )
+        if not allow_drier and candidate > old_val:
+            logger.info(
+                "🌱 ABC 校准跳过向干更新 (节点 %s 传感器 %s): %s（候选=%.1f > 旧值=%.1f）",
+                node_id, sensor_id, dry_skip_reason, candidate, old_val,
+            )
+        else:
+            logger.warning(
+                "⚠️ ABC 校准拒绝更新 (节点 %s 传感器 %s): %s", node_id, sensor_id, reason,
+            )
         return
 
     if sensor.apply_calibration(new_val):
