@@ -218,6 +218,65 @@ body {
     color: var(--text-main);
 }
 
+.card-subtitle {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-muted);
+    margin-top: 4px;
+    line-height: 1.3;
+    font-variant-numeric: tabular-nums;
+}
+
+.card--feeding {
+    position: relative;
+    overflow: clip;
+}
+
+.feeding-progress {
+    position: absolute;
+    inset-inline: 0;
+    inset-block-end: 0;
+    display: block;
+    inline-size: 100%;
+    block-size: 3px;
+    appearance: none;
+    border: 0 solid;
+    border-radius: 0;
+    overflow: clip;
+    pointer-events: none;
+    background: var(--border);
+    --feeding-progress-fill: var(--metric-fed);
+    --feeding-progress-transition: inline-size 0.3s ease;
+}
+
+.feeding-progress::-webkit-progress-bar {
+    background: transparent;
+}
+
+.feeding-progress::-webkit-progress-value {
+    background: var(--feeding-progress-fill);
+    transition: var(--feeding-progress-transition);
+}
+
+.feeding-progress::-moz-progress-bar {
+    background: var(--feeding-progress-fill);
+    transition: var(--feeding-progress-transition);
+}
+
+.feeding-progress--due {
+    --feeding-progress-fill: var(--danger);
+}
+
+.feeding-progress--muted {
+    --feeding-progress-fill: var(--text-muted);
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .feeding-progress {
+        --feeding-progress-transition: none;
+    }
+}
+
 .card-interactive {
     cursor: pointer;
     user-select: none;

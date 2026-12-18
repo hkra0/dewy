@@ -23,7 +23,7 @@ from api.http_server import (
 import core.state as state
 import core.config as config
 import core.database as db
-from core.logic.feeding import send_feeding_action
+from core.logic.feeding import enrich_feeding_snapshot, send_feeding_action
 from core.logic.node_config import config_status
 from core.logic import (
     trigger_watering,
@@ -190,14 +190,7 @@ def get_monitor_data(request: Request = None):
             nodes_data[node_id] = state.local_latest_data[node_id].copy()
 
     for node_id, info in state.mqtt_latest_data.items():
-        snapshot = node_snapshot(info)
-        # 积温模式下前端要把 feeding_score 换算成百分比进度，阈值在节点设置里
-        # （要浇水密钥才能读 /api/config），只有 viewer key 的访客也该看得到进度。
-        if "feeding_score" in snapshot:
-            threshold = config.global_config.get("node_settings", {}).get(node_id, {}).get("feed_threshold")
-            if threshold:
-                snapshot["feeding_threshold"] = threshold
-        nodes_data[node_id] = snapshot
+        nodes_data[node_id] = enrich_feeding_snapshot(node_id, node_snapshot(info))
 
     return {
         "timestamp": int(time.time()),

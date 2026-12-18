@@ -1,5 +1,6 @@
 import json
 import logging
+import math
 import time
 
 import core.state as state
@@ -68,6 +69,16 @@ def update_node_snapshot(node_id, data, received_at=None):
         # Keep main's skipped-event history working with both v2 firmware builds
         # and legacy numeric flags, even if the node's metric list predates it.
         readings["skipped"] = int(data.get("feeding_state") == "skipped")
+        # Always carry feeding_score on v2 snapshots even when an older
+        # hardware_config.toml `metrics` whitelist does not list it yet.
+        if "feeding_score" in data:
+            score_val = data.get("feeding_score")
+            if score_val is None or (
+                isinstance(score_val, (int, float))
+                and not isinstance(score_val, bool)
+                and math.isfinite(score_val)
+            ):
+                readings["feeding_score"] = score_val
         declared = state.hardware_manager.mqtt_nodes.get(node_id, {}).get("metrics", [])
         for key in set(info["data"]) | set(declared):
             readings.setdefault(key, None)

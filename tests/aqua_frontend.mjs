@@ -49,9 +49,9 @@ for (const lang of ['en', 'zh']) {
         alarms: [{ kind: 'high', acknowledged: true, silenced: true }] };
     vm.runInContext('renderDynamicCards(fixture, {})', context);
     const html = element('dynamic-cards').innerHTML;
-    assert.match(html, /54%/);
+    assert.match(html, /<progress class="feeding-progress feeding-progress--muted" value="54" max="100" aria-label="[^"]*54%">/);
     assert.doesNotMatch(html, /2027-01-01/);
-    assert.doesNotMatch(html, /data version|received at|feeding score|feeding_probe_fault|alarm_high/);
+    assert.doesNotMatch(html, /data version|received at|feeding score|feeding progress|feeding_probe_fault|alarm_high/);
     assert.match(html, lang === 'zh' ? /探头异常/ : /Probe unavailable/);
     assert.match(html, lang === 'zh' ? /已确认/ : /Acknowledged/);
 }
@@ -59,35 +59,70 @@ context.fixture = { fed: 1, fed_time: '07:30' };
 vm.runInContext('renderDynamicCards(fixture, {})', context);
 assert.match(element('dynamic-cards').innerHTML, /已喂食/);
 
-// 正常状态与主节点卡片同一精度、同样简洁：一位小数，无样本年龄，已喂食只显示时刻
+// 正常状态与主节点卡片同一精度、同样简洁：一位小数，无样本年龄，已喂食只显示时刻且无进度条
 const day = offset => {
     const d = new Date(); d.setDate(d.getDate() - offset);
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 };
 context.fixture = { water_temp: 18.9375, water_temp_valid: true, water_temp_age: 1, time_valid: true,
     temperature: 19.86675, humidity: 61.38166, pressure: 969.3318, alarms: [],
-    feeding_state: 'fed', fed: 1, fed_time: `${day(0)} 07:54`, next_prompt_date: 20261027 };
+    feeding_state: 'fed', fed: 1, fed_time: `${day(0)} 07:54`, next_prompt_date: 20261027,
+    feeding_mode: 'temperature_accumulation', feeding_progress: null, feeding_next: null };
 vm.runInContext('renderDynamicCards(fixture, {})', context);
 {
     const html = element('dynamic-cards').innerHTML;
     for (const v of ['18.9 ℃', '19.9 ℃', '61.4 %', '969.3 hPa']) assert.ok(html.includes(v), v);
-    assert.doesNotMatch(html, /18\.93|61\.38|969\.33|样本年龄|20261027|今日/);
+    assert.doesNotMatch(html, /18\.93|61\.38|969\.33|样本年龄|20261027|今日|今天|<progress|feeding progress/);
     assert.match(html, />已喂食</);
-    assert.match(html, /今天 07:54/);
+    assert.match(html, /<div class="card-subtitle">07:54<\/div>/);
 }
 
-// 积温模式：隔天还没到阈值——主值"暂不用喂"，副标题是距上次多久 + 百分比进度
+// 积温模式：未到提醒时极简显示——主值"暂不用喂"，副行仅极简预计时间，底部 3px 细进度条无赘词
 context.fixture = { feeding_state: 'waiting', fed: 0, fed_time: `${day(3)} 08:10`,
-    feeding_score: 60, feeding_threshold: 120 };
+    feeding_mode: 'temperature_accumulation', feeding_score: 60, feeding_threshold: 120,
+    feeding_progress: 50, feeding_next: { days: 1, date: '2026-12-19', time: '07:00', estimated: true } };
 vm.runInContext('renderDynamicCards(fixture, {})', context);
 {
     const html = element('dynamic-cards').innerHTML;
-    assert.match(html, /暂不用喂/);
-    assert.match(html, /上次 3 天前 · 进度 50%/);
+    assert.match(html, />暂不用喂</);
+    assert.match(html, /<div class="card-subtitle">~明天<\/div>/);
+    assert.match(html, /<progress class="feeding-progress" value="50" max="100" aria-label="进度 50%"><\/progress>/);
+    assert.doesNotMatch(html, /上次|feeding progress|feeding mode/);
 }
-context.fixture = { feeding_state: 'due', fed: 0, fed_time: `${day(1)} 08:10` };
+// 满格待次日评估时去掉估算波浪号；固定间隔每日模式不画进度条、直接显示时刻
+context.fixture = { feeding_state: 'waiting', fed: 0, feeding_mode: 'temperature_accumulation',
+    feeding_progress: 100, feeding_next: { days: 1, date: '2026-12-19', time: '07:00', estimated: false } };
 vm.runInContext('renderDynamicCards(fixture, {})', context);
-assert.match(element('dynamic-cards').innerHTML, /该喂食了[\s\S]*上次 昨天 08:10/);
+assert.match(element('dynamic-cards').innerHTML, /<div class="card-subtitle">明天<\/div>/);
+
+context.fixture = { feeding_state: 'waiting', fed: 0, feeding_mode: 'temperature_accumulation',
+    feeding_progress: 25, feeding_next: { days: 3, date: '2026-12-21', time: '07:00', estimated: true } };
+vm.runInContext('renderDynamicCards(fixture, {})', context);
+assert.match(element('dynamic-cards').innerHTML, /<div class="card-subtitle">~3 天后<\/div>/);
+
+vm.runInContext("setLang('en')", context);
+vm.runInContext('renderDynamicCards(fixture, {})', context);
+assert.match(element('dynamic-cards').innerHTML, /<div class="card-subtitle">~in 3d<\/div>/);
+vm.runInContext("setLang('zh')", context);
+
+context.fixture = { feeding_state: 'waiting', fed: 0, feeding_mode: 'daily', feeding_score: 80,
+    feeding_progress: null, feeding_next: { days: 0, date: '2026-12-18', time: '07:00', estimated: false } };
+vm.runInContext('renderDynamicCards(fixture, {})', context);
+{
+    const html = element('dynamic-cards').innerHTML;
+    assert.match(html, /<div class="card-subtitle">07:00<\/div>/);
+    assert.doesNotMatch(html, /<progress/);
+}
+
+context.fixture = { feeding_state: 'due', fed: 0, fed_time: `${day(1)} 08:10`,
+    feeding_mode: 'temperature_accumulation', feeding_progress: 100 };
+vm.runInContext('renderDynamicCards(fixture, {})', context);
+{
+    const html = element('dynamic-cards').innerHTML;
+    assert.match(html, /该喂食了[\s\S]*<div class="card-subtitle">昨天<\/div>/);
+    assert.match(html, /<progress class="feeding-progress feeding-progress--due" value="100" max="100"/);
+    assert.doesNotMatch(html, /上次/);
+}
 // 节点设置按 schema 元数据分组：每组一张卡片、同 row 排一行、条件项带 show_if、高级项折叠
 {
     const acc = { feeding_mode: 'temperature_accumulation' };
@@ -282,8 +317,8 @@ assert.match(element('dynamic-cards').innerHTML, /该喂食了[\s\S]*上次 昨�
     // 4. 多顿模式卡片副标题 + 不应把 meals_* 渲染成额外指标卡片 + 条件预设排在提醒模式下方
     context.fixture = { feeding_state: 'waiting', fed: 1, meals_fed: 1, meals_skipped: 0, meals_target: 3, next_meal_time: '14:00' };
     vm.runInContext('renderDynamicCards(fixture, {})', context);
-    assert.match(element('dynamic-cards').innerHTML, /已喂 1\/3 顿 · 下顿 14:00/);
-    assert.doesNotMatch(element('dynamic-cards').innerHTML, /meals fed|meals skipped|meals target/);
+    assert.match(element('dynamic-cards').innerHTML, /<div class="card-subtitle">1\/3 · 14:00<\/div>/);
+    assert.doesNotMatch(element('dynamic-cards').innerHTML, /meals fed|meals skipped|meals target|<progress/);
 
     const condPresets = {
         koi: { group: 'feeding', show_if: { feeding_mode: 'temperature_accumulation' }, values: { feeding_mode: 'temperature_accumulation' } },

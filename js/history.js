@@ -207,7 +207,7 @@ export async function renderHistoryUI(data, type, animate = false) {
     // 直接画出来会把原本的曲线压成直线；放进图例让用户按需点开，
     // 数据可达，默认视图又不被破坏。
     for (const key of extraKeys) {
-        if (key === 'water_temp' || key === 'fed' || key === 'fed_time' || key === 'skipped') continue;
+        if (key === 'water_temp' || key === 'fed' || key === 'fed_time' || key === 'skipped' || key === 'feeding_score') continue;
         const unit = metricUnit(key);
         datasets.push({
             label: metricLabel(key) + (unit ? ` (${unit})` : ''),

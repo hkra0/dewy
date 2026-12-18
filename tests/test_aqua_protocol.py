@@ -66,6 +66,23 @@ class AquaProtocolTest(unittest.TestCase):
         update_node_snapshot("tank", {"data_version": 2, "feeding_state": "waiting", "fed": 0})
         self.assertEqual(aggregator.get_window_summary("tank")["skipped"], 0)
 
+    def test_v2_preserves_feeding_score_when_omitted_from_metrics_list(self):
+        state.hardware_manager.mqtt_nodes["tank"]["metrics"] = ["water_temp", "fed"]
+        update_node_snapshot(
+            "tank",
+            {"data_version": 2, "water_temp": 18.0, "water_temp_valid": True,
+             "feeding_state": "waiting", "fed": 0, "feeding_score": 48.5},
+            100,
+        )
+        self.assertEqual(state.mqtt_latest_data["tank"]["data"]["feeding_score"], 48.5)
+        update_node_snapshot(
+            "tank",
+            {"data_version": 2, "water_temp": 18.0, "water_temp_valid": True,
+             "feeding_state": "waiting", "fed": 0},
+            105,
+        )
+        self.assertIsNone(state.mqtt_latest_data["tank"]["data"]["feeding_score"])
+
     def test_unknown_protocol_does_not_refresh_old_snapshot(self):
         update_node_snapshot("tank", {"data_version": 3, "water_temp": 25}, 100)
         self.assertTrue(node_snapshot(state.mqtt_latest_data["tank"], 100)["stale"])

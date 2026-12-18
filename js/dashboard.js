@@ -24,8 +24,7 @@ function formatVal(v, unit) {
 // 不必显示"样本年龄"——正常时它总是一两秒，只是噪音。
 const WATER_SAMPLE_FRESH_S = 15;
 
-/** fed_time（"YYYY-MM-DD HH:MM"，节点本地时间）→ "今天 07:54" / "昨天 07:54" / "3 天前"。
- *  积温模式下两次喂食可能隔好几天，"隔了多久"比具体日期更有用。 */
+/** fed_time（"YYYY-MM-DD HH:MM"，节点本地时间）→ 极简相对时间："07:54" / "昨天" / "3 天前"。 */
 function fedWhen(text) {
     const m = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}:\d{2})/.exec(text || '');
     if (!m) return text || '';
@@ -35,6 +34,18 @@ function fedWhen(text) {
     if (days <= 0) return t('fed_when_today', { time: m[4] });
     if (days === 1) return t('fed_when_yesterday', { time: m[4] });
     return t('fed_when_days', { days });
+}
+
+/** 服务端派生的下次提醒时间 → 极简短词："07:00" / "~明天" / "~后天" / "~3 天后"。 */
+function formatNextFeeding(next) {
+    if (!next || typeof next !== 'object') return '';
+    const days = Number(next.days);
+    if (!Number.isFinite(days) || days < 0) return '';
+    const prefix = next.estimated ? '~' : '';
+    if (days === 0) return next.time ? `${prefix}${next.time}` : '';
+    if (days === 1) return `${prefix}${t('feeding_next_tomorrow')}`;
+    if (days === 2) return `${prefix}${t('feeding_next_day_after')}`;
+    return `${prefix}${t('feeding_next_days', { days })}`;
 }
 
 // 手动切灯后的乐观状态。存在的理由只有一个：切灯指令走 MQTT，
@@ -161,11 +172,8 @@ export function renderDynamicCards(nodeData, globalData) {
     }
 
     // 7. 喂食状态
-    // 喂食卡片同时服务每日模式与积温模式，所以主值只回答"现在要不要喂"
-    // （已喂食 / 该喂食了 / 暂不用喂 / 暂停原因），不再带"今日"——积温模式
-    // 下一次喂食可能隔好几天。副标题一行：上次喂食距今多久；积温模式且还没
-    // 喂的时候再加百分比进度（feeding_score 只在积温模式下上报，阈值由服务端
-    // 从节点设置附上，缺省按固件默认 100）。
+    // 卡片保持极简：主值回答"现在要不要喂"，副行只留最关键的一个短值（不带"进度/上次/预计"
+    // 等赘词），积温/多日间隔进度通过卡片贴底 3px 原生 <progress> 条静默呈现。
     if (nodeData.feeding_state) {
         const status = nodeData.stale ? 'stale' : nodeData.feeding_state;
         const parts = [];
@@ -174,22 +182,39 @@ export function renderDynamicCards(nodeData, globalData) {
         const mealsDone = mealsFed + (nodeData.meals_skipped || 0);
         if (mealsTarget > 1) {
             if (status === 'due') {
-                parts.push(t('feeding_meal_due', { n: Math.min(mealsTarget, mealsDone + 1), total: mealsTarget }));
+                parts.push(`${Math.min(mealsTarget, mealsDone + 1)}/${mealsTarget}`);
             } else if (status === 'waiting') {
-                if (mealsDone > 0) parts.push(t('feeding_meal_progress', { fed: mealsFed, total: mealsTarget }));
-                if (nodeData.next_meal_time) parts.push(t('feeding_next_meal', { time: nodeData.next_meal_time }));
-            } else if (status === 'fed' || status === 'skipped') {
-                parts.push(t('feeding_meal_progress', { fed: mealsFed, total: mealsTarget }));
+                if (mealsDone > 0) parts.push(`${mealsFed}/${mealsTarget}`);
+                if (nodeData.next_meal_time) parts.push(nodeData.next_meal_time);
+            } else if (status === 'fed') {
+                parts.push(`${mealsFed}/${mealsTarget}`);
+                if (nodeData.fed_time) parts.push(fedWhen(nodeData.fed_time));
+            } else if (status === 'skipped') {
+                parts.push(`${mealsFed}/${mealsTarget}`);
+            }
+        } else if (status === 'fed' || status === 'due') {
+            if (nodeData.fed_time) parts.push(fedWhen(nodeData.fed_time));
+        } else if (status === 'waiting' || status === 'skipped') {
+            const nextText = formatNextFeeding(nodeData.feeding_next);
+            if (nextText) parts.push(nextText);
+        }
+
+        let progress = null;
+        if (mealsTarget <= 1 && status !== 'fed' && status !== 'stale') {
+            if (Number.isFinite(nodeData.feeding_progress)) {
+                progress = Math.max(0, Math.min(100, Math.round(nodeData.feeding_progress)));
+            } else if (nodeData.feeding_mode !== 'daily' && Number.isFinite(nodeData.feeding_score)) {
+                const threshold = nodeData.feeding_threshold > 0 ? nodeData.feeding_threshold : 100;
+                progress = Math.max(0, Math.min(100, Math.round(nodeData.feeding_score / threshold * 100)));
             }
         }
-        if (nodeData.fed_time && (mealsTarget <= 1 || status === 'fed')) {
-            const when = fedWhen(nodeData.fed_time);
-            parts.push(status === 'fed' ? when : t('last_fed', { when }));
-        }
-        if (mealsTarget <= 1 && status !== 'fed' && status !== 'skipped' && Number.isFinite(nodeData.feeding_score)) {
-            const threshold = nodeData.feeding_threshold > 0 ? nodeData.feeding_threshold : 100;
-            parts.push(t('feeding_progress', { pct: Math.min(100, Math.round(nodeData.feeding_score / threshold * 100)) }));
-        }
+        const progressClass = status === 'due'
+            ? 'feeding-progress feeding-progress--due'
+            : (status === 'waiting' ? 'feeding-progress' : 'feeding-progress feeding-progress--muted');
+        const progressBar = progress !== null
+            ? `<progress class="${progressClass}" value="${progress}" max="100" aria-label="${escapeHtml(t('feeding_progress', { pct: progress }))}"></progress>`
+            : '';
+
         const color = status === 'fed' ? 'var(--accent)' : (status === 'due' ? 'var(--danger)' : 'var(--text-muted)');
         const subtitle = parts.length ? `<div class="card-subtitle">${escapeHtml(parts.join(' · '))}</div>` : '';
         const canControl = !!getWaterKey() && !!caps.feeding;
@@ -202,9 +227,9 @@ export function renderDynamicCards(nodeData, globalData) {
             ? 'feeding_tap_or_skip'
             : (action === 'feed' ? 'feeding_tap_record' : 'feeding_tap_undo');
         const cardAttrs = interactive
-            ? `class="card card-interactive" id="feeding-card" role="button" tabindex="0" title="${escapeHtml(t(hintKey))}" data-feeding-action="${action}" data-feeding-status="${escapeHtml(status)}" data-feeding-can-skip="${canSkip ? '1' : '0'}" onclick="toggleFeeding()"`
-            : `class="card"`;
-        html += `<div ${cardAttrs}><div class="card-title">${escapeHtml(metricLabel('fed'))}</div><div class="card-value" style="color: ${color};">${escapeHtml(t('feeding_' + status))}</div>${subtitle}</div>`;
+            ? `class="card card--feeding card-interactive" id="feeding-card" role="button" tabindex="0" title="${escapeHtml(t(hintKey))}" data-feeding-action="${action}" data-feeding-status="${escapeHtml(status)}" data-feeding-can-skip="${canSkip ? '1' : '0'}" onclick="toggleFeeding()"`
+            : `class="card card--feeding"`;
+        html += `<div ${cardAttrs}><div class="card-title">${escapeHtml(metricLabel('fed'))}</div><div class="card-value" style="color: ${color};">${escapeHtml(t('feeding_' + status))}</div>${subtitle}${progressBar}</div>`;
     } else if (nodeData.fed !== undefined) {
         const isFed = nodeData.fed >= 1;
         const isSkipped = nodeData.skipped >= 1;

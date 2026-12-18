@@ -1,4 +1,5 @@
 """Remote feeding record and undo tests (logic, capabilities, DB cleanup)."""
+from datetime import datetime
 import importlib.util
 import json
 import os
@@ -46,10 +47,11 @@ class FeedingControlTest(unittest.TestCase):
             patch.object(state, "hardware_manager", self.hm),
             patch.object(state, "global_mqtt_client", self.mqtt_client),
             patch.object(state, "mqtt_latest_data", {"aqua": {"data": {}, "updated": False}}),
+            patch.object(state, "node_config_state", {}),
             patch.object(
                 config,
                 "global_config",
-                {"daily_photo": {"enabled": True}, "auto_water": {"actuator_id": "pump"}, "auto_light": {}},
+                {"daily_photo": {"enabled": True}, "auto_water": {"actuator_id": "pump"}, "auto_light": {}, "node_settings": {}},
             ),
         ]
         for p in self.patches:
@@ -190,6 +192,149 @@ class FeedingControlTest(unittest.TestCase):
             feeding.send_feeding_action("aqua", "undo", wait_timeout=0)
         with self.assertRaises(RuntimeError):
             feeding.send_feeding_action("aqua", "skip", wait_timeout=0)
+
+    def test_enrich_temperature_accumulation_progress_and_eta(self):
+        state.node_config_state["aqua"] = {
+            "feeding_mode": "temperature_accumulation",
+            "feed_start_hour": 7,
+            "feed_end_hour": 21,
+            "feed_min_temp": 10.0,
+            "feed_max_temp": 31.5,
+            "low_alarm_enabled": False,
+            "temp_alarm_low": 18.0,
+            "temp_alarm_high": 32.0,
+            "feed_rate_1": 0.9,
+            "feed_rate_2": 1.5,
+            "feed_rate_3": 2.3,
+            "feed_rate_4": 5.0,
+            "feed_threshold": 100.0,
+        }
+
+        # 18C (2.3/h), score=60 at 10:00 -> ready tomorrow 03:23 <= 07:00 -> tomorrow (~)
+        snap = feeding.enrich_feeding_snapshot(
+            "aqua",
+            {"feeding_state": "waiting", "water_temp": 18.0, "water_temp_valid": True, "feeding_score": 60.0},
+            now=datetime(2026, 12, 18, 10, 0),
+        )
+        self.assertEqual(snap["feeding_mode"], "temperature_accumulation")
+        self.assertEqual(snap["feeding_progress"], 60)
+        self.assertEqual(snap["feeding_next"], {"days": 1, "date": "2026-12-19", "time": "07:00", "estimated": True})
+
+        # 13.5C (1.5/h), score=20 at 10:00 -> ready Day+2 15:20 > 07:00 -> snaps to Day+3 07:00
+        snap = feeding.enrich_feeding_snapshot(
+            "aqua",
+            {"feeding_state": "waiting", "water_temp": 13.5, "water_temp_valid": True, "feeding_score": 20.0},
+            now=datetime(2026, 12, 18, 10, 0),
+        )
+        self.assertEqual(snap["feeding_progress"], 20)
+        self.assertEqual(snap["feeding_next"], {"days": 3, "date": "2026-12-21", "time": "07:00", "estimated": True})
+
+        # Already >= threshold after today's start_hour -> exact tomorrow (not estimated)
+        snap = feeding.enrich_feeding_snapshot(
+            "aqua",
+            {"feeding_state": "waiting", "water_temp": 18.0, "water_temp_valid": True, "feeding_score": 104.0},
+            now=datetime(2026, 12, 18, 14, 0),
+        )
+        self.assertEqual(snap["feeding_progress"], 100)
+        self.assertEqual(snap["feeding_next"], {"days": 1, "date": "2026-12-19", "time": "07:00", "estimated": False})
+
+        # Already >= threshold BEFORE today's start_hour -> exact today 07:00
+        snap = feeding.enrich_feeding_snapshot(
+            "aqua",
+            {
+                "feeding_state": "waiting",
+                "water_temp": 18.0,
+                "water_temp_valid": True,
+                "feeding_score": 104.0,
+                "next_prompt_date": 20261218,
+            },
+            now=datetime(2026, 12, 18, 6, 20),
+        )
+        self.assertEqual(snap["feeding_next"], {"days": 0, "date": "2026-12-18", "time": "07:00", "estimated": False})
+
+        # 06:50 with score=95 at 22C (5/h): ready 07:50 > 07:00 -> misses today's check -> tomorrow
+        snap = feeding.enrich_feeding_snapshot(
+            "aqua",
+            {"feeding_state": "waiting", "water_temp": 22.0, "water_temp_valid": True, "feeding_score": 95.0},
+            now=datetime(2026, 12, 18, 6, 50),
+        )
+        self.assertEqual(snap["feeding_next"], {"days": 1, "date": "2026-12-19", "time": "07:00", "estimated": True})
+
+        # 06:50 with score=99.5 at 22C (5/h): ready 06:56 <= 07:00 -> makes today's 07:00 check
+        snap = feeding.enrich_feeding_snapshot(
+            "aqua",
+            {"feeding_state": "waiting", "water_temp": 22.0, "water_temp_valid": True, "feeding_score": 99.5},
+            now=datetime(2026, 12, 18, 6, 50),
+        )
+        self.assertEqual(snap["feeding_next"], {"days": 0, "date": "2026-12-18", "time": "07:00", "estimated": True})
+
+        # Fed today -> keep card clean (no progress bar, no ETA)
+        snap = feeding.enrich_feeding_snapshot(
+            "aqua",
+            {"feeding_state": "fed", "water_temp": 20.0, "water_temp_valid": True, "feeding_score": 15.0},
+            now=datetime(2026, 12, 18, 12, 0),
+        )
+        self.assertIsNone(snap["feeding_progress"])
+        self.assertIsNone(snap["feeding_next"])
+
+        # Cold pause -> keep frozen progress, never fabricate ETA
+        snap = feeding.enrich_feeding_snapshot(
+            "aqua",
+            {"feeding_state": "cold_pause", "water_temp": 8.0, "water_temp_valid": True, "feeding_score": 42.0},
+            now=datetime(2026, 12, 18, 12, 0),
+        )
+        self.assertEqual(snap["feeding_progress"], 42)
+        self.assertIsNone(snap["feeding_next"])
+
+        # Stale / offline -> neither progress nor ETA
+        snap = feeding.enrich_feeding_snapshot(
+            "aqua",
+            {"feeding_state": "waiting", "stale": True, "water_temp": 18.0, "feeding_score": 42.0},
+            now=datetime(2026, 12, 18, 12, 0),
+        )
+        self.assertIsNone(snap["feeding_progress"])
+        self.assertIsNone(snap["feeding_next"])
+
+    def test_enrich_daily_mode_exact_date_and_ignores_firmware_score(self):
+        config.global_config["node_settings"]["aqua"] = {
+            "feeding_mode": "daily",
+            "feed_start_hour": 7,
+            "feed_interval_days": 1,
+        }
+        # Firmware always reports feeding_score; daily 1-day mode must not show a score progress bar
+        snap = feeding.enrich_feeding_snapshot(
+            "aqua",
+            {"feeding_state": "waiting", "feeding_score": 75.0, "next_prompt_date": 20261218},
+            now=datetime(2026, 12, 18, 6, 30),
+        )
+        self.assertEqual(snap["feeding_mode"], "daily")
+        self.assertIsNone(snap["feeding_progress"])
+        self.assertEqual(snap["feeding_next"], {"days": 0, "date": "2026-12-18", "time": "07:00", "estimated": False})
+
+        # Multi-day fixed interval computes exact next day and time-elapsed progress
+        config.global_config["node_settings"]["aqua"]["feed_interval_days"] = 3
+        snap = feeding.enrich_feeding_snapshot(
+            "aqua",
+            {
+                "feeding_state": "waiting",
+                "feeding_score": 99.0,
+                "fed_time": "2026-12-17 07:00",
+                "next_prompt_date": 20261220,
+            },
+            now=datetime(2026, 12, 18, 19, 0),
+        )
+        self.assertEqual(snap["feeding_progress"], 50)
+        self.assertEqual(snap["feeding_next"], {"days": 2, "date": "2026-12-20", "time": "07:00", "estimated": False})
+
+        # Device-reported config takes precedence over desired config.json
+        state.node_config_state["aqua"] = {"feeding_mode": "temperature_accumulation", "feed_threshold": 100.0}
+        snap = feeding.enrich_feeding_snapshot(
+            "aqua",
+            {"feeding_state": "waiting", "feeding_score": 33.0, "water_temp": 18.0, "water_temp_valid": True},
+            now=datetime(2026, 12, 18, 10, 0),
+        )
+        self.assertEqual(snap["feeding_mode"], "temperature_accumulation")
+        self.assertEqual(snap["feeding_progress"], 33)
 
 
 if __name__ == "__main__":
