@@ -431,21 +431,22 @@ def insert_watering(node_id, duration, soil_before, pulse_count=1, soil_after=No
     )
 
 
-def query_watering_overshoot_samples(
-    node_id, days=30, limit=5,
+def query_watering_response_samples(
+    node_id, days=60, limit=12,
     settle_start_min=120, settle_end_min=180,
     min_rise=3.0, min_settle_samples=2,
 ):
-    """取近期有效自动浇水的 (soil_after, 稳态湿度中位数) 样本，供离线过冲补偿使用。
+    """取近期有效自动浇水的"泵了多久 → 瞬时读数 → 稳态湿度"样本，供浇水响应模型学习。
 
     过滤条件：
       1. 仅自动脉冲浇水（soil_before / soil_after 非空且 pulse_count >= 1）；
-      2. 有效进水（soil_after - soil_before >= min_rise），剔除水箱空转或管路进气；
+      2. 有效进水：以**稳态**上升 >= min_rise 判定，剔除水瓶空转。不能用瞬时上升判定——
+         探头离出水口远时停泵那一刻读数几乎不动，那样会把这类安装的样本全部丢光；
       3. 浇后 settle_end_min 分钟内没有紧接着发生下一次浇水，避免手动补水污染稳态窗；
       4. 稳态窗 [settle_start_min, settle_end_min] 内至少有 min_settle_samples 条
          正常归档样本（自然剔除刚浇完尚未稳定或树莓派离线期间的记录）。
 
-    返回 [(soil_after, settled_median), ...]（按时间倒序，最多 limit 条）。
+    返回 [{"seconds", "before", "after", "settled", "age_days"}, ...]（按时间倒序，最多 limit 条）。
     """
     days = max(1, int(days))
     limit = max(1, int(limit))
@@ -456,14 +457,15 @@ def query_watering_overshoot_samples(
     results = []
     with get_conn() as conn:
         candidates = conn.execute('''
-            SELECT w.id, w.timestamp, w.soil_after
+            SELECT w.timestamp, w.duration, w.soil_before, w.soil_after,
+                   julianday('now') - julianday(w.timestamp)
             FROM watering_log w
             WHERE w.node_id = ?
               AND w.timestamp >= datetime('now', ?)
+              AND w.duration > 0
               AND w.soil_before IS NOT NULL
               AND w.soil_after IS NOT NULL
               AND COALESCE(w.pulse_count, 1) >= 1
-              AND (w.soil_after - w.soil_before) >= ?
               AND NOT EXISTS (
                   SELECT 1 FROM watering_log w2
                   WHERE w2.node_id = w.node_id
@@ -474,13 +476,12 @@ def query_watering_overshoot_samples(
             ORDER BY w.timestamp DESC
             LIMIT ?
         ''', (
-            node_id, f"-{days} days", float(min_rise),
-            f"+{settle_end_min} minutes", limit * 4,
+            node_id, f"-{days} days", f"+{settle_end_min} minutes", limit * 4,
         )).fetchall()
 
         start_mod = f"+{settle_start_min} minutes"
         end_mod = f"+{settle_end_min} minutes"
-        for _, ts, soil_after in candidates:
+        for ts, seconds, before, after, age_days in candidates:
             rows = conn.execute('''
                 SELECT soil_moisture
                 FROM node_data
@@ -496,10 +497,42 @@ def query_watering_overshoot_samples(
             vals = [r[0] for r in rows]
             mid = len(vals) // 2
             settled = vals[mid] if len(vals) % 2 == 1 else (vals[mid - 1] + vals[mid]) / 2.0
-            results.append((float(soil_after), round(float(settled), 2)))
+            if settled - before < min_rise:
+                continue
+            results.append({
+                "seconds": float(seconds), "before": float(before), "after": float(after),
+                "settled": round(float(settled), 2), "age_days": max(0.0, float(age_days)),
+            })
             if len(results) >= limit:
                 break
     return results
+
+
+def query_recent_auto_waterings(node_id, limit=10):
+    """最近几次自动浇水会话（倒序），供水泵空转判定。
+
+    手动浇水没有 soil_after，不在其列。epoch 为 UTC 秒。
+    """
+    rows = query('''
+        SELECT timestamp, CAST(strftime('%s', timestamp) AS INTEGER),
+               (julianday('now') - julianday(timestamp)) * 24.0, soil_before, soil_after
+        FROM watering_log
+        WHERE node_id=? AND soil_before IS NOT NULL AND soil_after IS NOT NULL
+          AND COALESCE(pulse_count, 1) >= 1
+        ORDER BY id DESC LIMIT ?
+    ''', (node_id, int(limit)))
+    return [{"timestamp": ts, "epoch": epoch, "age_hours": age, "before": before, "after": after}
+            for ts, epoch, age, before, after in rows]
+
+
+def query_peak_soil(node_id, since, until=None):
+    """[since, until) 之间归档过的最高土壤湿度；没有样本返回 None。时间为 UTC 字符串。"""
+    rows = query('''
+        SELECT MAX(soil_moisture) FROM node_data
+        WHERE node_id=? AND (is_anomaly = 0 OR is_anomaly IS NULL)
+          AND timestamp >= ? AND timestamp < COALESCE(?, '9999-12-31')
+    ''', (node_id, since, until))
+    return rows[0][0] if rows else None
 
 
 # ==================== watering_safety（水泵安全联锁） ====================

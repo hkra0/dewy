@@ -33,8 +33,8 @@ def _allow_drier_update(node_id, calib_cfg):
 
     返回 (allow: bool, skip_reason: str | None)。
     """
-    aw = config.global_config.get("auto_water")
-    if not isinstance(aw, dict) or aw.get("node_id", "main") != node_id:
+    aw = config.global_config.get("auto_water", {}).get(node_id)
+    if not isinstance(aw, dict):
         return True, None
     if not aw.get("enabled", True):
         return False, "自动浇水已关闭，不假设窗口期内曾浇透"

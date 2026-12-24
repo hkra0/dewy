@@ -31,6 +31,11 @@ async function pollNodeConfigStatus(generation, attempts = 0) {
     } catch (error) { console.error(error); }
 }
 
+/** 当前设备的自动浇水配置段。每个有水泵的节点各有一段（auto_water.<node>）。 */
+function currentWaterConfig() {
+    return (loadedConfig.auto_water || {})[state.currentDevice] || {};
+}
+
 function renderWateringSafety(status = {}) {
     wateringSafety = status;
     const manual = status.manual_stop === true;
@@ -40,7 +45,7 @@ function renderWateringSafety(status = {}) {
     const banner = document.getElementById('pump-safety-banner');
     const bannerText = document.getElementById('pump-safety-banner-text');
     const bannerAction = document.getElementById('pump-safety-banner-action');
-    const needed = loadedConfig.auto_water?.sensor_recovery_samples ?? 3;
+    const needed = currentWaterConfig().sensor_recovery_samples ?? 3;
 
     if (btn) {
         btn.classList.toggle('is-active', manual);
@@ -92,7 +97,7 @@ export async function togglePumpEmergencyStop() {
     try {
         const res = await apiWaterPost('/api/water/emergency-stop', {
             active,
-            node_id: loadedConfig.auto_water?.node_id || 'main',
+            node_id: state.currentDevice,
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
@@ -348,16 +353,19 @@ export async function fetchConfig() {
         if (data.error) { showToast(t('fail_load_cfg'), 'error'); return; }
 
         loadedConfig = data;
-        document.getElementById('cfg-water-enabled').checked = data.auto_water.enabled;
-        document.getElementById('cfg-water-threshold').value = data.auto_water.threshold;
-        document.getElementById('cfg-water-target').value = data.auto_water.target_moisture ?? 85;
-        document.getElementById('cfg-water-duration').value = data.auto_water.duration;
-        document.getElementById('cfg-water-pulse-interval').value = data.auto_water.pulse_interval ?? 60;
-        document.getElementById('cfg-water-max-pulses').value = data.auto_water.max_pulses ?? 10;
-        document.getElementById('cfg-water-min-interval').value = data.auto_water.min_interval_hours ?? 12;
-        document.getElementById('cfg-water-start-hour').value = data.auto_water.start_hour ?? 6;
-        document.getElementById('cfg-water-end-hour').value = data.auto_water.end_hour ?? 20;
-        renderWateringSafety(data.watering_safety || {});
+        // 自动浇水与补光灯一样按节点分段，表单只展示当前设备那一段；
+        // 当前设备没有水泵时整张卡片是隐藏的，保存时也不会写这一段。
+        const water = currentWaterConfig();
+        document.getElementById('cfg-water-enabled').checked = water.enabled === true;
+        document.getElementById('cfg-water-threshold').value = water.threshold ?? 65;
+        document.getElementById('cfg-water-target').value = water.target_moisture ?? 85;
+        document.getElementById('cfg-water-duration').value = water.duration ?? 0.5;
+        document.getElementById('cfg-water-pulse-interval').value = water.pulse_interval ?? 60;
+        document.getElementById('cfg-water-max-pulses').value = water.max_pulses ?? 10;
+        document.getElementById('cfg-water-min-interval').value = water.min_interval_hours ?? 12;
+        document.getElementById('cfg-water-start-hour').value = water.start_hour ?? 6;
+        document.getElementById('cfg-water-end-hour').value = water.end_hour ?? 20;
+        renderWateringSafety((data.watering_safety || {})[state.currentDevice] || {});
         
         initDualSlider();
         // 补光灯按节点分段（auto_light.<node>），表单只展示当前设备那一段。
@@ -685,9 +693,11 @@ export async function saveConfig() {
 
     const rawThresh = parseFloat(document.getElementById('cfg-water-threshold').value);
     const rawTarget = parseFloat(document.getElementById('cfg-water-target').value);
-    const cfg = {
-        auto_water: {
-            ...(loadedConfig.auto_water || {}),
+    // 同样只改当前设备那一段，其它植物的浇水设置原样回传
+    const waters = { ...(loadedConfig.auto_water || {}) };
+    if (waters[dev]) {
+        waters[dev] = {
+            ...waters[dev],
             enabled: document.getElementById('cfg-water-enabled').checked,
             threshold: Math.min(100, Math.max(0, Number.isFinite(rawThresh) ? rawThresh : 65.0)),
             target_moisture: Math.min(100, Math.max(0, Number.isFinite(rawTarget) ? rawTarget : 85.0)),
@@ -697,7 +707,11 @@ export async function saveConfig() {
             min_interval_hours: Math.min(72, Math.max(1, parseInt(document.getElementById('cfg-water-min-interval').value) || 12)),
             start_hour: Math.min(23, Math.max(0, parseInt(document.getElementById('cfg-water-start-hour').value) || 6)),
             end_hour: Math.min(23, Math.max(0, parseInt(document.getElementById('cfg-water-end-hour').value) || 20))
-        },
+        };
+    }
+
+    const cfg = {
+        auto_water: waters,
         auto_light: lights,
         camera: {
             ...(loadedConfig.camera || {}),

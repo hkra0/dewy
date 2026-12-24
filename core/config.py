@@ -8,29 +8,15 @@ import core.state as state
 logger = logging.getLogger(__name__)
 
 DEFAULT_CONFIG = {
-    "auto_water": {
-        "enabled": True, "duration": 0.5, "threshold": 65.0,
-        "target_moisture": 85.0, "pulse_interval": 60, "max_pulses": 10,
-        "min_interval_hours": 12, "start_hour": 6, "end_hour": 20,
-        "node_id": "main", "actuator_id": "pump",
-        # 传感器疑似离土联锁：当前值接近空气读数，且相对上一条归档骤降，
-        # 才会锁泵。恢复必须先出现明显回升，再连续多轮稳定高于恢复线。
-        "sensor_air_threshold": 15.0,
-        "sensor_drop_threshold": 40.0,
-        "sensor_recovery_threshold": 30.0,
-        "sensor_recovery_rise": 15.0,
-        "sensor_recovery_samples": 3,
-        # 离线浇水过冲补偿：根据近期有效自动浇水在 2–3 小时渗透均衡后的回落量，
-        # 自动偏置脉冲停泵线，使稳态湿度贴近用户设定的 target_moisture。
-        "overshoot_compensation": True,
-        "overshoot_max": 15.0,
-    },
+    # 自动浇水按节点分段：{node_id: {...WATER_DEFAULTS}}。每盆植物的触发线、
+    # 目标线与泵速都不同。具体分段由 merge_defaults 按"哪些节点挂了水泵"补齐。
+    "auto_water": {},
     # 补光灯按节点分段：{node_id: {...LIGHT_DEFAULTS}}。每株植物（每个鱼缸）
     # 的光照时段各不相同，一份全局时段管不了两盏灯。具体分段由 merge_defaults
     # 按"哪些节点挂了灯"补齐，这里只给空表。
     "auto_light": {},
     # 拍照的通用设置。补光放这里而不是 daily_photo 里：实时预览、高清抓拍、
-    # 每日照片走的是同一个 fill_light_for_capture()，它对三条路径一起生效，
+    # 每日照片走的是同一个 capture_photo()，它对所有拍摄路径一起生效，
     # 挂在 daily_photo 下会让人以为只管定时那一张。
     "camera": {"fill_light": True},
     "daily_photo": {"enabled": True, "hour": 12, "disk_limit_free_gb": 20},
@@ -45,12 +31,62 @@ DEFAULT_CONFIG = {
     # 远程 ESP32 节点设置（按 node_id 分组，值由 settings_schema.default 补齐）
     "node_settings": {},
 }
+# 单个节点的自动浇水配置。actuator_id 是该节点上水泵的执行器 id。
+WATER_DEFAULTS = {
+    "enabled": True, "duration": 0.5, "threshold": 65.0,
+    "target_moisture": 85.0, "pulse_interval": 60, "max_pulses": 10,
+    "min_interval_hours": 12, "start_hour": 6, "end_hour": 20,
+    "actuator_id": "pump",
+    # 传感器疑似离土联锁：当前值接近空气读数，且相对上一条归档骤降，
+    # 才会锁泵。恢复必须先出现明显回升，再连续多轮稳定高于恢复线。
+    "sensor_air_threshold": 15.0,
+    "sensor_drop_threshold": 40.0,
+    "sensor_recovery_threshold": 30.0,
+    "sensor_recovery_rise": 15.0,
+    "sensor_recovery_samples": 3,
+    # 由历史浇水自动学习"现在停泵，2–3 小时后会稳定在多少"，按预测值而不是
+    # 瞬时读数判断是否达到 target_moisture（见 core/logic/watering_model.py）。
+    "overshoot_compensation": True,
+}
 # 单个节点的补光灯配置。actuator_id 是该节点上灯的执行器 id。
 LIGHT_DEFAULTS = {
     "enabled": True, "mode": "fixed", "on_time": "07:30", "off_time": "21:30",
     "sun_on_offset": 0, "sun_off_offset": 0, "lat": "", "lng": "",
     "actuator_id": "light",
 }
+
+
+def _merge_water_defaults(cfg):
+    """把 auto_water 整理成 {node_id: 完整配置}，规则与 _merge_light_defaults 一致。
+
+    旧版本只支持一个节点，是扁平结构（{"enabled":…, "node_id": "main", …}），
+    读到时原样挪进它的 node_id 名下，用户调好的阈值不丢。
+    """
+    waters = cfg.get("auto_water")
+    if not isinstance(waters, dict):
+        waters = {}
+    # 只挪非 dict 的键：旧前端会把扁平字段铺在新的节点表上一起提交
+    flat = {k: waters.pop(k) for k in list(waters) if not isinstance(waters[k], dict)}
+    flat.pop("overshoot_max", None)     # 旧的固定回落补偿上限，已由响应模型取代
+    if "hour" in flat:
+        hour = flat.pop("hour")
+        flat.setdefault("start_hour", hour)
+    if flat:
+        waters.setdefault(flat.pop("node_id", "main"), {}).update(flat)
+
+    hm = getattr(state, "hardware_manager", None)
+    actuators = getattr(hm, "actuators", None)
+    if isinstance(actuators, dict):
+        for node_id, acts in actuators.items():
+            if WATER_DEFAULTS["actuator_id"] in acts:
+                # 新接的水泵默认不自动浇：通用阈值不一定适合那株植物，
+                # 必须由人在设置页确认过再打开。main 沿用一直以来的默认开启。
+                waters.setdefault(node_id, {} if node_id == "main" else {"enabled": False})
+
+    for node_cfg in waters.values():
+        for k, v in WATER_DEFAULTS.items():
+            node_cfg.setdefault(k, v)
+    cfg["auto_water"] = waters
 
 
 def _merge_light_defaults(cfg):
@@ -97,14 +133,6 @@ def merge_defaults(cfg):
     不补的话一次保存就能让 global_config 少掉整个 daily_photo 段，
     后台循环下一轮直接 KeyError——而且要重启才能恢复。
     """
-    # ---- 自动浇水字段迁移 ----
-    if "auto_water" in cfg:
-        aw = cfg["auto_water"]
-        if "hour" in aw:
-            if "start_hour" not in aw:
-                aw["start_hour"] = aw["hour"]
-            del aw["hour"]
-
     for k, v in DEFAULT_CONFIG.items():
         if k not in cfg:
             cfg[k] = copy.deepcopy(v)
@@ -112,6 +140,7 @@ def merge_defaults(cfg):
             for subk, subv in v.items():
                 if subk not in cfg[k]: cfg[k][subk] = subv
 
+    _merge_water_defaults(cfg)
     _merge_light_defaults(cfg)
 
     # ---- 远程节点设置默认值填充 ----

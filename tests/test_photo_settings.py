@@ -4,14 +4,20 @@
 所以用本包 __init__ 装好的桩把它们钉在单元测试里。
 """
 
+import contextlib
 import importlib.util
+import os
 import pathlib
+import tempfile
+import threading
+import time
 import unittest
 from datetime import datetime
 from unittest.mock import MagicMock, patch
 
 import core.config as config   # 桩
 import core.state as state     # 桩
+from core.logic import camera as camera_logic
 from core.logic import capabilities, light, photo
 
 # merge_defaults 测的正是 core/config.py 本身，桩上没有实现。绕开 sys.modules
@@ -38,87 +44,236 @@ def photo_config(camera=None, **overrides):
     return cfg
 
 
-class FillLightForCaptureTest(unittest.TestCase):
-    """core.logic.light.fill_light_for_capture —— 拍照前的临时补光。"""
+class FakePlug:
+    """会回报状态的补光插座：收到指令后像真插座那样经 MQTT 回报开关态。"""
+
+    def __init__(self, node_id="main", acks=True):
+        self.node_id, self.acks, self.lit, self.log = node_id, acks, False, []
+
+    def trigger(self, node_id, actuator_id, **kwargs):
+        self.log.append((node_id, actuator_id,
+                         "pulse" if "duration" in kwargs else ("on" if kwargs["state"] else "off")))
+        self.lit = kwargs.get("state", True)
+        if self.acks:
+            light.record_light_feedback(node_id, "ON" if self.lit else "OFF")
+        return True
+
+    @property
+    def actions(self):
+        return [entry[2] for entry in self.log]
+
+
+class FillLightDuringCaptureTest(unittest.TestCase):
+    """core.logic.light.fill_light_during_capture —— 拍照期间的临时补光。"""
 
     def setUp(self):
         config.global_config = photo_config()
 
+        self.plug = FakePlug()
         self.hm = MagicMock()
         self.hm.camera_node_id.return_value = "main"
+        self.hm.trigger_actuator.side_effect = self.plug.trigger
         state.hardware_manager = self.hm
         state.global_mqtt_client = MagicMock()
-        state.lights = {"main": {"status": "OFF", "manual_override": False,
-                                 "manual_override_until": None, "ignore_feedback_until": 0}}
+        state.lights = {}
+        light.light_state("main").update(status="OFF", last_feedback_at=1.0)
 
-        # 真的 sleep 0.6 秒只会拖慢测试，补光时序不是这里要验证的东西
-        patcher = patch.object(light.time, "sleep")
-        self.addCleanup(patcher.stop)
-        patcher.start()
+        # 等待时长不是这里要验证的东西，别让测试真的干等
+        self.sleep = patch.object(light.time, "sleep").start()
+        patch.object(light, "FILL_LIGHT_ACK_TIMEOUT_SEC", 0.01).start()
+        self.addCleanup(patch.stopall)
 
     def tearDown(self):
         config.global_config = {}
 
-    def test_lights_up_by_default(self):
-        self.assertTrue(light.fill_light_for_capture(4))
-        self.hm.trigger_actuator.assert_called_once()
-        self.assertEqual(self.hm.trigger_actuator.call_args.kwargs["duration"], 4)
+    def shoot(self):
+        """进出一次补光，返回 (上下文给出的值, 曝光那一刻灯是否亮着)。"""
+        with light.fill_light_during_capture() as lit:
+            return lit, self.plug.lit
+
+    def test_light_stays_on_until_the_capture_is_done(self):
+        self.assertEqual(self.shoot(), (True, True))
+        self.assertEqual(self.plug.actions, ["pulse", "off"])
+        self.assertFalse(self.plug.lit)
+
+    def test_failsafe_outlasts_ack_wait_and_camera_timeout(self):
+        # 插座自己的计时只是兜底，必须比最慢的一次拍摄还长，否则又回到"灯先灭"；
+        # 同时不能超过插座固件的 30 秒上限，超了会被悄悄截短。
+        from hardware.drivers.rpicam import Driver
+        worst = 2.0 * light.FILL_LIGHT_ATTEMPTS + light.FILL_LIGHT_SETTLE_SEC + Driver().timeout
+        self.shoot()
+        sent = self.hm.trigger_actuator.call_args_list[0].kwargs["duration"]
+        self.assertGreater(sent, worst)
+        self.assertLessEqual(sent, 30)
+        self.assertIsInstance(sent, int)    # 固件按整数解析 c1=<秒>
+
+    def test_waits_for_a_late_ack(self):
+        # 弱 WiFi：指令发出一会儿之后灯才真的亮。没等到就开拍正是要修的毛病
+        self.plug.acks = False
+        patch.object(light, "FILL_LIGHT_ACK_TIMEOUT_SEC", 5.0).start()
+        timer = threading.Timer(0.05, light.record_light_feedback, args=("main", "ON"))
+        with patch.object(self.plug, "trigger", side_effect=self.plug.trigger):
+            timer.start()
+            started = time.monotonic()
+            self.shoot()
+        self.assertGreaterEqual(time.monotonic() - started, 0.04)
+        self.assertEqual(self.plug.actions, ["pulse", "off"])
+
+    def test_missing_ack_resends_once_and_still_captures(self):
+        self.plug.acks = False
+        self.assertEqual(self.shoot(), (True, True))
+        self.assertEqual(self.plug.actions, ["pulse", "pulse", "off"])
+
+    def test_stale_on_report_does_not_count_as_an_ack(self):
+        self.plug.acks = False
+        light._note_reported(light.light_state("main"), "ON", 1.0)
+        self.shoot()
+        self.assertEqual(self.plug.actions.count("pulse"), 2)
+
+    def test_offline_plug_is_not_waited_for(self):
+        self.plug.acks = False
+        light.light_state("main")["lwt_online"] = False
+        self.shoot()
+        self.assertEqual(self.plug.actions, ["pulse", "off"])
+        self.sleep.assert_not_called()
+
+    def test_relay_without_feedback_gets_a_fixed_wait(self):
+        self.plug.acks = False
+        light.light_state("main")["last_feedback_at"] = None
+        self.shoot()
+        self.sleep.assert_called_once_with(light.FILL_LIGHT_BLIND_WAIT_SEC)
+
+    def test_light_is_turned_off_even_if_the_camera_fails(self):
+        with self.assertRaises(RuntimeError):
+            with light.fill_light_during_capture():
+                raise RuntimeError("camera died")
+        self.assertEqual(self.plug.actions, ["pulse", "off"])
+
+    def test_schedule_turning_on_mid_capture_keeps_the_light(self):
+        with light.fill_light_during_capture():
+            light.light_state("main")["status"] = "ON"      # 定时器到点开灯
+        self.assertEqual(self.plug.actions, ["pulse"])
+
+    def test_unknown_state_is_left_for_the_plug_to_restore(self):
+        # 服务刚启动、还不知道灯原本亮没亮：擅自关掉可能关掉一盏本来开着的灯
+        light.light_state("main")["status"] = "--"
+        self.shoot()
+        self.assertEqual(self.plug.actions, ["pulse"])
 
     def test_setting_off_skips_the_light(self):
         config.global_config = photo_config(camera={"fill_light": False})
-        self.assertFalse(light.fill_light_for_capture(4))
-        self.hm.trigger_actuator.assert_not_called()
+        self.assertEqual(self.shoot()[0], False)
+        self.assertEqual(self.plug.log, [])
 
-    def test_missing_key_defaults_to_on(self):
-        # 老配置文件里没有 fill_light 字段，行为必须与升级前一致
+    def test_missing_key_or_section_defaults_to_on(self):
+        # 老配置文件里没有 fill_light 字段、甚至没有整个 camera 段
         del config.global_config["camera"]["fill_light"]
-        self.assertTrue(light.fill_light_for_capture(4))
-
-    def test_missing_camera_section_defaults_to_on(self):
-        # 整个 camera 段都没有的老配置（合并前就被读到）同样要能拍
+        self.assertTrue(self.shoot()[0])
         del config.global_config["camera"]
-        self.assertTrue(light.fill_light_for_capture(4))
+        self.assertTrue(self.shoot()[0])
 
     def test_already_on_light_is_left_alone(self):
-        # 灯本来就亮着，再发一个"亮 4 秒"的脉冲反而会在 4 秒后把它关掉
-        state.lights["main"]["status"] = "ON"
-        self.assertFalse(light.fill_light_for_capture(4))
-        self.hm.trigger_actuator.assert_not_called()
+        light.light_state("main")["status"] = "ON"
+        self.assertEqual(self.shoot()[0], False)
+        self.assertEqual(self.plug.log, [])
 
     def test_no_mqtt_client_skips_the_light(self):
         state.global_mqtt_client = None
-        self.assertFalse(light.fill_light_for_capture(4))
-        self.hm.trigger_actuator.assert_not_called()
+        self.assertEqual(self.shoot()[0], False)
+        self.assertEqual(self.plug.log, [])
 
-    def test_feedback_is_ignored_for_the_whole_pulse(self):
-        # 灯会自己灭，期间 ESP32 回报的 ON 不是用户的意图
-        with patch.object(light.time, "time", return_value=1000.0):
-            light.fill_light_for_capture(4)
-        self.assertGreaterEqual(state.lights["main"]["ignore_feedback_until"], 1004.0)
+    def test_reports_during_capture_do_not_change_the_user_facing_state(self):
+        # 灯会自己灭，期间插座回报的 ON 不是用户的意图
+        with light.fill_light_during_capture():
+            light.record_light_feedback("main", "ON")
+            self.assertEqual(light.light_state("main")["status"], "OFF")
 
     def test_hardware_failure_does_not_raise(self):
         # 补光失败只是照片偏暗，不该让拍照整个失败
         self.hm.trigger_actuator.side_effect = RuntimeError("mqtt down")
-        self.assertFalse(light.fill_light_for_capture(4))
+        self.assertEqual(self.shoot()[0], False)
 
     def test_uses_the_light_on_the_camera_node(self):
         # 点的是相机所在节点的灯，执行器 id 取该节点的配置
         self.hm.camera_node_id.return_value = "sub1"
         config.global_config["auto_light"]["sub1"] = {"actuator_id": "grow_lamp"}
-        light.fill_light_for_capture(2)
-        self.assertEqual(self.hm.trigger_actuator.call_args.args[:2], ("sub1", "grow_lamp"))
+        light.light_state("sub1").update(status="OFF", last_feedback_at=1.0)
+        self.shoot()
+        self.assertEqual({entry[:2] for entry in self.plug.log}, {("sub1", "grow_lamp")})
 
     def test_another_nodes_light_is_never_used(self):
         # 相机节点没灯时宁可不补光，也不能去点别的植物（鱼缸）上的灯
         self.hm.camera_node_id.return_value = "sub1"
-        self.assertFalse(light.fill_light_for_capture(2))
-        self.hm.trigger_actuator.assert_not_called()
+        self.assertEqual(self.shoot()[0], False)
+        self.assertEqual(self.plug.log, [])
 
     def test_default_camera_lights_main(self):
         # 没声明相机时用的是树莓派自己的默认相机
         self.hm.camera_node_id.return_value = None
-        light.fill_light_for_capture(2)
-        self.assertEqual(self.hm.trigger_actuator.call_args.args[:2], ("main", "light"))
+        self.shoot()
+        self.assertEqual(self.plug.log[0][:2], ("main", "light"))
+
+
+class CapturePhotoTest(unittest.TestCase):
+    """core.logic.camera.capture_photo —— 所有拍摄路径共用的入口。"""
+
+    def setUp(self):
+        self.events = []
+        state.camera_lock = threading.Lock()
+        state.camera_in_progress = False
+        self.camera = MagicMock()
+        self.camera.capture.side_effect = self._capture
+        state.hardware_manager = MagicMock()
+        state.hardware_manager.get_camera.return_value = self.camera
+
+        @contextlib.contextmanager
+        def fake_light():
+            self.assertTrue(state.camera_lock.locked(), "必须先独占相机再开灯")
+            self.events.append("light on")
+            yield True
+            self.events.append("light off")
+
+        patch.object(camera_logic, "fill_light_during_capture", fake_light).start()
+        self.addCleanup(patch.stopall)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = os.path.join(self.tmp.name, "live.jpg")
+
+    def _capture(self, path, hq=False):
+        self.events.append("shoot")
+        self.assertTrue(state.camera_in_progress)
+        pathlib.Path(path).write_bytes(b"jpg")
+        return True
+
+    def test_light_wraps_the_exposure(self):
+        self.assertTrue(camera_logic.capture_photo(self.path))
+        self.assertEqual(self.events, ["light on", "shoot", "light off"])
+        self.assertFalse(state.camera_in_progress)
+
+    def test_flag_and_lock_are_released_on_failure(self):
+        self.camera.capture.side_effect = RuntimeError("boom")
+        with self.assertRaises(RuntimeError):
+            camera_logic.capture_photo(self.path)
+        self.assertFalse(state.camera_in_progress)
+        self.assertFalse(state.camera_lock.locked())
+
+    def test_concurrent_previews_share_one_photo(self):
+        # 页面冷启动时两个客户端同时要预览：后一个排到队时前一个刚拍好，直接复用
+        requested = time.time()
+        camera_logic.capture_photo(self.path, requested_at=requested)
+        camera_logic.capture_photo(self.path, requested_at=requested)
+        self.assertEqual(self.events.count("shoot"), 1)
+
+    def test_old_photo_is_not_reused(self):
+        pathlib.Path(self.path).write_bytes(b"old")
+        os.utime(self.path, (1000, 1000))
+        camera_logic.capture_photo(self.path, requested_at=time.time())
+        self.assertEqual(self.events.count("shoot"), 1)
+
+    def test_missing_camera_reports_failure(self):
+        state.hardware_manager.get_camera.return_value = None
+        self.assertFalse(camera_logic.capture_photo(self.path))
+        self.assertEqual(self.events, [])
 
 
 class MergeDefaultsTest(unittest.TestCase):
@@ -167,7 +322,7 @@ class NodeCapabilitiesTest(unittest.TestCase):
 
     def setUp(self):
         config.global_config = photo_config()
-        config.global_config["auto_water"] = {"actuator_id": "pump"}
+        config.global_config["auto_water"] = {"main": {"actuator_id": "pump"}}
 
         self.hm = MagicMock()
         self.hm.actuators = {"main": {"pump": object(), "light": object()}}
@@ -183,7 +338,7 @@ class NodeCapabilitiesTest(unittest.TestCase):
 
     def test_actuator_ids_come_from_the_config(self):
         self.assertTrue(self.caps()["pump"])
-        config.global_config["auto_water"]["actuator_id"] = "pump_b"
+        config.global_config["auto_water"]["main"]["actuator_id"] = "pump_b"
         self.assertFalse(self.caps()["pump"])
         self.assertTrue(self.caps()["light"])
         config.global_config["auto_light"]["main"]["actuator_id"] = "grow_lamp"
@@ -237,7 +392,7 @@ class DailyPhotoCaptureTest(unittest.TestCase):
         state.hardware_manager = MagicMock()
 
         self.db = patch.object(photo, "db").start()
-        patch.object(photo, "fill_light_for_capture").start()
+        self.capture_photo = patch.object(photo, "capture_photo", return_value=True).start()
         patch.object(photo, "cleanup_old_photos").start()
         self.os = patch.object(photo, "os").start()
         self.addCleanup(patch.stopall)
@@ -256,17 +411,17 @@ class DailyPhotoCaptureTest(unittest.TestCase):
     def test_before_the_configured_hour_nothing_happens(self):
         self.db.photo_exists.return_value = False
         self.assertFalse(self.capture(hour=9))
-        state.hardware_manager.get_camera.assert_not_called()
+        self.capture_photo.assert_not_called()
 
     def test_existing_photo_is_not_retaken_by_the_scheduler(self):
         self.db.photo_exists.return_value = True
         self.assertFalse(self.capture(hour=13))
-        state.hardware_manager.get_camera.assert_not_called()
+        self.capture_photo.assert_not_called()
 
     def test_force_ignores_the_configured_hour(self):
         self.db.photo_exists.return_value = False
         self.assertTrue(self.capture(hour=3, force=True))
-        state.hardware_manager.get_camera.assert_called_once()
+        self.capture_photo.assert_called_once()
 
     def test_force_overwrites_an_existing_photo(self):
         self.db.photo_exists.return_value = True
@@ -284,12 +439,12 @@ class DailyPhotoCaptureTest(unittest.TestCase):
 
     def test_missing_camera_reports_failure(self):
         self.db.photo_exists.return_value = False
-        state.hardware_manager.get_camera.return_value = None
+        self.capture_photo.return_value = False
         self.assertFalse(self.capture(hour=13, force=True))
 
     def test_camera_exception_reports_failure(self):
         self.db.photo_exists.return_value = False
-        state.hardware_manager.get_camera.return_value.capture.side_effect = RuntimeError("boom")
+        self.capture_photo.side_effect = RuntimeError("boom")
         self.assertFalse(self.capture(hour=13, force=True))
 
 

@@ -51,7 +51,7 @@ class FeedingControlTest(unittest.TestCase):
             patch.object(
                 config,
                 "global_config",
-                {"daily_photo": {"enabled": True}, "auto_water": {"actuator_id": "pump"}, "auto_light": {}, "node_settings": {}},
+                {"daily_photo": {"enabled": True}, "auto_water": {"main": {"actuator_id": "pump"}}, "auto_light": {}, "node_settings": {}},
             ),
         ]
         for p in self.patches:

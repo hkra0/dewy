@@ -32,14 +32,16 @@ from core.logic import (
     get_system_stats,
     compute_next_boundary,
     set_light,
-    fill_light_for_capture,
     capture_light_node,
     light_nodes,
     light_state,
     light_health,
     publish_light_schedule,
+    capture_photo,
     daily_photo_capture,
     node_capabilities,
+    water_nodes,
+    watering_alerts,
     watering_safety_status,
     watering_block_reason,
     set_manual_emergency_stop,
@@ -199,6 +201,7 @@ def get_monitor_data(request: Request = None):
         # 每个配了灯的节点一项。前端按当前设备取自己那盏。
         "lights": {n: light_state(n)["status"] for n in light_nodes()},
         "light_health": {n: light_health(n) for n in light_nodes()},
+        "watering_alerts": watering_alerts(),
         "system_health": get_system_stats(),
         "system": {"device": "Raspberry Pi Zero 2 WH", "status": "Healthy"},
     }
@@ -224,22 +227,12 @@ def get_image(live: bool = False, hq: bool = False, since: int = 0):
             return Response(status_code=304, headers={"Cache-Control": "no-store"})
 
     if live:
-        state.camera_in_progress = True
+        requested_at = time.time()
         try:
             os.makedirs(os.path.dirname(target_path), exist_ok=True)
-
-            fill_light_for_capture(4 if hq else 2)
-
-            camera = state.hardware_manager.get_camera()
-            if camera is None:
-                logger.error("未配置任何相机，无法拍照")
-            else:
-                with state.camera_lock:
-                    camera.capture(target_path, hq=hq)
+            capture_photo(target_path, hq=hq, requested_at=requested_at)
         except Exception:
             logger.exception("实时拍照失败 (hq=%s)", hq)
-        finally:
-            state.camera_in_progress = False
     if os.path.exists(target_path):
         img_timestamp = str(int(os.path.getmtime(target_path)))
         return FileResponse(
@@ -490,8 +483,7 @@ def get_config_endpoint(request: Request = None):
         on_m, off_m = get_effective_light_times(node_id)
         effective[node_id] = {"on": f"{on_m//60:02d}:{on_m%60:02d}", "off": f"{off_m//60:02d}:{off_m%60:02d}"}
     res["effective_light_times"] = effective
-    node_id = res.get("auto_water", {}).get("node_id", "main")
-    res["watering_safety"] = watering_safety_status(node_id)
+    res["watering_safety"] = {n: watering_safety_status(n) for n in water_nodes()}
     res["node_config_status"] = config_status()
     return res
 
@@ -602,15 +594,7 @@ def retake_daily_photo(request: Request):
     if not force and db.photo_exists(today):
         raise HTTPException(status_code=409, detail="Photo already exists for today")
 
-    # 与实时抓拍共用这个标志：拍摄期间的手动切灯会被 /api/light 挡掉，
-    # 否则用户在这十几秒里切灯，等于对着正在曝光的镜头开关灯。
-    state.camera_in_progress = True
-    try:
-        ok = daily_photo_capture(force=True)
-    finally:
-        state.camera_in_progress = False
-
-    if not ok:
+    if not daily_photo_capture(force=True):
         raise HTTPException(status_code=500, detail="Capture failed")
     return {"status": "success", "date": today}
 

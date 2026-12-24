@@ -206,6 +206,16 @@ class ApplyLightScheduleTest(unittest.TestCase):
         self.assertFalse(state.lights["main"]["manual_override"])
         self.assertEqual(state.lights["main"]["status"], "ON")
 
+    def test_schedule_never_switches_the_light_mid_capture(self):
+        # 晚上拍照时撞上整十分的重发：发"关"会把补光灭在快门中间
+        self.hm.camera_node_id.return_value = "main"
+        when = datetime(2026, 10, 26, 23, 50)
+        with patch.object(state, "camera_in_progress", True):
+            light.apply_light_schedule(when, force_republish=True)
+        self.assertEqual(self.commands(), {"aqua": False})
+        light.apply_light_schedule(when, force_republish=True)
+        self.assertEqual(self.commands(), {"aqua": False, "main": False})
+
 
 class SunTimesCalculationTest(unittest.TestCase):
     """NOAA 日出日落计算精度与边界情况。"""

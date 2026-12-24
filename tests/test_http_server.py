@@ -45,7 +45,7 @@ class HttpServerEndToEndTest(unittest.TestCase):
         state.hardware_manager = hm
 
         config.global_config = {
-            "auto_water": {"node_id": "main", "actuator_id": "pump", "duration": 0.5},
+            "auto_water": {"main": {"actuator_id": "pump", "duration": 0.5}},
             "auto_light": {},
             "camera": {"fill_light": True},
             "daily_photo": {"enabled": True, "hour": 12, "disk_limit_free_gb": 20},

@@ -26,14 +26,14 @@ def _status(**overrides):
 class WateringSafetyTest(unittest.TestCase):
     def setUp(self):
         config.global_config = {
-            "auto_water": {
+            "auto_water": {"main": {
                 "actuator_id": "pump",
                 "sensor_air_threshold": 15.0,
                 "sensor_drop_threshold": 40.0,
                 "sensor_recovery_threshold": 30.0,
                 "sensor_recovery_rise": 15.0,
                 "sensor_recovery_samples": 3,
-            }
+            }}
         }
         state.hardware_manager = MagicMock()
         state.hardware_manager.trigger_actuator.return_value = True

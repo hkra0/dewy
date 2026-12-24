@@ -132,9 +132,21 @@ element('cfg-water-max-pulses').value = '10';
 element('cfg-water-min-interval').value = '12';
 element('cfg-water-start-hour').value = '6';
 element('cfg-water-end-hour').value = '23';
+vm.runInContext(`loadedConfig = { auto_water: {
+    main: { threshold: 35, sensor_air_threshold: 15 }, fern: { threshold: 50 } } }`, context);
 assert.equal(await vm.runInContext('saveConfig()', context), true);
-assert.equal(sent.auto_water.threshold, 0);
-assert.equal(sent.auto_water.target_moisture, 75);
+assert.equal(sent.auto_water.main.threshold, 0);
+assert.equal(sent.auto_water.main.target_moisture, 75);
+
+// 4b. 浇水按节点分段：只改当前设备，其它植物与没有 UI 的字段原样回传
+assert.deepEqual({ ...sent.auto_water.fern }, { threshold: 50 });
+assert.equal(sent.auto_water.main.sensor_air_threshold, 15);
+
+// 4c. 当前设备没有水泵（表单隐藏着）时，保存不能给它凭空造出一段浇水配置
+vm.runInContext("state.currentDevice = 'aqua'", context);
+assert.equal(await vm.runInContext('saveConfig()', context), true);
+assert.deepEqual(Object.keys(sent.auto_water), ['main', 'fern']);
+vm.runInContext("state.currentDevice = 'main'", context);
 
 // 5. 数字框输入：打字过程中不打断（如先输入 "2" 或清空），合法值即时同步，失焦/保存时自动推开最小间距
 element('cfg-water-threshold').value = '35';
@@ -158,8 +170,8 @@ assert.equal(element('cfg-water-target').value, '72'); // 合法后立刻同步�
 element('water-thresh-val').value = '80';
 element('water-thresh-val').dispatch('input');
 assert.equal(await vm.runInContext('saveConfig()', context), true);
-assert.equal(sent.auto_water.threshold, 80);
-assert.equal(sent.auto_water.target_moisture, 85);
+assert.equal(sent.auto_water.main.threshold, 80);
+assert.equal(sent.auto_water.main.target_moisture, 85);
 
 // 6. 检查 index.html 与 style.css 的关键跨浏览器回归约束
 const html = fs.readFileSync(new URL('../index.html', import.meta.url), 'utf8');

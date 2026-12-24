@@ -43,7 +43,9 @@ core/
     capabilities.py      节点能力（界面该显示什么的唯一判据）
     power.py             UPS 放电监测与省电模式进出
     light.py             补光灯定时、日出日落推算、手动覆盖
-    watering.py          浇水触发、间隔判定、土壤离群值过滤
+    camera.py            拍照的唯一入口：独占相机 → 开灯并等它亮 → 拍 → 关灯
+    watering.py          浇水触发、间隔判定、空转检测、土壤离群值过滤
+    watering_model.py    浇水响应模型（纯算法，零 core 依赖）：预测停泵后的稳态湿度
     photo.py             每日拍照、磁盘不足时的对数稀疏化清理
     scheduler.py         后台主循环
 api/
@@ -157,6 +159,24 @@ Python 侧的续期**只写在"确认仍需省电"的那个分支里**（`logic/
   以脉冲方式启泵；每个脉冲后等待渗透并重读湿度，到目标湿度或最大脉冲数即停。
   闭环期间读不到湿度时必须立即停止，不能盲打剩余脉冲。手动浇水经 `/api/water`，时长被
   钳制在 0.1–1.0 秒。**浇水本身不触发任何校准**——见下方"土壤湿度 ABC 校准"。
+  **一切按节点分开**：配置在 `auto_water.<node_id>`（`config.WATER_DEFAULTS` 为单段默认值，
+  挂了 `pump` 执行器的节点由 `merge_defaults` 自动补一段；旧版扁平结构读到时挪进它的
+  `node_id` 名下）。取配置一律经 `watering.water_config(node_id)`。除 main 外，新接的水泵
+  默认 `enabled: false`——通用阈值未必适合那株植物，要人在设置页确认过才开始自动浇。
+- **按预测的稳态停泵，不按瞬时读数**（`logic/watering_model.py`）：探头与出水口不在一处，
+  停泵瞬间的读数与 2–3 小时后的稳态可以差十几个点，且**差多少取决于浇了多少**
+  （实测单脉冲冲高 30 点只留一半，三个以上脉冲几乎全留）。所以每个脉冲后用该节点自己的
+  历史预测稳态，再和 `target_moisture` 比。两种模式自动判定：`ratio`（探头跟得上，学留存比，
+  读数仍参与计算，水瓶快空时预测会跟着变小）与 `dose`（探头滞后，学"泵多久 → 升多少"）。
+  新样本权重高（半衰期 14 天），换水管、挪探头、换土后几次浇水就会重新学到，不需要手工参数。
+  样本少于 2 次、`overshoot_compensation` 关闭或查库失败时退回"读数到目标即停"。
+  **不要改回用一个固定的"回落中位数"去抬高停泵线**：那版在样本全是单脉冲时把多脉冲
+  也抬了 11 点，目标 60% 实际稳定在 70%–73%。
+- **水泵空转检测**（`watering.watering_supply_status`）：浇了水湿度却没升 3 点以上即疑似空转
+  （水瓶空、管路进气）。探头跟得上的节点在第 3 个脉冲就中止；滞后的节点等 3 小时后再下结论。
+  疑似期间每次只试探 3 个脉冲，不锁泵。状态**完全由浇水日志与湿度历史推出，不单独落库**：
+  补水后只要湿度上来（自动试探或手动浇水都算）告警自动消失，所以没有"解除"按钮。
+  经 `/api/monitor` 的 `watering_alerts: {node: {since, sessions}}` 下发，显示在土壤湿度卡上。
 - **水泵安全联锁**：人工急停与传感器联锁是两把独立的锁，持久化在 `watering_safety` 表。
   设置页自动浇水开关右侧的急停按钮走 `POST /api/water/emergency-stop`（water key）；落闸顺序必须是先写库、
   再对执行器下发 `state=False`，且 `state.watering_lock` 保证“复查安全状态 → 启泵”不会与
@@ -164,7 +184,7 @@ Python 侧的续期**只写在"确认仍需省电"的那个分支里**（`logic/
 
   传感器联锁只在“当前湿度接近空气值”与“相对上一有效归档大幅骤降”同时成立时落闸，
   避免把普通干土误判为离土。自动恢复先要求一次明显骤升，再要求连续多轮高于恢复线；
-  它只清传感器锁。默认阈值在 `DEFAULT_CONFIG.auto_water` 的 `sensor_*` 字段，设置页保存时
+  它只清传感器锁。默认阈值在 `config.WATER_DEFAULTS` 的 `sensor_*` 字段，设置页保存时
   必须保留这些没有直接渲染的字段。所有浇水入口（手动、自动、每个后续脉冲）都要复查两把锁。
 - **土壤湿度 ABC 校准**（Automatic Baseline Calibration）：`logic/scheduler.py` 每天
   `ABC_HOUR`（3 点）之后跑一次 `logic/soil_abc.run_abc_calibration()`，离线扫描过去
@@ -188,11 +208,17 @@ Python 侧的续期**只写在"确认仍需省电"的那个分支里**（`logic/
   开着时到点（`daily_photo.hour`，按整点判断）拍一张 HQ 图（默认 2592×1944）+ 320×240 缩略图。
   磁盘剩余空间低于阈值（默认 20GB）时，按 `min_gap(d) = max(1, floor(3·ln(d+1)))` 稀疏化历史照片——
   近期密集、远期稀疏，最近 7 天永不删除。
-- **拍照补光**：**所有**拍摄路径（实时预览、高清抓拍、每日照片、手动重拍）在拍之前都点亮补光灯几秒，
-  统一走 `light.fill_light_for_capture(duration)`（灯已亮 / 无 MQTT 时跳过，失败只记警告——照片偏暗好过拍不成）。
+- **拍照补光**：**所有**拍摄路径（实时预览、高清抓拍、每日照片、手动重拍）都走
+  `camera.capture_photo()`，拍摄期间点亮补光灯（灯已亮 / 无 MQTT 时跳过，失败只记警告——照片偏暗好过拍不成）。
+  顺序固定为：**拿 `camera_lock` → 开灯 → 等插座回报"已亮" → 拍 → 关灯**。
+  **不要退回"让灯亮 N 秒然后赶紧拍"**：灯的计时与相机启动互不知情，而相机热启动约 1.2 秒、
+  冷启动慢得多，旧写法只留了 0.2 秒余量，页面刚打开时经常是灯先闪完才曝光。
+  也不要先开灯再抢锁，否则排队的那次会对着别人的曝光白闪一下。
+  下发的仍是定时脉冲（`FILL_LIGHT_FAILSAFE_SEC`，28 秒），但那只是关灯指令丢包或进程中途退出
+  时的兜底；它必须大于"等回报 + 相机超时"，且不超过插座固件的 30 秒上限。
   由 `camera.fill_light` 控制，默认开；关掉它的场景是灯离镜头太近导致过曝，或灯与相机不在同一株植物上。
   **它是拍照的全局设置，不隶属于每日照片**——放回 `daily_photo` 段会让人以为只管定时那一张。
-  也**不要在调用方各写一份这段逻辑**：忽略回报的时间窗（`state.lights[node]["ignore_feedback_until"]`）曾经在两处写成不同的值。
+  也**不要在调用方各写一份这段逻辑**，新增拍摄路径一律调用 `capture_photo()`。
   点的是**相机所在节点**的灯（`light.capture_light_node()`，取自 `HardwareManager.camera_node_id()`，
   未声明相机时按 main）；该节点没灯就不补光，**绝不去点别的节点的灯**——那是另一株植物或鱼缸。
   拍摄期间 `/api/light` 也只挡这一盏，切别的节点的灯不受影响。
@@ -285,7 +311,7 @@ hardware_config 里，默认值是本项目 ESP32 固件那一套。**core/ 与 
 MQTT 回报统一走 `actuator.parse_feedback(information)`。
 
 水泵执行器的 id 默认为 `pump`、灯为 `light`，分别由 `data/config.json` 的
-`auto_water.actuator_id` 与 `auto_light.<node_id>.actuator_id` 决定（多株植物常见 pump_a / pump_b）。
+`auto_water.<node_id>.actuator_id` 与 `auto_light.<node_id>.actuator_id` 决定（多株植物常见 pump_a / pump_b）。
 
 **执行器不分节点类型**：`mqtt_node` 也可以声明 `[nodes.<id>.actuators.*]`。aqua 的补光灯就是
 这样——一个独立的 ESP8266 MQTT 插座，逻辑上属于 aqua，物理上不接在 ESP32 上，由树莓派直接

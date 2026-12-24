@@ -459,7 +459,7 @@ class ABCOrchestrationTest(unittest.TestCase):
             self._run_with(
                 {"soil": sensor},
                 self._day_values(7000.0),  # 仅干 1.7%，旧逻辑会放行并缓慢拉干基准
-                auto_water_cfg={"enabled": True, "node_id": "main", "target_moisture": 60.0},
+                auto_water_cfg={"main": {"enabled": True, "target_moisture": 60.0}},
             )
         sensor.apply_calibration.assert_not_called()
         self.assertTrue(any("INFO:" in m and "跳过向干更新" in m for m in cm.output))
@@ -471,7 +471,7 @@ class ABCOrchestrationTest(unittest.TestCase):
         self._run_with(
             {"soil": sensor},
             self._day_values(6500.0),
-            auto_water_cfg={"enabled": True, "node_id": "main", "target_moisture": 60.0},
+            auto_water_cfg={"main": {"enabled": True, "target_moisture": 60.0}},
         )
         sensor.apply_calibration.assert_called_once()
         self.assertAlmostEqual(sensor.apply_calibration.call_args[0][0],
@@ -483,7 +483,7 @@ class ABCOrchestrationTest(unittest.TestCase):
         self._run_with(
             {"soil": sensor},
             self._day_values(7000.0),
-            auto_water_cfg={"enabled": False, "node_id": "main", "target_moisture": 90.0},
+            auto_water_cfg={"main": {"enabled": False, "target_moisture": 90.0}},
         )
         sensor.apply_calibration.assert_not_called()
 
@@ -493,7 +493,7 @@ class ABCOrchestrationTest(unittest.TestCase):
         self._run_with(
             {"soil": sensor},
             self._day_values(7000.0),
-            auto_water_cfg={"enabled": True, "node_id": "main", "target_moisture": 85.0},
+            auto_water_cfg={"main": {"enabled": True, "target_moisture": 85.0}},
         )
         sensor.apply_calibration.assert_called_once()
 
@@ -503,7 +503,7 @@ class ABCOrchestrationTest(unittest.TestCase):
         self._run_with(
             {"soil": sensor},
             self._day_values(7000.0),
-            auto_water_cfg={"enabled": True, "node_id": "other", "target_moisture": 50.0},
+            auto_water_cfg={"other": {"enabled": True, "target_moisture": 50.0}},
         )
         sensor.apply_calibration.assert_called_once()
 

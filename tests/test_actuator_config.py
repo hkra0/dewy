@@ -84,11 +84,13 @@ class PumpActuatorIdTest(unittest.TestCase):
 
     def test_defaults_to_pump(self):
         config.global_config = {"auto_water": {}}
-        self.assertEqual(watering._pump_actuator_id(), "pump")
+        self.assertEqual(watering.pump_actuator_id("main"), "pump")
 
     def test_is_configurable(self):
-        config.global_config = {"auto_water": {"actuator_id": "pump_b"}}
-        self.assertEqual(watering._pump_actuator_id(), "pump_b")
+        config.global_config = {"auto_water": {"main": {"actuator_id": "pump_a"},
+                                                "fern": {"actuator_id": "pump_b"}}}
+        self.assertEqual(watering.pump_actuator_id("main"), "pump_a")
+        self.assertEqual(watering.pump_actuator_id("fern"), "pump_b")
 
 
 class RpicamArgsTest(unittest.TestCase):

@@ -1,10 +1,14 @@
 """浇水控制：脉冲式闭环浇水与土壤读数的离群值过滤。
 
+每个节点至多一个自动浇水的水泵，配置在 `auto_water.<node_id>`，
+各节点的阈值、学到的浇水响应与安全状态互不影响。
+
 脉冲浇水流程：
   触发条件：soil_moisture < threshold（触发下限）且距上次浇水超过 min_interval_hours
   执行过程：循环（最多 max_pulses 次）→ 启泵 duration 秒 → 等待 pulse_interval 秒
-            → 读取实时土壤湿度 → 达到 target_moisture（目标上限）即停止
-  安全机制：最大脉冲数限制防止传感器故障导致无限泵水
+            → 读取实时土壤湿度 → 预测稳定后的湿度 → 达到 target_moisture 即停止
+  安全机制：最大脉冲数限制防止传感器故障导致无限泵水；
+            连续几个脉冲湿度不动则判为水泵空转，提前停泵并提醒
 """
 
 import logging
@@ -14,31 +18,46 @@ from datetime import datetime
 import core.state as state
 import core.config as config
 import core.database as db
+from core.logfold import log_failure
+from core.logic import watering_model
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_PUMP_ACTUATOR_ID = "pump"
 
-# 离线浇水过冲补偿默认参数：统计近 30 天内最近 5 次有效自动浇水在 2–3 小时后的
-# 稳态回落中位数（正值表示瞬时水峰偏高、负值表示慢渗透后继续爬升），做安全夹紧后
-# 偏置停泵目标，避免“半截水”或系统性浇过头。
-OVERSHOOT_WINDOW_DAYS = 30
-OVERSHOOT_RECENT_SAMPLES = 5
-OVERSHOOT_MIN_SAMPLES = 2
-OVERSHOOT_DEFAULT_MAX_UP = 15.0
-OVERSHOOT_MAX_UP_CAP = 25.0
-OVERSHOOT_MAX_DOWN = 10.0
-OVERSHOOT_TARGET_CEILING = 95.0
-OVERSHOOT_THRESHOLD_MARGIN = 2.0
+# 读数到这个值就无条件停泵：再往上探头已接近饱和，预测值不再可信。
+SENSOR_CEILING = 95.0
+
+# 水泵空转判定。一次会话里湿度上升不到 SUPPLY_MIN_RISE 视为没进水。
+SUPPLY_MIN_RISE = 3.0
+SUPPLY_PROBE_PULSES = 3         # 打到第几个脉冲仍没动静就停；疑似空转期间也只试这么多个
+SUPPLY_RESPONSIVE_RISE = 10.0   # 该节点历史瞬时上升达到此值，才敢在会话中途就判空转
+SUPPLY_SETTLE_HOURS = 3.0       # 探头滞后的节点，要等水渗到探头之后才能下结论
+SUPPLY_LOOKBACK = 10
 
 
-def _pump_actuator_id():
-    """水泵执行器在 hardware_config 里的 id。
+def water_config(node_id):
+    """该节点的自动浇水配置；没配水泵时返回 None。"""
+    cfg = config.global_config.get("auto_water", {}).get(node_id)
+    return cfg if isinstance(cfg, dict) else None
 
-    别人的接线未必也叫 pump（多株植物常见 pump_a / pump_b），
-    因此可在 data/config.json 的 auto_water.actuator_id 里改。
+
+def water_nodes():
+    """配置了自动浇水、且水泵执行器确实加载成功的节点。"""
+    actuators = state.hardware_manager.actuators
+    return [
+        node_id for node_id, cfg in config.global_config.get("auto_water", {}).items()
+        if isinstance(cfg, dict) and pump_actuator_id(node_id) in actuators.get(node_id, {})
+    ]
+
+
+def pump_actuator_id(node_id):
+    """该节点水泵执行器在 hardware_config 里的 id。
+
+    别人的接线未必也叫 pump（常见 pump_a / pump_b），
+    因此可在 data/config.json 的 auto_water.<node_id>.actuator_id 里改。
     """
-    return config.global_config["auto_water"].get("actuator_id", DEFAULT_PUMP_ACTUATOR_ID)
+    return (water_config(node_id) or {}).get("actuator_id", DEFAULT_PUMP_ACTUATOR_ID)
 
 
 def watering_safety_status(node_id):
@@ -77,7 +96,7 @@ def set_manual_emergency_stop(node_id, active):
         pump_off_sent = None
         if active:
             pump_off_sent = state.hardware_manager.trigger_actuator(
-                node_id, _pump_actuator_id(), state=False)
+                node_id, pump_actuator_id(node_id), state=False)
             if not pump_off_sent:
                 logger.critical("人工急停已落库，但水泵 OFF 命令下发失败 (Node: %s)", node_id)
         logger.warning("水泵人工急停 %s (Node: %s)", "已启用" if active else "已解除", node_id)
@@ -93,7 +112,7 @@ def evaluate_soil_sensor_safety(node_id, soil_pct, previous_soil=None):
     自动恢复更保守：先看到一次明显回升到恢复线之上，再要求连续若干轮
     仍在恢复线之上。这里只清 sensor_interlock，不碰人工急停。
     """
-    cfg = config.global_config["auto_water"]
+    cfg = water_config(node_id) or {}
     air_threshold = float(cfg.get("sensor_air_threshold", 15.0))
     drop_threshold = float(cfg.get("sensor_drop_threshold", 40.0))
     recovery_threshold = float(cfg.get("sensor_recovery_threshold", 30.0))
@@ -137,7 +156,7 @@ def evaluate_soil_sensor_safety(node_id, soil_pct, previous_soil=None):
         # 与人工急停相同，联锁先落库再尝试 OFF；失败也不能放行后续脉冲。
         with state.watering_lock:
             pump_off_sent = state.hardware_manager.trigger_actuator(
-                node_id, _pump_actuator_id(), state=False)
+                node_id, pump_actuator_id(node_id), state=False)
         if not pump_off_sent:
             logger.critical("传感器联锁已落库，但水泵 OFF 命令下发失败 (Node: %s)", node_id)
         logger.error(
@@ -183,9 +202,10 @@ def trigger_watering(node_id, soil_before, duration=None,
     pulse_count / soil_after 由脉冲浇水在结束后传入，
     手动浇水保持默认值（pulse_count=1, soil_after=None）。
     """
-    if duration is None: duration = config.global_config["auto_water"]["duration"]
+    if duration is None:
+        duration = (water_config(node_id) or config.WATER_DEFAULTS)["duration"]
 
-    pump_id = _pump_actuator_id()
+    pump_id = pump_actuator_id(node_id)
     with state.watering_lock:
         reason = watering_block_reason(node_id)
         if reason:
@@ -216,119 +236,109 @@ def _read_soil_moisture(node_id):
     return None
 
 
-def estimate_watering_overshoot(
-    samples,
-    max_up=OVERSHOOT_DEFAULT_MAX_UP,
-    max_down=OVERSHOOT_MAX_DOWN,
-    min_samples=OVERSHOOT_MIN_SAMPLES,
-):
-    """由历史 (soil_after, settled_moisture) 样本估计稳态过冲补偿量（纯函数）。
-
-    正值表示浇完瞬间读数高于 2–3 小时后的稳态（瞬时水峰回落），需要适当抬高停泵线；
-    负值表示浇完后水分继续横向渗透爬升，可适度下调停泵线。
-    使用中位数过滤单次异常，并按 [-max_down, +max_up] 严格夹紧。
-
-    返回 (compensation, valid_sample_count)。样本不足时返回 (0.0, valid_sample_count)。
-    """
-    if not isinstance(samples, (list, tuple)):
-        return 0.0, 0
-
-    diffs = []
-    for item in samples:
-        if not isinstance(item, (list, tuple)) or len(item) != 2:
-            continue
-        after, settled = item
-        if after is None or settled is None:
-            continue
-        diffs.append(float(after) - float(settled))
-
-    n = len(diffs)
-    if n < max(1, int(min_samples)):
-        return 0.0, n
-
-    diffs.sort()
-    mid = n // 2
-    median_diff = diffs[mid] if n % 2 == 1 else (diffs[mid - 1] + diffs[mid]) / 2.0
-
-    up_bound = min(OVERSHOOT_MAX_UP_CAP, max(0.0, float(max_up)))
-    down_bound = max(0.0, float(max_down))
-    comp = max(-down_bound, min(up_bound, median_diff))
-    return round(comp, 1), n
-
-
-def compute_effective_target(node_id, target, threshold, cfg):
-    """计算带离线过冲补偿的实际停泵湿度。
-
-    任何查库异常都 fail-safe 退回未补偿的 target，绝不阻断浇水或放大风险。
-    返回 (effective_target, applied_compensation, sample_count)。
-    """
-    target_f = float(target)
-    threshold_f = float(threshold)
+def _response_model(node_id, cfg):
+    """该节点当前的浇水响应模型；关闭学习、样本不足或查库失败时返回 None。"""
     if not cfg.get("overshoot_compensation", True):
-        return target_f, 0.0, 0
-
+        return None
     try:
-        samples = db.query_watering_overshoot_samples(
-            node_id,
-            days=OVERSHOOT_WINDOW_DAYS,
-            limit=OVERSHOOT_RECENT_SAMPLES,
-        )
+        return watering_model.fit(
+            db.query_watering_response_samples(node_id), cfg.get("duration", 1.0))
     except Exception:
-        logger.warning("查询历史浇水过冲样本失败，退回原始目标湿度 %.1f%% (Node: %s)", target_f, node_id)
-        return target_f, 0.0, 0
+        # 学不到就退回"读数到目标即停"，绝不因此阻断浇水
+        logger.warning("查询历史浇水响应失败，本次按实时读数停泵 (Node: %s)", node_id, exc_info=True)
+        return None
 
-    max_up = cfg.get("overshoot_max")
-    if max_up is None:
-        max_up = OVERSHOOT_DEFAULT_MAX_UP
-    comp, sample_count = estimate_watering_overshoot(samples, max_up=max_up)
-    if comp == 0.0:
-        return target_f, 0.0, sample_count
 
-    # 绝对护栏：正补偿不推过 95%（防止传感器饱和区打满脉冲溢水）；
-    # 负补偿不压到触发阈值 + 2% 以下（防止刚触发就提前停泵）。
-    ceiling = max(target_f, OVERSHOOT_TARGET_CEILING)
-    floor = min(target_f, threshold_f + OVERSHOOT_THRESHOLD_MARGIN)
-    effective = round(max(floor, min(ceiling, target_f + comp)), 1)
-    applied = round(effective - target_f, 1)
-    return effective, applied, sample_count
+def _is_responsive(model):
+    """探头是否能在几分钟内看到水。只有这样才能在会话中途判断空转。"""
+    return (model is not None and model.mode == "ratio"
+            and model.instant_rise >= SUPPLY_RESPONSIVE_RISE)
+
+
+def watering_supply_status(node_id, model=None):
+    """判断水泵是否疑似空转（水瓶没水、管路进气、水管脱落）。
+
+    完全由浇水日志与湿度历史推出，不单独存状态：补水后无论是自动试探成功
+    还是手动浇过水，只要湿度上去了告警就自动消失，没有需要人去点的"解除"。
+
+    返回 {"suspected": bool, "since": 首次异常的 epoch 秒, "sessions": 连续次数}。
+    """
+    failed = []
+    until = None
+    for session in db.query_recent_auto_waterings(node_id, limit=SUPPLY_LOOKBACK):
+        peak = db.query_peak_soil(node_id, session["timestamp"], until)
+        highest = session["after"] if peak is None else max(session["after"], peak)
+        if highest - session["before"] >= SUPPLY_MIN_RISE:
+            break
+        failed.append(session)
+        until = session["timestamp"]
+
+    ok = {"suspected": False, "since": None, "sessions": 0}
+    if not failed:
+        return ok
+    if len(failed) == 1 and failed[0]["age_hours"] < SUPPLY_SETTLE_HOURS:
+        # 刚浇完就没动静：探头跟得上的节点可以直接下结论，滞后的还要再等等
+        if model is None:
+            model = _response_model(node_id, water_config(node_id) or {})
+        if not _is_responsive(model):
+            return ok
+    return {"suspected": True, "since": failed[-1]["epoch"], "sessions": len(failed)}
+
+
+def watering_alerts():
+    """所有疑似空转的节点，供前端提醒。单个节点查询失败不影响其它。"""
+    alerts = {}
+    for node_id in water_nodes():
+        try:
+            status = watering_supply_status(node_id)
+        except Exception as e:
+            log_failure(logger, f"water:supply:{node_id}",
+                        "水泵空转状态查询失败 (Node: %s): %s", node_id, e)
+            continue
+        if status["suspected"]:
+            alerts[node_id] = {"since": status["since"], "sessions": status["sessions"]}
+    return alerts
 
 
 def pulse_watering(node_id, soil_before):
     """脉冲式闭环浇水。
 
-    循环：启泵 → 等待渗透 → 读湿度 → 判断是否达标。
-    达到目标上限（含可选离线过冲补偿）或用完最大脉冲数后停止，
+    循环：启泵 → 等待渗透 → 读湿度 → 预测稳态 → 判断是否达标。
+    预测达到目标、判定空转或用完最大脉冲数后停止，
     记录一条带脉冲数和浇后湿度的日志。
+
+    为什么看预测值而不看读数：停泵瞬间的读数与 2–3 小时后的稳态可以差十几个点，
+    方向与大小取决于探头和出水口的相对位置、土质与浇水量，见 watering_model。
 
     在 background_logger 的主循环里调用，会阻塞主循环（最多 max_pulses ×
     pulse_interval 秒）。考虑到浇水最多每天一次，且阻塞时间与正常采样间隔
     相当（~10 分钟），不拆成独立线程——水泵与传感器共用 I2C 总线锁，
     异步化的复杂度收益不对等。
     """
-    cfg = config.global_config["auto_water"]
+    cfg = water_config(node_id)
     duration = cfg["duration"]
     target = float(cfg.get("target_moisture", 85.0))
-    threshold = float(cfg.get("threshold", 65.0))
     interval = cfg.get("pulse_interval", 60)
     max_pulses = cfg.get("max_pulses", 10)
-    effective_target, overshoot_comp, overshoot_samples = compute_effective_target(
-        node_id, target, threshold, cfg,
-    )
 
-    pump_id = _pump_actuator_id()
+    model = _response_model(node_id, cfg)
+    responsive = _is_responsive(model)
+    try:
+        probing = watering_supply_status(node_id, model)["suspected"]
+    except Exception:
+        logger.warning("水泵空转状态查询失败，按正常浇水处理 (Node: %s)", node_id, exc_info=True)
+        probing = False
+
+    pump_id = pump_actuator_id(node_id)
     pulse_count = 0
     soil_current = soil_before
+    predicted = soil_before
 
-    if overshoot_comp:
-        logger.info("🌊 开始脉冲浇水 (Node: %s) 起始湿度: %.1f%%, 目标: %.1f%% "
-                    "(过冲补偿 %+.1f%% → 停泵线 %.1f%%, 近 %d 次样本), "
-                    "每脉冲 %.1fs, 间隔 %ds, 上限 %d 次",
-                    node_id, soil_before, target, overshoot_comp, effective_target,
-                    overshoot_samples, duration, interval, max_pulses)
-    else:
-        logger.info("🌊 开始脉冲浇水 (Node: %s) 起始湿度: %.1f%%, 目标: %.1f%%, "
-                    "每脉冲 %.1fs, 间隔 %ds, 上限 %d 次",
-                    node_id, soil_before, target, duration, interval, max_pulses)
+    logger.info("🌊 开始脉冲浇水 (Node: %s) 起始湿度: %.1f%%, 目标: %.1f%%, "
+                "每脉冲 %.1fs, 间隔 %ds, 上限 %d 次, 停泵依据: %s%s",
+                node_id, soil_before, target, duration, interval, max_pulses,
+                f"稳态预测（{model.mode}, {model.samples} 次样本）" if model else "实时读数（样本不足）",
+                "；上次疑似空转，本次仅试探" if probing else "")
 
     for i in range(max_pulses):
         # “复查安全状态 → 启泵”在同一把锁内完成；急停接口也持这把锁，
@@ -365,12 +375,28 @@ def pulse_watering(node_id, soil_before):
             logger.warning("脉冲后触发传感器安全联锁，终止本次浇水 (Node: %s)", node_id)
             break
 
-        logger.info("📊 脉冲 %d 后湿度: %.1f%% (停泵线: %.1f%%)",
-                     i + 1, soil_current, effective_target)
+        # 空转判定：先于达标判定，否则滞后模式会按泵时长"预测"出一个根本不存在的湿度
+        if soil_current - soil_before >= SUPPLY_MIN_RISE:
+            probing = False     # 水来了，恢复正常浇水
+        elif pulse_count >= SUPPLY_PROBE_PULSES and (probing or responsive):
+            logger.error("🚱 连续 %d 个脉冲湿度没有上升（%.1f%% → %.1f%%），水泵疑似空转，"
+                         "请检查水瓶与水管 (Node: %s)",
+                         pulse_count, soil_before, soil_current, node_id)
+            break
 
-        if soil_current >= effective_target:
-            logger.info("✅ 达到停泵线 (%.1f%% >= %.1f%%)，停止浇水",
-                        soil_current, effective_target)
+        previous_predicted = predicted
+        if model:
+            predicted = model.predict(soil_before, soil_current, pulse_count * duration)
+            reached = watering_model.should_stop(predicted, previous_predicted, target)
+        else:
+            predicted = soil_current
+            reached = soil_current >= target
+
+        logger.info("📊 脉冲 %d 后湿度: %.1f%%, 预计稳定在 %.1f%% (目标: %.1f%%)",
+                    i + 1, soil_current, predicted, target)
+
+        if reached or soil_current >= max(target, SENSOR_CEILING):
+            logger.info("✅ 停止浇水：预计稳定在 %.1f%%，目标 %.1f%%", predicted, target)
             break
     else:
         logger.warning("⚠️ 已达最大脉冲数 %d 次 (当前湿度: %s%%)",
@@ -392,14 +418,14 @@ def check_auto_watering(node_id, data, now):
     """每轮采样后判断该节点是否需要自动浇水。
 
     判断逻辑：
-    1. 未处于省电模式、自动浇水已启用、是配置指定的节点
+    1. 该节点配了水泵且自动浇水已启用、未处于省电模式
     2. 当前时刻在 start_hour 和 end_hour 组成的时间窗口内
     3. 距上次浇水已超过 min_interval_hours
     4. 当前土壤湿度 < threshold（触发下限）
     满足以上全部条件后执行脉冲浇水。
     """
-    cfg = config.global_config["auto_water"]
-    if cfg["node_id"] != node_id:
+    cfg = water_config(node_id)
+    if cfg is None:
         return
 
     soil_pct = data.get("soil_moisture")

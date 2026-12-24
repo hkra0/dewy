@@ -144,11 +144,15 @@ export function renderDynamicCards(nodeData, globalData) {
         const moistureValue = formatVal(nodeData.soil_moisture, '%');
         const rawLabel = t('soil_adc_raw');
         const rawValue = formatVal(nodeData.soil_adc_raw, '');
+        // 浇了水湿度却没动：多半是水瓶空了。补水后湿度一上升，服务端会自动撤掉这条
+        const supplyAlert = globalData.watering_alerts?.[state.currentDevice]
+            ? `<div class="card-subtitle" style="color: var(--danger);">${escapeHtml(t('pump_supply_alert'))}</div>`
+            : '';
         html += `<div class="flip-card${flippedClass}" id="soil-card" role="button" tabindex="0" onclick="toggleSoilView()">
             <div class="flip-card-inner">
                 <div class="flip-card-front card">
                     <div class="card-title">${moistureLabel}</div>
-                    <div class="card-value" style="color: var(--metric-soil);">${moistureValue}</div>
+                    <div class="card-value" style="color: var(--metric-soil);">${moistureValue}</div>${supplyAlert}
                 </div>
                 <div class="flip-card-back card">
                     <div class="card-title">${rawLabel}</div>

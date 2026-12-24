@@ -7,7 +7,9 @@
     capabilities.py 节点能力（界面该显示什么的唯一判据）
     power.py        UPS 监测与省电模式
     light.py        补光灯定时控制
+    camera.py       拍照的唯一入口（独占相机、补光时序）
     watering.py     浇水与土壤离群值过滤
+    watering_model.py 浇水响应模型（纯算法：预测稳态湿度）
     photo.py        每日照片与磁盘清理
     scheduler.py    后台主循环
 """
@@ -21,7 +23,6 @@ from core.logic.light import (
     get_effective_light_times,
     apply_light_schedule,
     set_light,
-    fill_light_for_capture,
     capture_light_node,
     light_config,
     light_nodes,
@@ -33,11 +34,15 @@ from core.logic.light import (
     record_light_status,
     publish_light_schedule,
 )
+from core.logic.camera import capture_photo
 from core.logic.watering import (
     clean_soil_anomalies,
     can_water_now,
     trigger_watering,
     check_auto_watering,
+    water_config,
+    water_nodes,
+    watering_alerts,
     watering_safety_status,
     watering_block_reason,
     set_manual_emergency_stop,
@@ -51,10 +56,11 @@ __all__ = [
     "node_capabilities",
     "local_sensor_updater",
     "compute_next_boundary", "fetch_ip_location", "get_effective_light_times", "apply_light_schedule", "set_light",
-    "fill_light_for_capture", "capture_light_node", "light_config", "light_nodes", "light_state",
+    "capture_photo", "capture_light_node", "light_config", "light_nodes", "light_state",
     "light_health", "query_light", "mark_light_command_sent", "record_light_feedback",
     "record_light_status", "publish_light_schedule",
     "clean_soil_anomalies", "can_water_now", "trigger_watering", "check_auto_watering",
+    "water_config", "water_nodes", "watering_alerts",
     "watering_safety_status", "watering_block_reason", "set_manual_emergency_stop",
     "daily_photo_capture", "cleanup_old_photos",
     "push_node_settings",

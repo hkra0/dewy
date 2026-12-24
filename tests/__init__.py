@@ -51,6 +51,7 @@ config_stub = _install_stub("core.config")
 db_stub = _install_stub("core.database")
 
 # 少数几个被当作普通值（而非可调用对象）使用的属性，给一个像样的默认值
+state_stub.camera_in_progress = False   # 桩的默认属性是真值，不设的话灯控会以为正在拍照
 state_stub.PHOTO_DIR = "/nonexistent/photos"
 state_stub.THUMB_DIR = "/nonexistent/photos/thumbs"
 config_stub.global_config = {}

@@ -8,6 +8,7 @@
 手动切灯会置 manual_override，到下一个开/关边界自动失效。
 """
 
+from contextlib import contextmanager
 from functools import lru_cache
 import json
 import logging
@@ -28,7 +29,17 @@ DEFAULT_OFF_MINUTES = 21 * 60 + 30  # 兜底：21:30
 LIGHT_ACK_TIMEOUT_SEC = 15          # 下发指令/查询后超过该秒数未收到回报，判为离线
 LIGHT_LWT_LOG_DEBOUNCE_SEC = 15     # LWT 瞬时抖动日志防抖：持续离线满该秒数才记告警与恢复日志
 
+# 拍照补光。灯由 fill_light_during_capture 在拍完后主动关掉；下面的 FAILSAFE 只是
+# 交给插座自己计时的兜底——关灯指令丢包、或本进程中途退出时灯不会一直亮着。
+# 必须盖住"等回报 + 相机超时(rpicam 默认 20 秒)"，且不超过插座固件的 30 秒上限。
+FILL_LIGHT_FAILSAFE_SEC = 28
+FILL_LIGHT_ACK_TIMEOUT_SEC = 2.0    # 每次等"已亮"回报的时长，超时补发一次
+FILL_LIGHT_ATTEMPTS = 2
+FILL_LIGHT_SETTLE_SEC = 0.3         # 收到回报后留给灯具达到稳定亮度的时间
+FILL_LIGHT_BLIND_WAIT_SEC = 1.0     # 从不回报状态的第三方继电器：只能固定等一会儿
+
 _lwt_log_lock = threading.Lock()
+_reported_cond = threading.Condition()
 _lwt_timers = {}
 _lwt_gens = {}
 
@@ -166,6 +177,18 @@ def _should_log_schedule_offline(node_id, now_ts=None):
     return False
 
 
+def _note_reported(ls, status, ts):
+    """记下插座亲口报的开关态并唤醒等待者。
+
+    与 ls["status"] 分开存：拍照补光期间后者不接受回报（那不是用户的意图），
+    但补光恰恰要靠这份回报确认灯真的亮了。
+    """
+    with _reported_cond:
+        ls["reported"] = status
+        ls["reported_at"] = ts
+        _reported_cond.notify_all()
+
+
 def mark_light_command_sent(node_id, now_ts=None):
     """记录一次已下发的灯控指令或状态查询，用于超时判离线。
 
@@ -187,6 +210,8 @@ def record_light_feedback(node_id, status, now_ts=None):
         ls["lwt_online"] = True
     _cancel_lwt_offline_log(node_id)
     log_recovery(logger, f"light:offline:{node_id}", "✅ 节点 %s 补光灯插座已恢复在线", node_id)
+    if status:
+        _note_reported(ls, status, ts)
     if status and ts > ls.get("ignore_feedback_until", 0):
         ls["status"] = status
 
@@ -214,6 +239,8 @@ def record_light_status(node_id, data, now_ts=None):
         ls["plug_meta"] = meta
         log_recovery(logger, f"light:offline:{node_id}", "✅ 节点 %s 补光灯插座已恢复在线", node_id)
         st = data.get("state")
+        if st in ("ON", "OFF"):
+            _note_reported(ls, st, ts)
         if st in ("ON", "OFF") and ts > ls.get("ignore_feedback_until", 0):
             ls["status"] = st
 
@@ -430,43 +457,82 @@ def set_light(node_id, on, retain=True):
     return ok
 
 
-def fill_light_for_capture(duration):
-    """拍照前的临时补光：点亮补光灯 `duration` 秒，并等它真正亮起来。
+def _turn_on_fill_light(node_id, actuator_id, ls):
+    """点亮补光灯并等插座回报"已亮"。返回是否下发成功（不代表已确认亮起）。"""
+    sent_at = time.time()
+    # 灯拍完就灭，期间插座回报的 "ON" 不代表用户开了灯
+    ls["ignore_feedback_until"] = sent_at + FILL_LIGHT_FAILSAFE_SEC + 3
 
-    **所有拍摄路径共用这一个入口**：实时预览、高清抓拍、每日照片、手动重拍。
-    三处都要判断"灯是否已开、MQTT 是否连着、要不要忽略回报"，各写一份迟早跑偏
-    （此前 photo.py 把忽略窗口写死成 7 秒，routers.py 写的是 duration+3，
-    同样的 duration=4 却是两个值）。
+    def send():
+        return state.hardware_manager.trigger_actuator(
+            node_id, actuator_id, mqtt_client=state.global_mqtt_client,
+            duration=FILL_LIGHT_FAILSAFE_SEC)
+
+    if not send():
+        ls["ignore_feedback_until"] = 0
+        return False
+    if light_health(node_id)["online"] is False:
+        return True     # 已知离线：指令照发（万一刚恢复），但没必要干等回报
+    if ls.get("last_feedback_at") is None:
+        time.sleep(FILL_LIGHT_BLIND_WAIT_SEC)
+        return True
+
+    def lit():
+        return ls.get("reported") == "ON" and ls.get("reported_at", 0) >= sent_at
+
+    for attempt in range(FILL_LIGHT_ATTEMPTS):
+        if attempt:
+            send()      # 弱 WiFi 下单次丢包很常见，重发是幂等的
+        with _reported_cond:
+            if _reported_cond.wait_for(lit, timeout=FILL_LIGHT_ACK_TIMEOUT_SEC):
+                time.sleep(FILL_LIGHT_SETTLE_SEC)
+                log_recovery(logger, f"light:fill:{node_id}", "✅ 节点 %s 拍照补光已恢复", node_id)
+                return True
+    log_failure(logger, f"light:fill:{node_id}",
+                "⚠️ 节点 %s 补光灯没有回报已点亮，照片可能偏暗", node_id)
+    return True
+
+
+@contextmanager
+def fill_light_during_capture():
+    """拍照期间点亮补光灯：进入时等灯真的亮起，退出时关掉。
+
+    只由 `camera.capture_photo()` 使用，且必须在持有 camera_lock 之后进入。
+    不要退回"让灯亮 N 秒然后赶紧拍"的写法：灯亮多久与相机多久才曝光
+    是两个互不知情的计时器，相机冷启动时必然是灯先灭。
 
     由 `camera.fill_light` 控制（默认开），因此是一个全局的拍照设置，
     不隶属于每日照片。关掉它的场景是灯离镜头太近导致过曝、或者灯与相机
     根本不在同一株植物上——那时宁可要一张偏暗的原色照片。
 
-    返回是否真的下发了补光指令。任何失败都只是照片偏暗，不该让拍照本身失败。
+    任何失败都只是照片偏暗，不该让拍照本身失败。
     """
-    if not config.global_config.get("camera", {}).get("fill_light", True):
-        return False
     node_id = capture_light_node()
     cfg = light_config(node_id)
-    if cfg is None:
-        return False
-    ls = light_state(node_id)
-    if ls["status"] == "ON" or not is_mqtt_connected():
-        return False
+    enabled = config.global_config.get("camera", {}).get("fill_light", True)
+    if not enabled or cfg is None or light_state(node_id)["status"] == "ON" or not is_mqtt_connected():
+        yield False
+        return
 
-    # 这盏灯几秒后会自己灭，期间 ESP32 回报的 "ON" 不代表用户开了灯，
-    # 忽略窗口要盖住整个点亮时长再加一点余量。
-    ls["ignore_feedback_until"] = time.time() + duration + 3
+    ls = light_state(node_id)
+    actuator_id = cfg.get("actuator_id", "light")
+    lit = False
     try:
-        state.hardware_manager.trigger_actuator(
-            node_id, cfg.get("actuator_id", "light"),
-            mqtt_client=state.global_mqtt_client, duration=duration
-        )
-        time.sleep(0.6)
-        return True
+        lit = _turn_on_fill_light(node_id, actuator_id, ls)
     except Exception as e:
         logger.warning("拍照前临时补光失败: %s", e)
-        return False
+    try:
+        yield lit
+    finally:
+        # 只在确知灯原本是关着的时候主动关。拍摄期间定时器把灯切成常亮（status
+        # 变 ON）就留着；状态未知（"--"）时交给插座到时自行恢复原状。
+        if lit and ls["status"] == "OFF":
+            try:
+                if state.hardware_manager.trigger_actuator(
+                        node_id, actuator_id, mqtt_client=state.global_mqtt_client, state=False):
+                    ls["ignore_feedback_until"] = time.time() + 3
+            except Exception as e:
+                logger.warning("拍照后关闭补光失败，将由插座自行熄灭: %s", e)
 
 
 def apply_light_schedule(now, force_republish=True):
@@ -487,6 +553,11 @@ def apply_light_schedule(now, force_republish=True):
 
 
 def _apply_node_schedule(node_id, now, force_republish=True):
+    if state.camera_in_progress and node_id == capture_light_node():
+        # 正在曝光：此时重发"关"会把补光灭在快门中间（每日照片在整点拍，恰好撞上
+        # 整十分的重发）。跳过这一轮即可，状态切换下一分钟会补上，重发本就幂等。
+        return
+
     is_offline = light_health(node_id)["online"] is False
     if is_offline and _should_log_schedule_offline(node_id):
         log_failure(logger, f"light:offline:{node_id}", "⚠️ 节点 %s 补光灯插座无响应（可能已离线）", node_id)

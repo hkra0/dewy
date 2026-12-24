@@ -11,7 +11,7 @@ from datetime import datetime
 import core.state as state
 import core.config as config
 import core.database as db
-from core.logic.light import fill_light_for_capture
+from core.logic.camera import capture_photo
 from core.logic.system import get_free_disk_gb
 
 logger = logging.getLogger(__name__)
@@ -98,17 +98,7 @@ def daily_photo_capture(force=False):
     logger.info("📷 %s拍摄中...", "重新" if force else "每日照片")
 
     try:
-        fill_light_for_capture(4)
-
-        camera = state.hardware_manager.get_camera()
-        if camera is None:
-            logger.error("❌ 每日照片拍摄失败：未配置任何相机")
-            return False
-
-        with state.camera_lock:
-            camera.capture(photo_path, hq=True)
-
-        if not os.path.exists(photo_path):
+        if not capture_photo(photo_path, hq=True) or not os.path.exists(photo_path):
             logger.error("❌ 每日照片拍摄失败：相机未生成 %s", photo_path)
             return False
 

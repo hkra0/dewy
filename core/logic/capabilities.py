@@ -14,6 +14,7 @@ import core.state as state
 from core.logic.feeding import has_feeding_control
 from core.logic.light import light_nodes
 from core.logic.plug_maintenance import has_plug_maintenance
+from core.logic.watering import pump_actuator_id
 
 
 def node_capabilities(node_id):
@@ -38,7 +39,7 @@ def node_capabilities(node_id):
     return {
         "camera": has_camera,
         "daily_photo": has_camera and config.global_config["daily_photo"].get("enabled", True),
-        "pump": config.global_config["auto_water"].get("actuator_id", "pump") in actuators,
+        "pump": pump_actuator_id(node_id) in actuators,
         "light": node_id in light_nodes(),
         "soil_calibration": bool(hm.calibratable_sensors(node_id)),
         "node_settings": has_node_settings,
