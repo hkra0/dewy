@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 
 AE_CONVERGED = 2                # libcamera 的 AeState：自动曝光已稳定
 FLASH_AMBIENT_FRAMES = 2        # 开灯前先看几帧，取环境照度
-FLASH_LIT_RATIO = 0.7           # 照度到了上次灯亮时的这个比例，就算亮了
+FLASH_LIT_RATIO = 0.7           # 比环境多出的照度到了上次的这个比例，就算亮了
 FLASH_RISE_RATIO = 1.1          # 还没有上次的记录时：比环境亮这么多倍（再加 10 lux）
 FLASH_BRIGHT_LUX = 1500         # 环境已经这么亮，补光灯几乎看不出差别，不必苦等它
 FLASH_RESEND_SEC = 1.0          # 这么久还没亮就补发一次开灯（弱 WiFi 丢包）
@@ -215,7 +215,9 @@ class Driver:
             if known and abs(ambient - known.ambient) > FLASH_AMBIENT_DRIFT * known.lux:
                 known = None
             if known:
-                level = known.lux * FLASH_LIT_RATIO
+                # 看比环境亮了多少，不看总照度：白天环境本身就可能超过总照度的七成，
+                # 那样灯还没亮（或只照亮半张）就会被当成亮了
+                level = ambient + (known.lux - known.ambient) * FLASH_LIT_RATIO
             elif ambient >= FLASH_BRIGHT_LUX:
                 level = 0
             else:

@@ -36,8 +36,8 @@ function fedWhen(text) {
     return t('fed_when_days', { days });
 }
 
-/** 服务端派生的下次提醒时间 → 极简短词："07:00" / "~明天" / "~后天" / "~3 天后"。 */
-function formatNextFeeding(next) {
+/** 下次喂食 / 浇水的时间 → 极简短词："07:00" / "~明天" / "~后天" / "~3 天后"。 */
+function formatNext(next) {
     if (!next || typeof next !== 'object') return '';
     const days = Number(next.days);
     if (!Number.isFinite(days) || days < 0) return '';
@@ -104,11 +104,18 @@ function waterStatus(data) {
     return escapeHtml(parts.join(' · '));
 }
 
-/** 土壤卡上的"约几天后浇水"。服务端没有足够先例时不下发，这里就什么都不显示。 */
-function wateringForecastLine(days) {
-    if (typeof days !== 'number') return '';
-    const text = days < 1 ? t('water_forecast_soon') : t('water_forecast').replace('{n}', Math.round(days));
-    return `<div class="card-subtitle">${escapeHtml(text)}</div>`;
+/** 土壤卡上的下次浇水，写法与喂食卡一致，含义放在悬停提示里。
+ *  服务端没有足够先例时不下发，这里就什么都不显示。 */
+function wateringForecastLine(daysFromNow) {
+    if (typeof daysFromNow !== 'number') return '';
+    const midnight = date => new Date(date.getFullYear(), date.getMonth(), date.getDate());
+    const now = new Date();
+    const due = new Date(now.getTime() + daysFromNow * 86400000);
+    const text = formatNext({
+        days: Math.round((midnight(due) - midnight(now)) / 86400000),
+        time: t('water_forecast_today'), estimated: true,
+    });
+    return `<div class="card-subtitle" title="${escapeHtml(t('water_forecast'))}">${escapeHtml(text)}</div>`;
 }
 
 export function renderDynamicCards(nodeData, globalData) {
@@ -206,7 +213,7 @@ export function renderDynamicCards(nodeData, globalData) {
         } else if (status === 'fed' || status === 'due') {
             if (nodeData.fed_time) parts.push(fedWhen(nodeData.fed_time));
         } else if (status === 'waiting' || status === 'skipped') {
-            const nextText = formatNextFeeding(nodeData.feeding_next);
+            const nextText = formatNext(nodeData.feeding_next);
             if (nextText) parts.push(nextText);
         }
 

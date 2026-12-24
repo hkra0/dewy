@@ -10,6 +10,7 @@ import pathlib
 import stat
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -62,6 +63,7 @@ class FlashCaptureTest(unittest.TestCase):
         self.driver = rpicam.Driver(flash_command=str(self.camera), timeout=10)
         self.events = []
         self.lamp_works = True
+        self.log_failure = patch.object(rpicam, "log_failure").start()     # 折叠状态是全局的，别跨用例
         patch.object(rpicam, "FLASH_RESEND_SEC", 0.2).start()
         patch.object(rpicam, "FLASH_GIVE_UP_SEC", 0.5).start()
         self.addCleanup(patch.stopall)
@@ -126,6 +128,37 @@ class FlashCaptureTest(unittest.TestCase):
         self.assertEqual(self.shoot(), "lit-auto")
         self.assertEqual(self.driver._exposure.ambient, 400)
 
+    def test_night_exposure_never_overexposes_a_brighter_scene(self):
+        self.scene(ambient=0, lamp=600)
+        self.shoot()
+        self.scene(ambient=90, lamp=600)            # 亮得不多：沿用，最多偏亮 15%
+        self.assertEqual(self.shoot(), "lit-fixed")
+        self.scene(ambient=100, lamp=600)           # 再亮就重新测光
+        self.assertEqual(self.shoot(), "lit-auto")
+
+    def test_bright_daylight_still_waits_for_the_lamp(self):
+        # 环境光占了总照度的大半时，也不能在灯亮之前就取画面
+        for ambient in (1450, 3000):
+            with self.subTest(ambient=ambient):
+                self.scene(ambient=ambient, lamp=600)
+                self.driver._exposure = None
+                self.shoot()
+
+                def slow_light_on():
+                    self.events.append("on")
+                    timer = threading.Timer(0.07, (self.root / "lamp").touch)
+                    timer.start()
+                    self.addCleanup(timer.join)
+
+                with patch.object(self, "light_on", slow_light_on):
+                    self.assertEqual(self.shoot(), "lit-fixed")
+
+    def test_dead_lamp_in_daylight_is_metered_for_daylight(self):
+        self.scene(ambient=2000, lamp=600)
+        self.shoot()
+        self.lamp_works = False
+        self.assertEqual(self.shoot(), "dark-auto")
+
     def test_changed_lamp_is_metered_again_next_time(self):
         self.shoot()
         self.scene(ambient=40, lamp=1200)           # 换了更亮的灯
@@ -135,8 +168,8 @@ class FlashCaptureTest(unittest.TestCase):
 
     def test_dead_lamp_still_yields_a_photo_and_is_not_remembered(self):
         self.lamp_works = False
-        with self.assertLogs(rpicam.logger, "WARNING"):
-            self.assertEqual(self.shoot(), "dark-auto")
+        self.assertEqual(self.shoot(), "dark-auto")
+        self.log_failure.assert_called_once()
         self.assertEqual(self.events, ["on", "on", "off"])      # 补发过一次
         self.assertIsNone(self.driver._exposure)
         self.lamp_works = True

@@ -14,7 +14,7 @@
 
 import logging
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import core.state as state
 import core.config as config
@@ -114,7 +114,27 @@ def watering_forecast(node_id):
                   past, drying.recent_temperature(ongoing))
         _forecast_cache[node_id] = cached
     _, line, past, temp_now = cached
-    return drying.days_until(past, soil, line, temp_now)
+    days = drying.days_until(past, soil, line, temp_now)
+    return None if days is None else _wait_for_window(cfg, days, datetime.now())
+
+
+def _in_window(cfg, hour):
+    """该整点是否在允许自动浇水的时间窗口内（支持跨天，如 22:00 ~ 06:00）。"""
+    start, end = cfg.get("start_hour", 6), cfg.get("end_hour", 20)
+    if start <= end:
+        return start <= hour < end
+    return hour >= start or hour < end
+
+
+def _wait_for_window(cfg, days, now):
+    """土壤变干的时刻若在窗口外，要等到下一次窗口开启才会真的浇。"""
+    due = now + timedelta(days=days)
+    if _in_window(cfg, due.hour):
+        return days
+    opens = due.replace(hour=cfg.get("start_hour", 6), minute=0, second=0, microsecond=0)
+    if opens < due:
+        opens += timedelta(days=1)
+    return (opens - now) / timedelta(days=1)
 
 
 def watering_forecasts():
@@ -511,17 +531,7 @@ def check_auto_watering(node_id, data, now):
             or safety["manual_stop"] or safety["sensor_interlock"]):
         return
 
-    # 2. 当前时刻在允许浇水的时间窗口内（支持跨天）
-    start = cfg.get("start_hour", 6)
-    end = cfg.get("end_hour", 20)
-    
-    if start <= end:
-        in_window = start <= now.hour < end
-    else:
-        # 跨天区间，如 22:00 ~ 06:00
-        in_window = now.hour >= start or now.hour < end
-        
-    if not in_window:
+    if not _in_window(cfg, now.hour):
         return
 
     min_interval = cfg.get("min_interval_hours", 12)

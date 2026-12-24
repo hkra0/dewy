@@ -77,6 +77,23 @@ vm.runInContext('renderDynamicCards(fixture, {})', context);
     assert.match(html, /<div class="card-subtitle">07:54<\/div>/);
 }
 
+// 土壤卡的下次浇水与喂食卡同一写法：按日历日算，只留短词，含义在悬停提示里
+{
+    const soilSubtitle = days => {
+        context.fixture = { soil_moisture: 69.6 };
+        context.globals = { watering_forecast: { [vm.runInContext('state.currentDevice', context)]: days } };
+        vm.runInContext('renderDynamicCards(fixture, globals)', context);
+        return element('dynamic-cards').innerHTML.match(/<div class="card-subtitle" title="预计下次浇水">([^<]*)<\/div>/)?.[1];
+    };
+    const now = new Date();
+    const atNoon = offset => (new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset, 12) - now) / 86400000;
+    assert.equal(soilSubtitle(0), '~今天');
+    assert.equal(soilSubtitle(atNoon(1)), '~明天');
+    assert.equal(soilSubtitle(atNoon(2)), '~后天');
+    assert.equal(soilSubtitle(atNoon(5)), '~5 天后');
+    assert.equal(soilSubtitle(undefined), undefined);
+}
+
 // 积温模式：未到提醒时极简显示——主值"暂不用喂"，副行仅极简预计时间，底部 3px 细进度条无赘词
 context.fixture = { feeding_state: 'waiting', fed: 0, fed_time: `${day(3)} 08:10`,
     feeding_mode: 'temperature_accumulation', feeding_score: 60, feeding_threshold: 120,

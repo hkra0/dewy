@@ -180,7 +180,8 @@ class WateringForecastTest(SeasonalCase):
 
     def setUp(self):
         super().setUp()
-        self.cfg["season_mode"] = "grow"
+        # 全天可浇：让这里的断言与跑测试的时刻无关，窗口另有用例
+        self.cfg.update(season_mode="grow", start_hour=0, end_hour=24)
         state.local_latest_data = {"main": {"soil_moisture": 70.0}}
         db.query_dry_downs.return_value = [dry_down(75, 70, 50, 30)] * 3 + [dry_down(72, 70)]
 
@@ -192,6 +193,18 @@ class WateringForecastTest(SeasonalCase):
         self.cfg["threshold"] = 50.0
         watering.clear_forecast_cache()
         self.assertEqual(watering.watering_forecasts(), {"main": 0.0})
+
+    def test_forecast_waits_for_the_watering_window(self):
+        cfg = {"start_hour": 6, "end_hour": 20}
+        hours = lambda days, now: round(watering._wait_for_window(cfg, days, now) * 24, 1)
+        self.assertEqual(hours(0, datetime(2026, 12, 24, 10)), 0)       # 窗口内：马上
+        self.assertEqual(hours(0, datetime(2026, 12, 24, 21)), 9)       # 今晚已过点：明早
+        self.assertEqual(hours(0, datetime(2026, 12, 24, 3)), 3)        # 凌晨：等到开窗
+        self.assertEqual(hours(1, datetime(2026, 12, 24, 10)), 24)
+        self.assertEqual(hours(1, datetime(2026, 12, 24, 23)), 31)
+        cfg = {"start_hour": 22, "end_hour": 6}                         # 跨天窗口
+        self.assertEqual(hours(0, datetime(2026, 12, 24, 23)), 0)
+        self.assertEqual(hours(0, datetime(2026, 12, 24, 10)), 12)
 
     def test_unfinished_dry_down_is_not_a_precedent(self):
         db.query_dry_downs.return_value = [dry_down(75, 70, 30), dry_down(75, 70, 30)]
