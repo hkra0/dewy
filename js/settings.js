@@ -36,6 +36,104 @@ function currentWaterConfig() {
     return (loadedConfig.auto_water || {})[state.currentDevice] || {};
 }
 
+// 各类植物的季节参数起点。只是常识性的初值：具体降多少合适取决于盆土与探头位置，
+// 所以存的都是相对量，不碰用户自己调好的主滑块。生长温度低于休眠温度 = 夏季休眠。
+const SEASON_PRESETS = {
+    deciduous: { grow: 18, rest: 10, threshold: 10, target: 10 },
+    evergreen: { grow: 20, rest: 12, threshold: 5, target: 5 },
+    succulent: { grow: 20, rest: 10, threshold: 15, target: 15 },
+    summer_dormant: { grow: 22, rest: 30, threshold: 10, target: 10 },
+};
+const SEASON_INPUTS = {
+    grow: 'cfg-season-grow-temp', rest: 'cfg-season-rest-temp',
+    threshold: 'cfg-season-threshold-drop', target: 'cfg-season-target-drop',
+};
+
+/** core/logic/season.py 的 current_activity() + lines() 的镜像，只供保存前的实时预览；
+ *  真正浇水用的是服务端那份。两边由 tests/season_cases.json 同一组用例钉住。 */
+export function seasonLines(cfg, meanTemp) {
+    let active = 1;
+    if (cfg.season_mode === 'rest') active = 0;
+    else if (cfg.season_mode === 'auto' && meanTemp != null) {
+        const span = cfg.season_grow_temp - cfg.season_rest_temp;
+        active = span === 0 ? (meanTemp >= cfg.season_grow_temp ? 1 : 0)
+            : Math.min(1, Math.max(0, (meanTemp - cfg.season_rest_temp) / span));
+    }
+    const { threshold, target_moisture: target } = cfg;
+    if (active >= 1) return { activity: 1, threshold, target };
+    const floor = Math.min(threshold, cfg.sensor_air_threshold ?? 15);
+    const low = Math.max(floor, threshold - (1 - active) * cfg.season_threshold_drop);
+    const high = Math.max(Math.min(target, low + 5), target - (1 - active) * cfg.season_target_drop);
+    return { activity: active, threshold: Math.round(low * 10) / 10, target: Math.round(high * 10) / 10 };
+}
+
+/** 从表单读出季节参数，保存与预览共用，两处的取值与夹紧规则才不会跑偏。 */
+function readSeasonForm() {
+    const num = (id, min, max, fallback) => {
+        const v = parseFloat(document.getElementById(id).value);
+        return Number.isFinite(v) ? Math.min(max, Math.max(min, v)) : fallback;
+    };
+    const mode = document.getElementById('cfg-season-mode').value;
+    return {
+        season_mode: ['auto', 'rest'].includes(mode) ? mode : 'grow',
+        season_grow_temp: num(SEASON_INPUTS.grow, -10, 45, 18),
+        season_rest_temp: num(SEASON_INPUTS.rest, -10, 45, 10),
+        season_threshold_drop: num(SEASON_INPUTS.threshold, 0, 50, 10),
+        season_target_drop: num(SEASON_INPUTS.target, 0, 50, 10),
+    };
+}
+
+/** 重算"现在实际会用哪两条线"，并收起当前模式用不到的输入框。
+ *  不调节时也给出"若选自动会是多少"，用户可以先观察一阵再决定要不要打开。 */
+export function updateSeasonPreview() {
+    const form = readSeasonForm();
+    const mode = form.season_mode;
+    document.getElementById('cfg-season-preset-row').classList.toggle('hidden', mode !== 'auto');
+    document.getElementById('cfg-season-temp-row').classList.toggle('hidden', mode !== 'auto');
+    document.getElementById('cfg-season-drop-row').classList.toggle('hidden', mode === 'grow');
+
+    const match = Object.keys(SEASON_PRESETS).find(id =>
+        Object.entries(SEASON_INPUTS).every(([k, input]) =>
+            parseFloat(document.getElementById(input).value) === SEASON_PRESETS[id][k]));
+    document.getElementById('cfg-season-preset').value = match || '';
+
+    const mean = (loadedConfig.watering_season || {})[state.currentDevice]?.mean_temp ?? null;
+    const lines = seasonLines({
+        ...currentWaterConfig(), ...form,
+        season_mode: mode === 'grow' ? 'auto' : mode,
+        threshold: parseFloat(document.getElementById('cfg-water-threshold').value) || 0,
+        target_moisture: parseFloat(document.getElementById('cfg-water-target').value) || 0,
+    }, mean);
+    const key = mode === 'rest' ? 'season_now_rest'
+        : mean == null ? (mode === 'auto' ? 'season_no_temp' : 'season_off') : `season_now_${mode}`;
+    document.getElementById('cfg-season-preview').innerText = t(key)
+        .replace('{temp}', mean ?? '--')
+        .replace('{activity}', Math.round(lines.activity * 100))
+        .replace('{low}', Math.round(lines.threshold))
+        .replace('{high}', Math.round(lines.target));
+}
+
+/** 选中植物类型：只填表单，保存后才生效。 */
+export function applySeasonPreset() {
+    const preset = SEASON_PRESETS[document.getElementById('cfg-season-preset').value];
+    if (!preset) return;
+    for (const [k, input] of Object.entries(SEASON_INPUTS)) document.getElementById(input).value = preset[k];
+    updateSeasonPreview();
+    showToast(t('preset_applied'), 'success');
+}
+
+function fillSeasonForm(water) {
+    const select = document.getElementById('cfg-season-preset');
+    select.innerHTML = ['', ...Object.keys(SEASON_PRESETS)].map(id =>
+        `<option value="${id}">${escapeHtml(t(id ? 'season_type_' + id : 'preset_custom'))}</option>`).join('');
+    document.getElementById('cfg-season-mode').value = water.season_mode ?? 'grow';
+    document.getElementById(SEASON_INPUTS.grow).value = water.season_grow_temp ?? 18;
+    document.getElementById(SEASON_INPUTS.rest).value = water.season_rest_temp ?? 10;
+    document.getElementById(SEASON_INPUTS.threshold).value = water.season_threshold_drop ?? 10;
+    document.getElementById(SEASON_INPUTS.target).value = water.season_target_drop ?? 10;
+    updateSeasonPreview();
+}
+
 function renderWateringSafety(status = {}) {
     wateringSafety = status;
     const manual = status.manual_stop === true;
@@ -151,6 +249,7 @@ function initDualSlider() {
         container.style.setProperty('--slider-max-ratio', String(maxVal / 100));
         // 两头都靠近右端时把下限旋钮抬到上层，避免视觉遮挡
         threshInput.style.zIndex = minVal > 50 ? '3' : '2';
+        updateSeasonPreview();      // 拖动滑块不触发 input 事件，得在这里带上
     }
 
     function applyRangeUpdate(source) {
@@ -368,6 +467,7 @@ export async function fetchConfig() {
         renderWateringSafety((data.watering_safety || {})[state.currentDevice] || {});
         
         initDualSlider();
+        fillSeasonForm(water);
         // 补光灯按节点分段（auto_light.<node>），表单只展示当前设备那一段。
         // 当前设备没有灯时整张卡片是隐藏的（navigation.js 看 caps.light），
         // 保存时也不会写这一段——见 saveConfig。
@@ -706,7 +806,8 @@ export async function saveConfig() {
             max_pulses: Math.min(30, Math.max(1, parseInt(document.getElementById('cfg-water-max-pulses').value) || 10)),
             min_interval_hours: Math.min(72, Math.max(1, parseInt(document.getElementById('cfg-water-min-interval').value) || 12)),
             start_hour: Math.min(23, Math.max(0, parseInt(document.getElementById('cfg-water-start-hour').value) || 6)),
-            end_hour: Math.min(23, Math.max(0, parseInt(document.getElementById('cfg-water-end-hour').value) || 20))
+            end_hour: Math.min(23, Math.max(0, parseInt(document.getElementById('cfg-water-end-hour').value) || 20)),
+            ...readSeasonForm()
         };
     }
 

@@ -104,6 +104,13 @@ function waterStatus(data) {
     return escapeHtml(parts.join(' · '));
 }
 
+/** 土壤卡上的"约几天后浇水"。服务端没有足够先例时不下发，这里就什么都不显示。 */
+function wateringForecastLine(days) {
+    if (typeof days !== 'number') return '';
+    const text = days < 1 ? t('water_forecast_soon') : t('water_forecast').replace('{n}', Math.round(days));
+    return `<div class="card-subtitle">${escapeHtml(text)}</div>`;
+}
+
 export function renderDynamicCards(nodeData, globalData) {
     const container = document.getElementById('dynamic-cards');
 
@@ -147,7 +154,7 @@ export function renderDynamicCards(nodeData, globalData) {
         // 浇了水湿度却没动：多半是水瓶空了。补水后湿度一上升，服务端会自动撤掉这条
         const supplyAlert = globalData.watering_alerts?.[state.currentDevice]
             ? `<div class="card-subtitle" style="color: var(--danger);">${escapeHtml(t('pump_supply_alert'))}</div>`
-            : '';
+            : wateringForecastLine(globalData.watering_forecast?.[state.currentDevice]);
         html += `<div class="flip-card${flippedClass}" id="soil-card" role="button" tabindex="0" onclick="toggleSoilView()">
             <div class="flip-card-inner">
                 <div class="flip-card-front card">

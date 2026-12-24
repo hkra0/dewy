@@ -508,6 +508,61 @@ def query_watering_response_samples(
     return results
 
 
+def query_daily_temperature(node_id, days):
+    """最近 days 天每天的平均气温：{几天前(本地日期): 均温}，供季节调节。
+
+    先按天平均再由调用方跨天平均：省电模式一小时才归档一次，直接对行取平均
+    会让采样密的那几天权重过大。
+    """
+    rows = query('''
+        SELECT CAST(julianday(date('now', 'localtime'))
+                    - julianday(date(timestamp, 'localtime')) AS INTEGER), AVG(temperature)
+        FROM node_data
+        WHERE node_id=? AND (is_anomaly = 0 OR is_anomaly IS NULL)
+          AND temperature IS NOT NULL AND timestamp >= datetime('now', ?)
+        GROUP BY 1
+    ''', (node_id, f"-{int(days)} days"))
+    return {int(ago): value for ago, value in rows}
+
+
+def query_dry_downs(node_id, limit=40, days=120, skip_hours=4):
+    """最近几次浇水之间的变干过程（旧 → 新），每段为 [(天, 湿度, 气温)]，按小时平均。
+
+    最后一段是上次浇水至今、还没走完的那段。浇完头几个小时水还在渗，不计入。
+    每段末尾补上触发下一次浇水的那个读数：它只记在浇水日志里，归档曲线停在它前面
+    一两个点，缺了它就永远看不到"曾经降到触发线"。
+    """
+    with get_conn() as conn:
+        waterings = conn.execute('''
+            SELECT CAST(julianday(timestamp) * 24 AS INTEGER), soil_before FROM watering_log
+            WHERE node_id=? AND timestamp >= datetime('now', ?)
+            ORDER BY timestamp DESC LIMIT ?
+        ''', (node_id, f"-{int(days)} days", int(limit) + 1)).fetchall()[::-1]
+        if not waterings:
+            return []
+        marks = [hour for hour, _ in waterings]
+        hours = conn.execute('''
+            SELECT CAST(julianday(timestamp) * 24 AS INTEGER) AS h, AVG(soil_moisture), AVG(temperature)
+            FROM node_data
+            WHERE node_id=? AND (is_anomaly = 0 OR is_anomaly IS NULL)
+              AND soil_moisture IS NOT NULL
+              AND timestamp >= datetime(? / 24.0)
+            GROUP BY h ORDER BY h
+        ''', (node_id, marks[0])).fetchall()
+
+    segments = [[] for _ in marks]
+    i = 0
+    for hour, value, temperature in hours:
+        while i + 1 < len(marks) and hour >= marks[i + 1]:
+            i += 1
+        if hour >= marks[i] + skip_hours:
+            segments[i].append((hour / 24.0, value, temperature))
+    for segment, (hour, soil_before) in zip(segments, waterings[1:]):
+        if segment and soil_before is not None:
+            segment.append((hour / 24.0, soil_before, None))
+    return segments
+
+
 def query_recent_auto_waterings(node_id, limit=10):
     """最近几次自动浇水会话（倒序），供水泵空转判定。
 

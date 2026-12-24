@@ -42,6 +42,9 @@ from core.logic import (
     node_capabilities,
     water_nodes,
     watering_alerts,
+    watering_forecasts,
+    season_status,
+    clear_forecast_cache,
     watering_safety_status,
     watering_block_reason,
     set_manual_emergency_stop,
@@ -202,6 +205,7 @@ def get_monitor_data(request: Request = None):
         "lights": {n: light_state(n)["status"] for n in light_nodes()},
         "light_health": {n: light_health(n) for n in light_nodes()},
         "watering_alerts": watering_alerts(),
+        "watering_forecast": watering_forecasts(),
         "system_health": get_system_stats(),
         "system": {"device": "Raspberry Pi Zero 2 WH", "status": "Healthy"},
     }
@@ -484,6 +488,7 @@ def get_config_endpoint(request: Request = None):
         effective[node_id] = {"on": f"{on_m//60:02d}:{on_m%60:02d}", "off": f"{off_m//60:02d}:{off_m%60:02d}"}
     res["effective_light_times"] = effective
     res["watering_safety"] = {n: watering_safety_status(n) for n in water_nodes()}
+    res["watering_season"] = {n: season_status(n) for n in water_nodes()}
     res["node_config_status"] = config_status()
     return res
 
@@ -498,6 +503,7 @@ def update_config(request: Request):
         validate_node_settings(cfg.get("node_settings", {}))
         old_ns = copy.deepcopy(config.global_config.get("node_settings", {}))
         config.save_config(cfg)
+        clear_forecast_cache()
         new_ns = config.global_config.get("node_settings", {})
 
         try:

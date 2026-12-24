@@ -1,0 +1,20 @@
+{
+  "_comment": "core/logic/season.py 与 js/settings.js seasonLines() 的共同用例。expect = [活跃度, 触发线, 目标线]",
+  "base": {"threshold": 35, "target_moisture": 60, "season_mode": "auto", "season_grow_temp": 18, "season_rest_temp": 10, "season_threshold_drop": 10, "season_target_drop": 10, "sensor_air_threshold": 15},
+  "cases": [
+    {"name": "warm: growing", "temp": 25, "expect": [1, 35, 60]},
+    {"name": "cold: dormant", "temp": 9.8, "expect": [0, 25, 50]},
+    {"name": "halfway", "temp": 14, "expect": [0.5, 30, 55]},
+    {"name": "off ignores temperature", "temp": 5, "cfg": {"season_mode": "grow"}, "expect": [1, 35, 60]},
+    {"name": "forced rest ignores temperature", "temp": 28, "cfg": {"season_mode": "rest"}, "expect": [0, 25, 50]},
+    {"name": "forced rest without history", "temp": null, "cfg": {"season_mode": "rest"}, "expect": [0, 25, 50]},
+    {"name": "no history keeps growing values", "temp": null, "expect": [1, 35, 60]},
+    {"name": "summer dormant in July", "temp": 30, "cfg": {"season_grow_temp": 22, "season_rest_temp": 30}, "expect": [0, 25, 50]},
+    {"name": "summer dormant in winter", "temp": 12, "cfg": {"season_grow_temp": 22, "season_rest_temp": 30}, "expect": [1, 35, 60]},
+    {"name": "equal temperatures act as a switch", "temp": 14.9, "cfg": {"season_grow_temp": 15, "season_rest_temp": 15}, "expect": [0, 25, 50]},
+    {"name": "trigger never drops into the probe-in-air range", "temp": 5, "cfg": {"season_threshold_drop": 30}, "expect": [0, 15, 50]},
+    {"name": "a line the user set below that range is kept", "temp": 5, "cfg": {"threshold": 10}, "expect": [0, 10, 50]},
+    {"name": "target stays above the trigger", "temp": 5, "cfg": {"season_threshold_drop": 0, "season_target_drop": 50}, "expect": [0, 35, 40]},
+    {"name": "narrow band is not widened", "temp": 5, "cfg": {"threshold": 58, "season_threshold_drop": 0}, "expect": [0, 58, 60]}
+  ]
+}

@@ -31,7 +31,7 @@ import {
 import { triggerWatering, toggleLight, toggleSoilView, toggleFeeding, initFeedingCardControls } from './js/dashboard.js';
 import { fetchHDImage, closeHD, initModalDismiss } from './js/camera.js';
 import { initKeyboardActivation } from './js/ui.js';
-import { toggleLightMode, toggleSettingsGroup, retakeTodayPhoto, togglePumpEmergencyStop } from './js/settings.js';
+import { toggleLightMode, toggleSettingsGroup, retakeTodayPhoto, togglePumpEmergencyStop, updateSeasonPreview, applySeasonPreset } from './js/settings.js';
 import {
     toggleTimelinePlay,
     seekTimeline,
@@ -67,6 +67,8 @@ Object.assign(window, {
     saveConfigAndRefresh,   // 保存 + 重算显隐（见 navigation.js），不是裸的 saveConfig
     retakeTodayPhoto,
     togglePumpEmergencyStop,
+    updateSeasonPreview,
+    applySeasonPreset,
     triggerWatering,
     toggleLight,          // 由 dashboard.js 生成的卡片 HTML 内联调用
     toggleFeeding,        // 点击鱼缸喂食卡片记录喂食 / 撤销当日喂食或跳过

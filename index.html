@@ -405,6 +405,48 @@
                                 </div>
                                 <div class="form-desc" data-i18n="water_threshold_hint" style="margin-top: 8px;"></div>
                             </div>
+                            <!-- 季节调节：上面的滑块是生长期的值，休眠期在此基础上调低。
+                                 预览行随表单实时变化（settings.js updateSeasonPreview）。 -->
+                            <div class="form-row-stacked season-rows" oninput="updateSeasonPreview()">
+                                <div class="form-row">
+                                    <label for="cfg-season-mode" data-i18n="season_mode">Seasonal Adjustment</label>
+                                    <select id="cfg-season-mode" class="form-select">
+                                        <option value="grow" data-i18n="season_grow">Off (growing)</option>
+                                        <option value="auto" data-i18n="season_auto">Auto by temperature</option>
+                                        <option value="rest" data-i18n="season_rest">Dormant</option>
+                                    </select>
+                                </div>
+                                <div class="form-row" id="cfg-season-preset-row">
+                                    <label for="cfg-season-preset" data-i18n="season_preset">Plant Type</label>
+                                    <!-- 必须是 oninput：它先于 change 触发并冒泡到外层的预览，
+                                         预览会按尚未改动的表单把下拉框拨回旧类型 -->
+                                    <select id="cfg-season-preset" class="form-select"
+                                        oninput="applySeasonPreset()"></select>
+                                </div>
+                                <div class="form-row multi-input" id="cfg-season-temp-row">
+                                    <label data-i18n="season_temps">Grows / Rests At</label>
+                                    <div class="input-group-row">
+                                        <input type="number" id="cfg-season-grow-temp" class="form-input form-input--sm"
+                                            min="-10" max="45" step="1" data-i18n-aria="season_grow_temp">
+                                        <span class="separator">/</span>
+                                        <input type="number" id="cfg-season-rest-temp" class="form-input form-input--sm"
+                                            min="-10" max="45" step="1" data-i18n-aria="season_rest_temp">
+                                        <span>℃</span>
+                                    </div>
+                                </div>
+                                <div class="form-row multi-input" id="cfg-season-drop-row">
+                                    <label data-i18n="season_drops">Lower Trigger / Target By</label>
+                                    <div class="input-group-row">
+                                        <input type="number" id="cfg-season-threshold-drop" class="form-input form-input--sm"
+                                            min="0" max="50" step="1" data-i18n-aria="season_threshold_drop">
+                                        <span class="separator">/</span>
+                                        <input type="number" id="cfg-season-target-drop" class="form-input form-input--sm"
+                                            min="0" max="50" step="1" data-i18n-aria="season_target_drop">
+                                        <span>%</span>
+                                    </div>
+                                </div>
+                                <div class="form-desc" id="cfg-season-preview" aria-live="polite"></div>
+                            </div>
                             <div class="form-row-stacked">
                                 <label data-i18n="water_pulse_config" style="margin-bottom: 6px;">Pulse Config</label>
                                 <div class="input-group-row" style="flex-wrap: wrap;">

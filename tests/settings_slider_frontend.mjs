@@ -173,10 +173,47 @@ assert.equal(await vm.runInContext('saveConfig()', context), true);
 assert.equal(sent.auto_water.main.threshold, 80);
 assert.equal(sent.auto_water.main.target_moisture, 85);
 
+// 5b. 季节调节：预览公式必须与 core/logic/season.py 一致（同一组用例）
+const season = JSON.parse(fs.readFileSync(new URL('./season_cases.json', import.meta.url), 'utf8'));
+for (const c of season.cases) {
+    context.__case = { cfg: { ...season.base, ...c.cfg }, temp: c.temp };
+    const r = vm.runInContext('seasonLines(__case.cfg, __case.temp)', context);
+    assert.deepEqual([r.activity, r.threshold, r.target], c.expect, c.name);
+}
+
+// 5c. 预览跟着表单走；选植物类型只填表单；保存时夹紧、非法模式退回"不调节"
+vm.runInContext(`loadedConfig = { auto_water: { main: { sensor_air_threshold: 15 } },
+    watering_season: { main: { mean_temp: 9.8 } } }`, context);
+element('cfg-water-threshold').value = '35';
+element('cfg-water-target').value = '60';
+vm.runInContext('fillSeasonForm({ season_mode: "auto" })', context);
+assert.match(element('cfg-season-preview').innerText, /9\.8℃.*0%.*25%.*50%/);
+assert.equal(element('cfg-season-preset').value, 'deciduous');
+element('cfg-season-preset').value = 'evergreen';
+vm.runInContext('applySeasonPreset()', context);
+assert.match(element('cfg-season-preview').innerText, /30%.*55%/);
+element('cfg-season-target-drop').value = '7';
+vm.runInContext('updateSeasonPreview()', context);
+assert.equal(element('cfg-season-preset').value, '');
+element('cfg-season-mode').value = 'grow';
+vm.runInContext('updateSeasonPreview()', context);
+assert.match(element('cfg-season-preview').innerText, /若改为自动.*30%/);
+assert.equal(element('cfg-season-drop-row').classList.contains('hidden'), true);
+element('cfg-season-mode').value = 'rest';
+element('cfg-season-target-drop').value = '900';
+assert.equal(await vm.runInContext('saveConfig()', context), true);
+assert.equal(sent.auto_water.main.season_mode, 'rest');
+assert.equal(sent.auto_water.main.season_target_drop, 50);
+element('cfg-season-mode').value = '0';
+assert.equal(await vm.runInContext('saveConfig()', context), true);
+assert.equal(sent.auto_water.main.season_mode, 'grow');
+
 // 6. 检查 index.html 与 style.css 的关键跨浏览器回归约束
 const html = fs.readFileSync(new URL('../index.html', import.meta.url), 'utf8');
 assert.match(html, /<input[^>]+type="number"[^>]+id="water-thresh-val"/);
 assert.match(html, /<input[^>]+type="number"[^>]+id="water-target-val"/);
+// 用 onchange 的话，先冒泡的 input 会让预览把下拉框拨回旧类型，选了没反应
+assert.match(html, /<select id="cfg-season-preset"[^>]+oninput="applySeasonPreset\(\)"/);
 const css = fs.readFileSync(new URL('../style.css', import.meta.url), 'utf8');
 assert.match(css, /::-moz-range-thumb/);
 assert.match(css, /touch-action:\s*none/);

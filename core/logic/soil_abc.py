@@ -12,6 +12,7 @@ import logging
 import core.config as config
 import core.database as db
 import core.state as state
+from core.logic.watering import lowest_recent_target
 from hardware import soil_calibration
 
 logger = logging.getLogger(__name__)
@@ -41,9 +42,13 @@ def _allow_drier_update(node_id, calib_cfg):
     min_target = calib_cfg.get("drier_min_target")
     if min_target is None:
         min_target = DEFAULT_DRIER_MIN_TARGET
-    target = aw.get("target_moisture")
-    if target is not None and float(target) < float(min_target):
-        return False, f"当前浇水目标 {float(target):.1f}% < {float(min_target):.1f}%（控水期）"
+    if aw.get("target_moisture") is None:
+        return True, None
+    # 看整个统计窗口里最低的目标线，季节调节会在休眠期把它往下拉
+    target = lowest_recent_target(node_id, int(calib_cfg.get("window_days") or
+                                               soil_calibration.DEFAULT_WINDOW_DAYS))
+    if target < float(min_target):
+        return False, f"统计窗口内浇水目标最低 {target:.1f}% < {float(min_target):.1f}%（控水期）"
     return True, None
 
 

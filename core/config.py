@@ -47,6 +47,14 @@ WATER_DEFAULTS = {
     # 由历史浇水自动学习"现在停泵，2–3 小时后会稳定在多少"，按预测值而不是
     # 瞬时读数判断是否达到 target_moisture（见 core/logic/watering_model.py）。
     "overshoot_compensation": True,
+    # 季节调节（见 core/logic/season.py）。grow=不调节，auto=按 14 天均温，rest=强制休眠。
+    # 休眠期用"比生长期低几个百分点"表示而不是绝对值：百分比读数随土质与探头位置
+    # 而变，相对量才能在不同盆之间通用，用户挪动主滑块时休眠线也会跟着走。
+    "season_mode": "grow",
+    "season_grow_temp": 18.0,
+    "season_rest_temp": 10.0,
+    "season_threshold_drop": 10.0,
+    "season_target_drop": 10.0,
 }
 # 单个节点的补光灯配置。actuator_id 是该节点上灯的执行器 id。
 LIGHT_DEFAULTS = {

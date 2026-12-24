@@ -4,7 +4,8 @@
 各节点的阈值、学到的浇水响应与安全状态互不影响。
 
 脉冲浇水流程：
-  触发条件：soil_moisture < threshold（触发下限）且距上次浇水超过 min_interval_hours
+  触发条件：soil_moisture < 触发线且距上次浇水超过 min_interval_hours
+            （触发线与目标线会随季节下调，见 season.py）
   执行过程：循环（最多 max_pulses 次）→ 启泵 duration 秒 → 等待 pulse_interval 秒
             → 读取实时土壤湿度 → 预测稳定后的湿度 → 达到 target_moisture 即停止
   安全机制：最大脉冲数限制防止传感器故障导致无限泵水；
@@ -19,7 +20,7 @@ import core.state as state
 import core.config as config
 import core.database as db
 from core.logfold import log_failure
-from core.logic import watering_model
+from core.logic import drying, season, watering_model
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +35,10 @@ SUPPLY_PROBE_PULSES = 3         # 打到第几个脉冲仍没动静就停；疑�
 SUPPLY_RESPONSIVE_RISE = 10.0   # 该节点历史瞬时上升达到此值，才敢在会话中途就判空转
 SUPPLY_SETTLE_HOURS = 3.0       # 探头滞后的节点，要等水渗到探头之后才能下结论
 SUPPLY_LOOKBACK = 10
+
+# "几天后浇水"要翻几十天的历史，而前端 30 秒轮询一次、归档 10 分钟才一条。
+FORECAST_CACHE_SEC = 600
+_forecast_cache = {}
 
 
 def water_config(node_id):
@@ -58,6 +63,78 @@ def pump_actuator_id(node_id):
     因此可在 data/config.json 的 auto_water.<node_id>.actuator_id 里改。
     """
     return (water_config(node_id) or {}).get("actuator_id", DEFAULT_PUMP_ACTUATOR_ID)
+
+
+def season_status(node_id):
+    """该节点当前的季节状态与实际生效的两条线。
+
+    取浇水线一律走这里，不要直接读配置里的 threshold / target_moisture——
+    那是用户为生长期设定的值，休眠期实际用的更低。
+    查库失败时退回用户设定的原值：季节调节是锦上添花，不能因此浇不了水。
+    """
+    cfg = water_config(node_id)
+    mean = None
+    try:
+        mean = season.mean_temperature(db.query_daily_temperature(node_id, season.WINDOW_DAYS))
+    except Exception as e:
+        log_failure(logger, f"water:season:{node_id}",
+                    "查询近期气温失败，浇水线按生长期处理 (Node: %s): %s", node_id, e)
+    active = season.current_activity(cfg, mean)
+    threshold, target = season.lines(cfg, active)
+    return {"mode": cfg.get("season_mode", "grow"), "activity": round(active, 2),
+            "mean_temp": None if mean is None else round(mean, 1),
+            "threshold": threshold, "target": target}
+
+
+def lowest_recent_target(node_id, days):
+    """最近 days 天里用过的最低目标线，供 ABC 判断这段时间有没有真的浇透过。
+
+    只看今天不够：开春刚恢复生长期时，统计窗口里仍全是冬天控水的读数。
+    """
+    cfg = water_config(node_id)
+    if cfg.get("season_mode", "grow") != "auto":
+        return season.lines(cfg, season.current_activity(cfg, None))[1]
+    daily = db.query_daily_temperature(node_id, days + season.WINDOW_DAYS)
+    return min(season.lines(cfg, season.current_activity(cfg, season.mean_temperature(daily, end)))[1]
+               for end in range(days + 1))
+
+
+def watering_forecast(node_id):
+    """预计还有几天自动浇水；不会自动浇或没有先例可循时返回 None。"""
+    cfg = water_config(node_id)
+    soil = (state.local_latest_data.get(node_id) or {}).get("soil_moisture")
+    if not cfg["enabled"] or soil is None or watering_block_reason(node_id):
+        return None
+    now = time.monotonic()
+    cached = _forecast_cache.get(node_id)
+    if cached is None or now >= cached[0]:
+        # 最后一段是还没走完的这次：不能当先例，只取它的近期气温
+        *past, ongoing = db.query_dry_downs(node_id) or [[]]
+        cached = (now + FORECAST_CACHE_SEC, season_status(node_id)["threshold"],
+                  past, drying.recent_temperature(ongoing))
+        _forecast_cache[node_id] = cached
+    _, line, past, temp_now = cached
+    return drying.days_until(past, soil, line, temp_now)
+
+
+def watering_forecasts():
+    """各节点预计几天后浇水，供前端显示。单个节点失败不影响其它。"""
+    result = {}
+    for node_id in water_nodes():
+        try:
+            days = watering_forecast(node_id)
+        except Exception as e:
+            log_failure(logger, f"water:forecast:{node_id}",
+                        "估算下次浇水失败 (Node: %s): %s", node_id, e)
+            continue
+        if days is not None:
+            result[node_id] = round(days, 1)
+    return result
+
+
+def clear_forecast_cache():
+    """配置变了（触发线、季节模式），下次轮询重新估算。"""
+    _forecast_cache.clear()
 
 
 def watering_safety_status(node_id):
@@ -317,7 +394,7 @@ def pulse_watering(node_id, soil_before):
     """
     cfg = water_config(node_id)
     duration = cfg["duration"]
-    target = float(cfg.get("target_moisture", 85.0))
+    target = season_status(node_id)["target"]
     interval = cfg.get("pulse_interval", 60)
     max_pulses = cfg.get("max_pulses", 10)
 
@@ -421,7 +498,7 @@ def check_auto_watering(node_id, data, now):
     1. 该节点配了水泵且自动浇水已启用、未处于省电模式
     2. 当前时刻在 start_hour 和 end_hour 组成的时间窗口内
     3. 距上次浇水已超过 min_interval_hours
-    4. 当前土壤湿度 < threshold（触发下限）
+    4. 当前土壤湿度 < 触发线（经季节调节，见 season_status）
     满足以上全部条件后执行脉冲浇水。
     """
     cfg = water_config(node_id)
@@ -451,5 +528,6 @@ def check_auto_watering(node_id, data, now):
     if not can_water_now(node_id, min_interval):
         return
 
-    if soil_pct is not None and soil_pct < cfg["threshold"]:
+    if soil_pct is not None and soil_pct < season_status(node_id)["threshold"]:
         pulse_watering(node_id, soil_pct)
+        clear_forecast_cache()
