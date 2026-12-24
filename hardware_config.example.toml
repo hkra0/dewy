@@ -114,6 +114,7 @@ topic = "YOUR_MQTT_RELAY_TOPIC"
 [nodes.main.camera]
 driver = "rpicam"           # Raspberry Pi CSI camera
 # command = "rpicam-jpeg"   # "libcamera-jpeg" on Bullseye and older
+# flash_command = "rpicam-vid"  # Brief flash instead of a long fill light; "" disables it
 # vflip = true
 # hflip = true
 # hq_width = 2592

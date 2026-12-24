@@ -1,19 +1,20 @@
-"""拍照的唯一入口：独占相机 → 点亮补光灯并等它真的亮 → 拍 → 关灯。
+"""拍照的唯一入口：独占相机 → 借用补光灯 → 拍 → 关灯。
 
-实时预览、高清抓拍、每日照片、手动重拍都走这里。顺序不能换：
+实时预览、高清抓拍、每日照片、手动重拍都走这里。两种补光方式：
 
-- **先拿 camera_lock 再开灯**。反过来的话，另一张正在拍时这边的灯会先闪完，
-  等轮到自己曝光时灯早灭了。
-- **灯一直亮到拍完**，而不是"亮 N 秒"。相机进程的启动时间不可预知：
-  Pi Zero 2 W 上热启动约 1.2 秒，页缓存被挤掉之后的冷启动要慢得多，
-  任何写死的秒数都只是在赌它够快。
+- **闪拍**（驱动实现了 `capture_with_flash`，内置的 rpicam 就是）：相机先起好，
+  再开灯，看到画面亮了立刻取一帧并关灯，灯只闪一下。
+- **普通拍法**（其它相机，或闪拍失败时的退路）：开灯 → 等插座回报已亮 → 拍 → 关灯。
+
+不论哪种，**都要先拿 camera_lock 再开灯**，否则排队的那次会对着别人的曝光白闪一下；
+也**都不能写死"亮 N 秒"**：相机的启动时间不可预知，冷启动时必然是灯先灭。
 """
 
 import logging
 import os
 
 import core.state as state
-from core.logic.light import fill_light_during_capture
+from core.logic.light import fill_light_for_capture
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +38,12 @@ def capture_photo(path, hq=False, requested_at=None):
         # 拍摄期间 /api/light 会挡掉对这盏灯的手动切换
         state.camera_in_progress = True
         try:
-            with fill_light_during_capture():
+            with fill_light_for_capture() as lamp:
+                if lamp:
+                    flash = getattr(camera, "capture_with_flash", None)
+                    if flash and not lamp.offline and flash(path, lamp.on, lamp.off, hq=hq):
+                        return True
+                    lamp.on_and_wait()
                 return bool(camera.capture(path, hq=hq))
         finally:
             state.camera_in_progress = False

@@ -29,10 +29,15 @@ DEFAULT_OFF_MINUTES = 21 * 60 + 30  # 兜底：21:30
 LIGHT_ACK_TIMEOUT_SEC = 15          # 下发指令/查询后超过该秒数未收到回报，判为离线
 LIGHT_LWT_LOG_DEBOUNCE_SEC = 15     # LWT 瞬时抖动日志防抖：持续离线满该秒数才记告警与恢复日志
 
-# 拍照补光。灯由 fill_light_during_capture 在拍完后主动关掉；下面的 FAILSAFE 只是
-# 交给插座自己计时的兜底——关灯指令丢包、或本进程中途退出时灯不会一直亮着。
-# 必须盖住"等回报 + 相机超时(rpicam 默认 20 秒)"，且不超过插座固件的 30 秒上限。
+# 拍照补光。灯总是拍完就主动关掉；两个 FAILSAFE 只是交给插座自己计时的兜底——
+# 关灯指令丢包、或本进程中途退出时灯不会一直亮着。
+# 闪拍：相机盯着画面，灯一亮就拍，正常只亮不到 1 秒（重新测光时约 1–2 秒）。
+FLASH_FAILSAFE_SEC = 8
+# 普通拍法：必须盖住"等回报 + 相机超时(rpicam 默认 20 秒)"，且不超过插座固件的 30 秒上限。
 FILL_LIGHT_FAILSAFE_SEC = 28
+# 弱 WiFi 下插座的回报会晚几秒才到。关灯后仍要忽略这么久，否则迟到的那条"已亮"
+# 会被当成用户开了灯。
+FILL_LIGHT_ECHO_SEC = 10
 FILL_LIGHT_ACK_TIMEOUT_SEC = 2.0    # 每次等"已亮"回报的时长，超时补发一次
 FILL_LIGHT_ATTEMPTS = 2
 FILL_LIGHT_SETTLE_SEC = 0.3         # 收到回报后留给灯具达到稳定亮度的时间
@@ -457,45 +462,80 @@ def set_light(node_id, on, retain=True):
     return ok
 
 
-def _turn_on_fill_light(node_id, actuator_id, ls):
-    """点亮补光灯并等插座回报"已亮"。返回是否下发成功（不代表已确认亮起）。"""
-    sent_at = time.time()
-    # 灯拍完就灭，期间插座回报的 "ON" 不代表用户开了灯
-    ls["ignore_feedback_until"] = sent_at + FILL_LIGHT_FAILSAFE_SEC + 3
+class _FillLight:
+    """拍照期间借用的补光灯。只负责开、关与等回报，何时开关由拍照流程决定。"""
 
-    def send():
-        return state.hardware_manager.trigger_actuator(
-            node_id, actuator_id, mqtt_client=state.global_mqtt_client,
-            duration=FILL_LIGHT_FAILSAFE_SEC)
+    def __init__(self, node_id, actuator_id):
+        self.node_id = node_id
+        self._actuator_id = actuator_id
+        self._state = light_state(node_id)
+        self._sent_at = None
 
-    if not send():
-        ls["ignore_feedback_until"] = 0
+    @property
+    def offline(self):
+        """已知插座离线：指令仍可照发（万一刚恢复），但不值得等它亮。"""
+        return light_health(self.node_id)["online"] is False
+
+    def _trigger(self, **kwargs):
+        try:
+            return state.hardware_manager.trigger_actuator(
+                self.node_id, self._actuator_id, mqtt_client=state.global_mqtt_client, **kwargs)
+        except Exception as e:
+            logger.warning("拍照补光指令下发失败: %s", e)
+            return False
+
+    def on(self, failsafe=FLASH_FAILSAFE_SEC):
+        """点亮，最多亮 failsafe 秒（插座自己计时兜底）。可重复调用。"""
+        now = time.time()
+        # 灯拍完就灭，期间插座回报的 "ON" 不代表用户开了灯
+        self._state["ignore_feedback_until"] = now + failsafe + FILL_LIGHT_ECHO_SEC
+        if self._trigger(duration=failsafe):
+            self._sent_at = self._sent_at or now
+            return True
+        if self._sent_at is None:
+            self._state["ignore_feedback_until"] = 0
         return False
-    if light_health(node_id)["online"] is False:
-        return True     # 已知离线：指令照发（万一刚恢复），但没必要干等回报
-    if ls.get("last_feedback_at") is None:
-        time.sleep(FILL_LIGHT_BLIND_WAIT_SEC)
-        return True
 
-    def lit():
-        return ls.get("reported") == "ON" and ls.get("reported_at", 0) >= sent_at
+    def off(self):
+        """关掉。没开过、或已经关过时什么都不做。"""
+        if self._sent_at is None:
+            return
+        self._sent_at = None
+        # 只在确知灯原本是关着的时候主动关。拍摄期间定时器把灯切成常亮（status
+        # 变 ON）就留着；状态未知（"--"）时交给插座到时自行恢复原状。
+        if self._state["status"] == "OFF" and self._trigger(state=False):
+            self._state["ignore_feedback_until"] = time.time() + FILL_LIGHT_ECHO_SEC
 
-    for attempt in range(FILL_LIGHT_ATTEMPTS):
-        if attempt:
-            send()      # 弱 WiFi 下单次丢包很常见，重发是幂等的
-        with _reported_cond:
-            if _reported_cond.wait_for(lit, timeout=FILL_LIGHT_ACK_TIMEOUT_SEC):
-                time.sleep(FILL_LIGHT_SETTLE_SEC)
-                log_recovery(logger, f"light:fill:{node_id}", "✅ 节点 %s 拍照补光已恢复", node_id)
-                return True
-    log_failure(logger, f"light:fill:{node_id}",
-                "⚠️ 节点 %s 补光灯没有回报已点亮，照片可能偏暗", node_id)
-    return True
+    def on_and_wait(self):
+        """点亮并等插座回报"已亮"，给不会自己看画面的相机用。"""
+        if not self.on(FILL_LIGHT_FAILSAFE_SEC):
+            return
+        sent_at, ls = self._sent_at, self._state
+        if self.offline:
+            return
+        if ls.get("last_feedback_at") is None:
+            time.sleep(FILL_LIGHT_BLIND_WAIT_SEC)
+            return
+
+        def lit():
+            return ls.get("reported") == "ON" and ls.get("reported_at", 0) >= sent_at
+
+        for attempt in range(FILL_LIGHT_ATTEMPTS):
+            if attempt:
+                self.on(FILL_LIGHT_FAILSAFE_SEC)    # 弱 WiFi 下单次丢包很常见，重发是幂等的
+            with _reported_cond:
+                if _reported_cond.wait_for(lit, timeout=FILL_LIGHT_ACK_TIMEOUT_SEC):
+                    time.sleep(FILL_LIGHT_SETTLE_SEC)
+                    log_recovery(logger, f"light:fill:{self.node_id}",
+                                 "✅ 节点 %s 拍照补光已恢复", self.node_id)
+                    return
+        log_failure(logger, f"light:fill:{self.node_id}",
+                    "⚠️ 节点 %s 补光灯没有回报已点亮，照片可能偏暗", self.node_id)
 
 
 @contextmanager
-def fill_light_during_capture():
-    """拍照期间点亮补光灯：进入时等灯真的亮起，退出时关掉。
+def fill_light_for_capture():
+    """借用补光灯拍一张：给出 _FillLight，不需要或不能补光时给出 None；退出时确保关灯。
 
     只由 `camera.capture_photo()` 使用，且必须在持有 camera_lock 之后进入。
     不要退回"让灯亮 N 秒然后赶紧拍"的写法：灯亮多久与相机多久才曝光
@@ -511,28 +551,13 @@ def fill_light_during_capture():
     cfg = light_config(node_id)
     enabled = config.global_config.get("camera", {}).get("fill_light", True)
     if not enabled or cfg is None or light_state(node_id)["status"] == "ON" or not is_mqtt_connected():
-        yield False
+        yield None
         return
-
-    ls = light_state(node_id)
-    actuator_id = cfg.get("actuator_id", "light")
-    lit = False
+    lamp = _FillLight(node_id, cfg.get("actuator_id", "light"))
     try:
-        lit = _turn_on_fill_light(node_id, actuator_id, ls)
-    except Exception as e:
-        logger.warning("拍照前临时补光失败: %s", e)
-    try:
-        yield lit
+        yield lamp
     finally:
-        # 只在确知灯原本是关着的时候主动关。拍摄期间定时器把灯切成常亮（status
-        # 变 ON）就留着；状态未知（"--"）时交给插座到时自行恢复原状。
-        if lit and ls["status"] == "OFF":
-            try:
-                if state.hardware_manager.trigger_actuator(
-                        node_id, actuator_id, mqtt_client=state.global_mqtt_client, state=False):
-                    ls["ignore_feedback_until"] = time.time() + 3
-            except Exception as e:
-                logger.warning("拍照后关闭补光失败，将由插座自行熄灭: %s", e)
+        lamp.off()
 
 
 def apply_light_schedule(now, force_republish=True):

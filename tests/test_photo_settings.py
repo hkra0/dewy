@@ -64,7 +64,7 @@ class FakePlug:
 
 
 class FillLightDuringCaptureTest(unittest.TestCase):
-    """core.logic.light.fill_light_during_capture —— 拍照期间的临时补光。"""
+    """core.logic.light.fill_light_for_capture —— 拍照期间借用的补光灯。"""
 
     def setUp(self):
         config.global_config = photo_config()
@@ -87,9 +87,11 @@ class FillLightDuringCaptureTest(unittest.TestCase):
         config.global_config = {}
 
     def shoot(self):
-        """进出一次补光，返回 (上下文给出的值, 曝光那一刻灯是否亮着)。"""
-        with light.fill_light_during_capture() as lit:
-            return lit, self.plug.lit
+        """按普通拍法进出一次补光，返回 (是否借到灯, 曝光那一刻灯是否亮着)。"""
+        with light.fill_light_for_capture() as lamp:
+            if lamp:
+                lamp.on_and_wait()
+            return lamp is not None, self.plug.lit
 
     def test_light_stays_on_until_the_capture_is_done(self):
         self.assertEqual(self.shoot(), (True, True))
@@ -145,12 +147,14 @@ class FillLightDuringCaptureTest(unittest.TestCase):
 
     def test_light_is_turned_off_even_if_the_camera_fails(self):
         with self.assertRaises(RuntimeError):
-            with light.fill_light_during_capture():
+            with light.fill_light_for_capture() as lamp:
+                lamp.on()
                 raise RuntimeError("camera died")
         self.assertEqual(self.plug.actions, ["pulse", "off"])
 
     def test_schedule_turning_on_mid_capture_keeps_the_light(self):
-        with light.fill_light_during_capture():
+        with light.fill_light_for_capture() as lamp:
+            lamp.on()
             light.light_state("main")["status"] = "ON"      # 定时器到点开灯
         self.assertEqual(self.plug.actions, ["pulse"])
 
@@ -184,14 +188,40 @@ class FillLightDuringCaptureTest(unittest.TestCase):
 
     def test_reports_during_capture_do_not_change_the_user_facing_state(self):
         # 灯会自己灭，期间插座回报的 ON 不是用户的意图
-        with light.fill_light_during_capture():
+        with light.fill_light_for_capture() as lamp:
+            lamp.on()
             light.record_light_feedback("main", "ON")
             self.assertEqual(light.light_state("main")["status"], "OFF")
 
     def test_hardware_failure_does_not_raise(self):
         # 补光失败只是照片偏暗，不该让拍照整个失败
         self.hm.trigger_actuator.side_effect = RuntimeError("mqtt down")
-        self.assertEqual(self.shoot()[0], False)
+        self.assertEqual(self.shoot(), (True, False))
+        self.assertEqual(light.light_state("main")["ignore_feedback_until"], 0)
+
+    def test_flash_turns_off_early_and_only_once(self):
+        # 相机取到画面就关灯，不等文件写完；退出时不该再关一次
+        with light.fill_light_for_capture() as lamp:
+            lamp.on()
+            lamp.off()
+            self.assertFalse(self.plug.lit)
+        self.assertEqual(self.plug.actions, ["pulse", "off"])
+
+    def test_unused_light_is_not_touched(self):
+        with light.fill_light_for_capture():
+            pass
+        self.assertEqual(self.plug.log, [])
+
+    def test_late_report_after_a_flash_is_not_taken_as_user_intent(self):
+        # 实测弱 WiFi 下"已亮"的回报最晚 6 秒才到，那时灯早关了
+        with light.fill_light_for_capture() as lamp:
+            lamp.on()
+        light.record_light_feedback("main", "ON", time.time() + 6)
+        self.assertEqual(light.light_state("main")["status"], "OFF")
+
+    def test_flash_failsafe_covers_waiting_and_metering(self):
+        from hardware.drivers import rpicam
+        self.assertGreater(light.FLASH_FAILSAFE_SEC, rpicam.FLASH_GIVE_UP_SEC + 3)
 
     def test_uses_the_light_on_the_camera_node(self):
         # 点的是相机所在节点的灯，执行器 id 取该节点的配置
@@ -221,7 +251,8 @@ class CapturePhotoTest(unittest.TestCase):
         self.events = []
         state.camera_lock = threading.Lock()
         state.camera_in_progress = False
-        self.camera = MagicMock()
+        # 只实现 capture 的相机（USB / 网络摄像头）；闪拍的用例自己加上 capture_with_flash
+        self.camera = MagicMock(spec=["capture"])
         self.camera.capture.side_effect = self._capture
         state.hardware_manager = MagicMock()
         state.hardware_manager.get_camera.return_value = self.camera
@@ -229,11 +260,12 @@ class CapturePhotoTest(unittest.TestCase):
         @contextlib.contextmanager
         def fake_light():
             self.assertTrue(state.camera_lock.locked(), "必须先独占相机再开灯")
-            self.events.append("light on")
-            yield True
+            self.lamp = MagicMock(offline=False)
+            self.lamp.on_and_wait.side_effect = lambda: self.events.append("light on")
+            yield self.lamp
             self.events.append("light off")
 
-        patch.object(camera_logic, "fill_light_during_capture", fake_light).start()
+        patch.object(camera_logic, "fill_light_for_capture", fake_light).start()
         self.addCleanup(patch.stopall)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -249,6 +281,40 @@ class CapturePhotoTest(unittest.TestCase):
         self.assertTrue(camera_logic.capture_photo(self.path))
         self.assertEqual(self.events, ["light on", "shoot", "light off"])
         self.assertFalse(state.camera_in_progress)
+
+    def _with_flash(self, result):
+        self.camera.capture_with_flash = MagicMock(return_value=result)
+
+    def test_flash_capable_camera_controls_the_light_itself(self):
+        self._with_flash(True)
+        self.assertTrue(camera_logic.capture_photo(self.path, hq=True))
+        self.camera.capture_with_flash.assert_called_once_with(
+            self.path, self.lamp.on, self.lamp.off, hq=True)
+        self.assertEqual(self.events, ["light off"])
+
+    def test_failed_flash_falls_back_to_a_normal_capture(self):
+        self._with_flash(False)
+        self.assertTrue(camera_logic.capture_photo(self.path))
+        self.assertEqual(self.events, ["light on", "shoot", "light off"])
+
+    def test_no_flash_when_the_plug_is_known_offline(self):
+        self._with_flash(True)
+
+        @contextlib.contextmanager
+        def offline_lamp():
+            yield MagicMock(offline=True)
+
+        with patch.object(camera_logic, "fill_light_for_capture", offline_lamp):
+            self.assertTrue(camera_logic.capture_photo(self.path))
+        self.camera.capture_with_flash.assert_not_called()
+        self.assertEqual(self.events, ["shoot"])
+
+    def test_no_flash_without_a_light(self):
+        self._with_flash(True)
+        with patch.object(camera_logic, "fill_light_for_capture",
+                          lambda: contextlib.nullcontext(None)):
+            self.assertTrue(camera_logic.capture_photo(self.path))
+        self.camera.capture_with_flash.assert_not_called()
 
     def test_flag_and_lock_are_released_on_failure(self):
         self.camera.capture.side_effect = RuntimeError("boom")

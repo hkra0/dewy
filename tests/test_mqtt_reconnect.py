@@ -110,8 +110,8 @@ class MqttConnectionStateTest(unittest.TestCase):
         relay.query.assert_not_called()
 
         self.assertFalse(light.publish_light_schedule("main"))
-        with light.fill_light_during_capture() as lit:
-            self.assertFalse(lit)
+        with light.fill_light_for_capture() as lamp:
+            self.assertIsNone(lamp)
 
         node_config.push_node_settings("aqua")
         disconnected.publish.assert_not_called()
