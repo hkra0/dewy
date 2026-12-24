@@ -4,14 +4,47 @@ import math
 import time
 
 import core.state as state
-from core.logfold import log_failure
+from core.logfold import log_failure, log_recovery
 from core.metric_metadata import SNAPSHOT_METADATA
 
 logger = logging.getLogger(__name__)
 
+
+def is_mqtt_connected(client=None):
+    """返回 MQTT 客户端是否已建立有效连接（兼容未实现 is_connected 的测试桩）。"""
+    if client is None:
+        client = state.global_mqtt_client
+    if client is None:
+        return False
+    checker = getattr(client, "is_connected", None)
+    if callable(checker):
+        return bool(checker())
+    return True
+
+
+def on_mqtt_connect_fail(client, userdata):
+    log_failure(
+        logger,
+        "mqtt:broker",
+        "⚠️ 本地 MQTT Broker 连接失败，正在后台自动重连",
+    )
+
+
+def on_mqtt_disconnect(client, userdata, disconnect_flags, reason_code, properties):
+    if reason_code == 0:
+        return
+    log_failure(
+        logger,
+        "mqtt:broker",
+        "⚠️ 与本地 MQTT Broker 断开连接 (reason=%s)，正在后台自动重连",
+        reason_code,
+    )
+
+
 def on_mqtt_connect(client, userdata, flags, reason_code, properties):
     if reason_code == 0:
-        logger.info("✅ 已成功连接到本地 MQTT Broker")
+        if not log_recovery(logger, "mqtt:broker", "✅ 与本地 MQTT Broker 连接已恢复"):
+            logger.info("✅ 已成功连接到本地 MQTT Broker")
         topics = state.hardware_manager.get_mqtt_topics()
         for t in topics:
             client.subscribe(t)
@@ -42,7 +75,13 @@ def on_mqtt_connect(client, userdata, flags, reason_code, properties):
         except Exception:
             logger.exception("推送远程节点配置异常")
     else:
-        logger.error("❌ MQTT 连接失败，返回码: %s", reason_code)
+        log_failure(
+            logger,
+            "mqtt:broker",
+            "❌ MQTT 连接失败，返回码: %s",
+            reason_code,
+            level=logging.ERROR,
+        )
 
 def _extract_readings(node_id, payload):
     """从节点上报的 JSON 里取出测量值。

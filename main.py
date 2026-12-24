@@ -28,7 +28,12 @@ finally:
 import core.state as state  # noqa: E402
 import core.config as config  # noqa: E402
 import core.database as db  # noqa: E402
-from core.mqtt_handler import on_mqtt_connect, on_mqtt_message  # noqa: E402
+from core.mqtt_handler import (  # noqa: E402
+    on_mqtt_connect,
+    on_mqtt_connect_fail,
+    on_mqtt_disconnect,
+    on_mqtt_message,
+)
 from core.logic import background_logger, light_scheduler, local_sensor_updater  # noqa: E402
 from api.http_server import DewyHTTPServer  # noqa: E402
 from api.routers import router  # noqa: E402
@@ -41,6 +46,31 @@ HTTP_MAX_WORKERS = 6
 MQTT_HOST = "127.0.0.1"
 MQTT_PORT = 1883
 MQTT_KEEPALIVE = 60
+MQTT_RECONNECT_MIN_DELAY = 1
+MQTT_RECONNECT_MAX_DELAY = 30
+
+
+def start_mqtt_client(host=MQTT_HOST, port=MQTT_PORT, keepalive=MQTT_KEEPALIVE):
+    """创建并启动带后台自动重连的 MQTT 客户端。
+
+    使用 connect_async() + loop_start()，避免开机时 dewy 抢在 mosquitto
+    就绪前启动因一次 Connection refused 而永久放弃连接；broker 后续重启时
+    同样由 paho 后台线程按指数退避自动重连。
+    """
+    mqtt_client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
+    mqtt_client.on_connect = on_mqtt_connect
+    mqtt_client.on_connect_fail = on_mqtt_connect_fail
+    mqtt_client.on_disconnect = on_mqtt_disconnect
+    mqtt_client.on_message = on_mqtt_message
+    mqtt_client.reconnect_delay_set(
+        min_delay=MQTT_RECONNECT_MIN_DELAY,
+        max_delay=MQTT_RECONNECT_MAX_DELAY,
+    )
+    # 先写入全局引用再启动网络线程，避免本地连接极快完成时 on_mqtt_connect 读到 None
+    state.global_mqtt_client = mqtt_client
+    mqtt_client.connect_async(host, port, keepalive)
+    mqtt_client.loop_start()
+    return mqtt_client
 
 
 def start_background_services():
@@ -53,16 +83,10 @@ def start_background_services():
     threading.Thread(target=local_sensor_updater, daemon=True, name="sensor-poll").start()
 
     try:
-        mqtt_client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
-        mqtt_client.on_connect = on_mqtt_connect
-        mqtt_client.on_message = on_mqtt_message
-        mqtt_client.connect(MQTT_HOST, MQTT_PORT, MQTT_KEEPALIVE)
-        mqtt_client.loop_start()
-        state.global_mqtt_client = mqtt_client
-    except OSError as e:
-        # broker 未启动/端口不通：本地传感器与浇水仍可用，只是 MQTT 节点和灯控失效
-        logger.error("MQTT 连接失败 (%s:%s): %s", MQTT_HOST, MQTT_PORT, e)
+        start_mqtt_client()
     except Exception:
+        # 兜底：本地传感器与浇水仍可用，不因 MQTT 初始化异常阻塞 HTTP 服务
+        state.global_mqtt_client = None
         logger.exception("MQTT 启动异常")
 
 
@@ -88,8 +112,11 @@ def main():
         client = state.global_mqtt_client
         if client is not None:
             try:
-                client.loop_stop()
                 client.disconnect()
+            except Exception:
+                pass
+            try:
+                client.loop_stop()
             except Exception:
                 pass
 

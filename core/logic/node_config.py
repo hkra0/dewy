@@ -10,6 +10,7 @@ import math
 import time
 import core.state as state
 import core.config as config
+from core.mqtt_handler import is_mqtt_connected
 
 logger = logging.getLogger(__name__)
 _pending = {}
@@ -65,7 +66,7 @@ def config_status():
 def push_node_settings(node_id=None):
     """向指定节点（或所有有 config_topic 的节点）推送当前设置。"""
     client = state.global_mqtt_client
-    if not client:
+    if not is_mqtt_connected(client):
         return
 
     ns = config.global_config.get("node_settings", {})

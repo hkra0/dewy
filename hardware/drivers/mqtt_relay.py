@@ -27,8 +27,16 @@ class MQTT_Relay:
         self.command_field = kwargs.get("command_field", "command")
 
     def _publish(self, mqtt_client, cmd, retain=False):
+        if not mqtt_client:
+            return False
+        checker = getattr(mqtt_client, "is_connected", None)
+        if callable(checker) and not checker():
+            return False
         try:
-            mqtt_client.publish(self.topic, json.dumps({self.command_field: cmd}), retain=retain)
+            info = mqtt_client.publish(self.topic, json.dumps({self.command_field: cmd}), retain=retain)
+            rc = getattr(info, "rc", 0)
+            if isinstance(rc, int) and rc != 0:
+                return False
             return True
         except Exception:
             return False

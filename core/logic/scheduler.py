@@ -20,6 +20,7 @@ from core.logic.photo import daily_photo_capture
 from core.logic.sensor_aggregator import aggregator
 from core.logic.soil_abc import run_abc_calibration
 from core.logic.watering import check_auto_watering, clean_soil_anomalies
+from core.mqtt_handler import is_mqtt_connected
 
 NORMAL_INTERVAL_SEC = 600          # 正常模式：每 10 分钟归档一轮
 POWER_SAVE_INTERVAL_SEC = 3600     # 省电模式：每小时归档一轮
@@ -119,7 +120,7 @@ def light_scheduler():
     last_republish = None
     while True:
         try:
-            if state.global_mqtt_client:
+            if is_mqtt_connected():
                 now = datetime.now()
                 mono = time.monotonic()
                 force_republish = (

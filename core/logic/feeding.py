@@ -15,7 +15,7 @@ import time
 import core.config as config
 import core.database as db
 import core.state as state
-from core.mqtt_handler import node_snapshot
+from core.mqtt_handler import is_mqtt_connected, node_snapshot
 
 logger = logging.getLogger(__name__)
 
@@ -277,7 +277,7 @@ def send_feeding_action(node_id, action, wait_timeout=DEFAULT_WAIT_TIMEOUT):
         raise KeyError(f"Feeding control not available on node: {node_id}")
 
     client = state.global_mqtt_client
-    if not client:
+    if not is_mqtt_connected(client):
         raise RuntimeError("MQTT not connected")
 
     info = state.mqtt_latest_data.get(node_id)
@@ -308,7 +308,10 @@ def send_feeding_action(node_id, action, wait_timeout=DEFAULT_WAIT_TIMEOUT):
     topic = f"{config_topic}/feeding/set"
     prev_received = info.get("received_at") or 0
 
-    client.publish(topic, json.dumps({"action": action}), retain=False)
+    info_pub = client.publish(topic, json.dumps({"action": action}), retain=False)
+    rc = getattr(info_pub, "rc", 0)
+    if isinstance(rc, int) and rc != 0:
+        raise RuntimeError("MQTT not connected")
     logger.info("📤 已发送喂食指令到 %s: %s", topic, action)
 
     prev_snapshot = dict(snapshot)

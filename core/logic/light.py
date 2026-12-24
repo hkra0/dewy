@@ -19,6 +19,7 @@ from datetime import date, datetime, timedelta
 import core.state as state
 import core.config as config
 from core.logfold import log_failure, log_recovery
+from core.mqtt_handler import is_mqtt_connected
 
 logger = logging.getLogger(__name__)
 
@@ -254,7 +255,7 @@ def publish_light_schedule(node_id, now=None):
     """
     cfg = light_config(node_id)
     client = state.global_mqtt_client
-    if cfg is None or not client:
+    if cfg is None or not is_mqtt_connected(client):
         return False
     actuator = state.hardware_manager.actuators.get(node_id, {}).get(cfg.get("actuator_id", "light"))
     topic = getattr(actuator, "topic", None)
@@ -284,7 +285,10 @@ def publish_light_schedule(node_id, now=None):
         "desired": ls.get("status", "OFF"),
     }
     try:
-        client.publish(f"{topic}/schedule", json.dumps(payload, separators=(",", ":")), retain=True)
+        info = client.publish(f"{topic}/schedule", json.dumps(payload, separators=(",", ":")), retain=True)
+        rc = getattr(info, "rc", 0)
+        if isinstance(rc, int) and rc != 0:
+            return False
         return True
     except Exception:
         logger.warning("推送节点 %s 补光灯日程失败", node_id)
@@ -294,7 +298,7 @@ def publish_light_schedule(node_id, now=None):
 def query_light(node_id):
     """主动向插座发一次只读状态查询（不改变开关态），用于保活与离线恢复探测。"""
     cfg = light_config(node_id)
-    if cfg is None or not state.global_mqtt_client:
+    if cfg is None or not is_mqtt_connected():
         return False
     actuator = state.hardware_manager.actuators.get(node_id, {}).get(cfg.get("actuator_id", "light"))
     if actuator is None or not hasattr(actuator, "query"):
@@ -447,7 +451,7 @@ def fill_light_for_capture(duration):
     if cfg is None:
         return False
     ls = light_state(node_id)
-    if ls["status"] == "ON" or not state.global_mqtt_client:
+    if ls["status"] == "ON" or not is_mqtt_connected():
         return False
 
     # 这盏灯几秒后会自己灭，期间 ESP32 回报的 "ON" 不代表用户开了灯，
@@ -473,7 +477,7 @@ def apply_light_schedule(now, force_republish=True):
     确保继电器掉电重启后能自动恢复到正确状态。
     节点之间互相隔离：一盏灯的配置出错不该让另一盏停摆。
     """
-    if not state.global_mqtt_client:
+    if not is_mqtt_connected():
         return
     for node_id in light_nodes():
         try:

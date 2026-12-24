@@ -25,6 +25,7 @@ import core.config as config
 import core.database as db
 from core.logic.feeding import enrich_feeding_snapshot, send_feeding_action
 from core.logic.node_config import config_status
+from core.mqtt_handler import is_mqtt_connected
 from core.logic import (
     trigger_watering,
     get_effective_light_times,
@@ -535,7 +536,7 @@ def toggle_manual_light(request: Request):
     node_id = parse_str_field(data.get("node_id", "main"), "node_id")
     if node_id not in light_nodes():
         raise HTTPException(status_code=404, detail="No light on this node")
-    if not state.global_mqtt_client:
+    if not is_mqtt_connected():
         raise HTTPException(status_code=500, detail="MQTT not connected")
     # 只挡正在给相机补光的那盏灯：主节点拍照时切 aqua 的灯不影响曝光
     if state.camera_in_progress and node_id == capture_light_node():
