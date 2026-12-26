@@ -115,6 +115,7 @@ void test_offline_autonomous_takeover_and_manual_override() {
     ctrl.handle_button_toggle(200000, false);
     TEST_ASSERT_TRUE(ctrl.relay_on());
     TEST_ASSERT_TRUE(ctrl.manual.active);
+    TEST_ASSERT_TRUE(ctrl.button_override_unsynced());
     TEST_ASSERT_EQUAL_INT64(cst_epoch(7, 48) + 86400, ctrl.manual.until_epoch);
 
     // 覆盖期内保持亮灯
@@ -124,6 +125,115 @@ void test_offline_autonomous_takeover_and_manual_override() {
     // 恢复联网后退出离线自治
     ctrl.tick(270000, true);
     TEST_ASSERT_FALSE(ctrl.autonomous_mode());
+}
+
+void test_online_button_sets_local_manual_override_for_disconnect_resilience() {
+    PlugController ctrl;
+    ScheduleConfig sc{true, true, 468, 1082, 28800};  // 07:48 - 18:02
+    ctrl.apply_schedule(sc, cst_epoch(22, 0), 0, false, 1000);
+    ctrl.handle_command("b1", 1000);
+    TEST_ASSERT_FALSE(ctrl.relay_on());
+
+    // 在线按物理按键开灯：即使立刻写入本地手动覆盖，防止按键后突发断网在离线自治期间被关掉
+    ctrl.handle_button_toggle(2000, true);
+    TEST_ASSERT_TRUE(ctrl.relay_on());
+    TEST_ASSERT_TRUE(ctrl.manual.active);
+    TEST_ASSERT_TRUE(ctrl.manual.desired_on);
+    TEST_ASSERT_EQUAL_INT64(cst_epoch(7, 48) + 86400, ctrl.manual.until_epoch);
+    TEST_ASSERT_TRUE(ctrl.button_override_unsynced());
+
+    // 在线上报成功 -> 清除未同步标记，但本地 manual 覆盖保留
+    ctrl.mark_button_synced();
+    TEST_ASSERT_FALSE(ctrl.button_override_unsynced());
+    TEST_ASSERT_TRUE(ctrl.manual.active);
+
+    // 随即断网超 3 分钟进入离线自治 -> 仍保持亮灯
+    ctrl.tick(3000, false);
+    TEST_ASSERT_FALSE(ctrl.tick(200000, false));
+    TEST_ASSERT_TRUE(ctrl.autonomous_mode());
+    TEST_ASSERT_TRUE(ctrl.relay_on());
+}
+
+void test_offline_button_reconnect_guards_against_stale_retained_messages() {
+    PlugController ctrl;
+    ScheduleConfig sc{true, true, 468, 1082, 28800};  // 07:48 - 18:02
+    ctrl.apply_schedule(sc, cst_epoch(22, 0), 0, false, 1000);
+    ctrl.handle_command("b1", 1000);
+
+    // 22:05 离线期间按物理按键开灯
+    ctrl.handle_button_toggle(301000, false);
+    TEST_ASSERT_TRUE(ctrl.relay_on());
+    TEST_ASSERT_TRUE(ctrl.button_override_unsynced());
+
+    // 22:10 重新连上 MQTT：开启重连同步保护窗口
+    ctrl.begin_reconnect_sync(601000);
+    TEST_ASSERT_TRUE(ctrl.button_override_unsynced());
+
+    // broker 立刻推来旧的 retained "b1" -> 在保护窗口内被忽略，不闪灭
+    auto stale_cmd = ctrl.handle_command("b1", 601050);
+    TEST_ASSERT_EQUAL(CommandAction::Ignored, stale_cmd.action);
+    TEST_ASSERT_TRUE(ctrl.relay_on());
+
+    // broker 立刻推来旧的 retained schedule (manual_until=0) -> 保留本地 manual 覆盖
+    ctrl.apply_schedule(sc, cst_epoch(22, 10), 0, false, 601060);
+    TEST_ASSERT_TRUE(ctrl.manual.active);
+    TEST_ASSERT_TRUE(ctrl.manual.desired_on);
+
+    // Pi 收到 source="button" 后下发新的 retained "a1" 与新 schedule -> 确认同步并结束保护窗口
+    auto synced_cmd = ctrl.handle_command("a1", 601100);
+    TEST_ASSERT_EQUAL(CommandAction::SetOn, synced_cmd.action);
+    TEST_ASSERT_FALSE(ctrl.button_override_unsynced());
+    ctrl.apply_schedule(sc, cst_epoch(22, 10, 1), cst_epoch(7, 48) + 86400, true, 601110);
+    TEST_ASSERT_TRUE(ctrl.manual.active);
+
+    // 之后网页手动关灯 "b1" 立刻生效
+    auto web_off = ctrl.handle_command("b1", 601200);
+    TEST_ASSERT_EQUAL(CommandAction::SetOff, web_off.action);
+    TEST_ASSERT_TRUE(web_off.relay_changed);
+    TEST_ASSERT_FALSE(ctrl.relay_on());
+
+    // 保护窗口超时（超过 kReconnectSyncGuardMs）也会自动放行后续指令
+    ctrl.handle_button_toggle(700000, false);
+    TEST_ASSERT_TRUE(ctrl.relay_on());
+    ctrl.begin_reconnect_sync(710000);
+    auto after_timeout = ctrl.handle_command("b1", 710000 + kReconnectSyncGuardMs);
+    TEST_ASSERT_EQUAL(CommandAction::SetOff, after_timeout.action);
+    TEST_ASSERT_FALSE(ctrl.relay_on());
+    TEST_ASSERT_FALSE(ctrl.button_override_unsynced());
+}
+
+void test_expired_offline_button_does_not_guard_on_reconnect() {
+    PlugController ctrl;
+    ScheduleConfig sc{true, true, 468, 1082, 28800};  // 07:48 - 18:02
+    ctrl.apply_schedule(sc, cst_epoch(7, 46), 0, false, 1000);
+    ctrl.handle_command("b1", 1000);
+
+    // 07:46:30 离线按键开灯（边界为 07:48:00），07:48:30 重连（仅离线 2 分钟，未进自治但边界已过）
+    ctrl.handle_button_toggle(31000, false);
+    TEST_ASSERT_TRUE(ctrl.button_override_unsynced());
+    ctrl.begin_reconnect_sync(151000);
+    TEST_ASSERT_FALSE(ctrl.manual.active);
+    TEST_ASSERT_FALSE(ctrl.button_override_unsynced());
+}
+
+void test_rtc_snapshot_preserves_unsynced_button_across_watchdog_reboot() {
+    PlugController before;
+    ScheduleConfig sc{true, true, 468, 1082, 28800};
+    before.apply_schedule(sc, cst_epoch(22, 0), 0, false, 1000);
+    before.handle_button_toggle(2000, false);
+    TEST_ASSERT_TRUE(before.button_override_unsynced());
+
+    auto snap = before.capture_rtc(302000, 0, 1);
+    TEST_ASSERT_EQUAL_UINT32(40u, static_cast<uint32_t>(sizeof(RtcSnapshot)));
+    TEST_ASSERT_TRUE(snap.verify());
+    TEST_ASSERT_TRUE((snap.flags & kRtcFlagButtonUnsynced) != 0);
+
+    PlugController after;
+    after.schedule = sc;
+    after.restore_from_rtc(snap, 0, 2);
+    TEST_ASSERT_TRUE(after.relay_on());
+    TEST_ASSERT_TRUE(after.manual.active);
+    TEST_ASSERT_TRUE(after.button_override_unsynced());
 }
 
 void test_rtc_snapshot_survives_soft_reboot_with_clock_and_relay() {
@@ -231,6 +341,10 @@ int main() {
     RUN_TEST(test_next_boundary_epoch);
     RUN_TEST(test_commands_and_pulse_fill_light);
     RUN_TEST(test_offline_autonomous_takeover_and_manual_override);
+    RUN_TEST(test_online_button_sets_local_manual_override_for_disconnect_resilience);
+    RUN_TEST(test_offline_button_reconnect_guards_against_stale_retained_messages);
+    RUN_TEST(test_expired_offline_button_does_not_guard_on_reconnect);
+    RUN_TEST(test_rtc_snapshot_preserves_unsynced_button_across_watchdog_reboot);
     RUN_TEST(test_rtc_snapshot_survives_soft_reboot_with_clock_and_relay);
     RUN_TEST(test_reconnect_backoff_wifi_reset_and_watchdog_reboot);
     RUN_TEST(test_led_double_blink_pattern);

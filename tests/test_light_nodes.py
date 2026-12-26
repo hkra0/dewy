@@ -8,6 +8,7 @@ aqua 的灯是一个独立 MQTT 插座，逻辑上属于 aqua 节点。以前全
 import importlib.util
 import json
 import pathlib
+import time
 import unittest
 from datetime import date, datetime
 from unittest.mock import MagicMock, patch
@@ -350,6 +351,288 @@ class LightOfflineDetectionTest(unittest.TestCase):
             light.record_light_status("main", {"online": True, "state": "ON"}, now_ts=1020.0)
             self.assertEqual(mock_log.call_count, 2)
             self.assertIn("已恢复在线", mock_log.call_args_list[1].args[1])
+
+
+class PhysicalPlugManualOverrideTest(unittest.TestCase):
+    """插座物理按键手动开关：与网页手动切灯一致进入 manual_override，同时排除误判场景。"""
+
+    def setUp(self):
+        self.main_relay = MagicMock()
+        self.main_relay.topic = "main_t"
+        self.aqua_relay = MagicMock()
+        self.aqua_relay.topic = "aqua_t"
+        for relay in (self.main_relay, self.aqua_relay):
+            relay.parse_feedback.side_effect = (
+                lambda info: "ON" if "n1" in info else ("OFF" if "f1" in info else None)
+            )
+        hm = MagicMock()
+        hm.actuators = {
+            "main": {"light": self.main_relay},
+            "aqua": {"light": self.aqua_relay},
+        }
+        hm.trigger_actuator.return_value = True
+        hm.camera_node_id.return_value = "main"
+        state.hardware_manager = hm
+        state.lights = {}
+        state.camera_in_progress = False
+        self.mqtt = MagicMock()
+        self.mqtt.is_connected.return_value = True
+        self.mqtt.publish.return_value = MagicMock(rc=0)
+        state.global_mqtt_client = self.mqtt
+        config.global_config = {
+            "auto_light": {
+                "main": {"enabled": True, "mode": "fixed", "on_time": "07:00", "off_time": "21:00", "actuator_id": "light"},
+                "aqua": {"enabled": True, "mode": "fixed", "on_time": "10:00", "off_time": "18:00", "actuator_id": "light"},
+            }
+        }
+        self.hm = hm
+        patcher = patch("core.logic.maintenance.topics", return_value=[])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def tearDown(self):
+        light.cancel_lwt_log_timers()
+        state.global_mqtt_client = None
+        state.camera_in_progress = False
+        config.global_config = {}
+
+    def _send_msg(self, topic, payload_dict, retain=False):
+        msg = MagicMock(topic=topic, payload=json.dumps(payload_dict).encode(), retain=retain)
+        mqtt_handler.on_mqtt_message(None, None, msg)
+
+    def _seed_steady_state(self, node_id, status, uptime_s=5000):
+        ls = light.light_state(node_id)
+        ls.update(
+            status=status,
+            reported=status,
+            reported_at=1000.0,
+            last_feedback_at=1000.0,
+            lwt_online=True,
+            pending_since=None,
+            command_target=None,
+            command_sent_at=None,
+            ignore_feedback_until=0,
+            reconnect_settle_until=0,
+            plug_meta={"uptime_s": uptime_s},
+        )
+        return ls
+
+    def test_legacy_plug_button_toggle_sets_manual_override_and_survives_minute_scheduler(self):
+        # 22:00 处于定时关灯时段，旧版固件（无 source 字段）物理按键开灯
+        self._seed_steady_state("main", "OFF")
+        self._seed_steady_state("aqua", "OFF")
+        now = datetime(2026, 10, 26, 22, 0)
+        with patch("core.logic.light.datetime") as mock_dt:
+            mock_dt.now.return_value = now
+            self._send_msg("main_t", {"information": "n1", "id": "dewy_plug_main"})
+
+        ls = light.light_state("main")
+        self.assertEqual(ls["status"], "ON")
+        self.assertTrue(ls["manual_override"])
+        self.assertEqual(ls["manual_override_until"], datetime(2026, 10, 27, 7, 0))
+        # 同步 retained 指令时不新挂 pending_since，避免静默第三方插座被误判离线
+        self.assertIsNone(ls["pending_since"])
+        # 立刻同步 broker 上的 retained 开关指令与 schedule，防弱网重连被旧 b1 弹回
+        self.hm.trigger_actuator.assert_called_once()
+        self.assertTrue(self.hm.trigger_actuator.call_args.kwargs["state"])
+        self.assertTrue(self.hm.trigger_actuator.call_args.kwargs["retain"])
+        sched_calls = [c for c in self.mqtt.publish.call_args_list if c.args[0] == "main_t/schedule"]
+        self.assertEqual(len(sched_calls), 1)
+        sched_payload = json.loads(sched_calls[0].args[1])
+        self.assertEqual(sched_payload["desired"], "ON")
+        self.assertGreater(sched_payload["manual_until"], 0)
+
+        # 紧接着到达的 /status 回报不应重复触发下发
+        self.hm.trigger_actuator.reset_mock()
+        self._send_msg("main_t/status", {"online": True, "state": "ON", "uptime_s": 5001, "mode": "online"})
+        self.hm.trigger_actuator.assert_not_called()
+
+        # 1 分钟后整分巡检（force_republish=False）必须保持开灯，不能恢复关闭
+        light.apply_light_schedule(datetime(2026, 10, 26, 22, 1), force_republish=False)
+        self.assertEqual(ls["status"], "ON")
+        self.assertTrue(ls["manual_override"])
+        self.hm.trigger_actuator.assert_not_called()
+
+        # 10 分钟保活重发维持开灯状态
+        self.hm.trigger_actuator.reset_mock()
+        light.apply_light_schedule(datetime(2026, 10, 26, 22, 10), force_republish=True)
+        main_calls = [c for c in self.hm.trigger_actuator.call_args_list if c.args[0] == "main"]
+        self.assertEqual(len(main_calls), 1)
+        self.assertTrue(main_calls[0].kwargs["state"])
+        self.assertEqual(ls["status"], "ON")
+
+        # 到达下一个边界（次日 07:00）自动恢复定时控制，并在 21:00 正常关灯
+        self.hm.trigger_actuator.reset_mock()
+        light.apply_light_schedule(datetime(2026, 10, 27, 7, 0), force_republish=False)
+        self.assertFalse(ls["manual_override"])
+        self.assertEqual(ls["status"], "ON")
+        light.record_light_feedback("main", "ON", now_ts=2000.0)
+
+        self.hm.trigger_actuator.reset_mock()
+        light.apply_light_schedule(datetime(2026, 10, 27, 21, 0), force_republish=False)
+        self.assertEqual(ls["status"], "OFF")
+        main_calls = [c for c in self.hm.trigger_actuator.call_args_list if c.args[0] == "main"]
+        self.assertEqual(len(main_calls), 1)
+        self.assertFalse(main_calls[0].kwargs["state"])
+
+    def test_explicit_button_source_overrides_unknown_and_echo_window_while_other_sources_do_not(self):
+        # 即使初始状态为 "--" 且处于拍照补光余波窗口，显式 source="button" 仍应生效
+        ls = light.light_state("main")
+        ls["ignore_feedback_until"] = time.time() + 60.0
+        now = datetime(2026, 10, 26, 22, 0)
+        with patch("core.logic.light.datetime") as mock_dt:
+            mock_dt.now.return_value = now
+            self._send_msg("main_t", {"information": "n1", "source": "button"})
+        self.assertTrue(ls["manual_override"])
+        self.assertEqual(ls["status"], "ON")
+
+        # connect / cmd / pulse / auto 等非按键来源，即使状态翻转也绝不触发手动覆盖
+        for src in ("connect", "cmd", "pulse", "auto"):
+            with self.subTest(source=src):
+                ls = self._seed_steady_state("main", "ON")
+                ls["manual_override"] = False
+                ls["manual_override_until"] = None
+                self.hm.trigger_actuator.reset_mock()
+                self._send_msg("main_t", {"information": "f1", "source": src})
+                self.assertFalse(ls["manual_override"])
+                self.assertEqual(ls["status"], "OFF")
+                self.hm.trigger_actuator.assert_not_called()
+
+    def test_inflight_stale_heartbeat_after_command_does_not_trigger_manual_override(self):
+        self._seed_steady_state("main", "OFF")
+        t0 = 10000.0
+        with patch("core.logic.light.time.time", return_value=t0):
+            light.apply_light_schedule(datetime(2026, 10, 26, 7, 0), force_republish=False)
+        ls = light.light_state("main")
+        self.assertEqual(ls["status"], "ON")
+        self.assertEqual(ls["command_target"], "ON")
+
+        # 指令刚发 0.1s，在途的旧状态心跳到达：不能误判成物理按键关灯
+        self.hm.trigger_actuator.reset_mock()
+        light.record_light_status("main", {"online": True, "state": "OFF", "uptime_s": 5001}, now_ts=t0 + 0.1)
+        self.assertFalse(ls["manual_override"])
+        self.assertEqual(ls["status"], "ON")
+        self.hm.trigger_actuator.assert_not_called()
+
+        # 插座执行 a1 后回报 ON -> 清除 command_target
+        light.record_light_feedback("main", "ON", now_ts=t0 + 0.2)
+        self.assertIsNone(ls["command_target"])
+        self.assertFalse(ls["manual_override"])
+
+        # 此后用户真的按物理按键关灯 -> 立即识别为手动覆盖
+        light.record_light_feedback("main", "OFF", now_ts=t0 + 2.0, now=datetime(2026, 10, 26, 7, 1))
+        self.assertTrue(ls["manual_override"])
+        self.assertEqual(ls["status"], "OFF")
+        self.assertEqual(ls["manual_override_until"], datetime(2026, 10, 26, 21, 0))
+
+    def test_dropped_schedule_command_restores_status_without_manual_override(self):
+        self._seed_steady_state("main", "OFF")
+        self._seed_steady_state("aqua", "OFF")
+        t0 = 10000.0
+        with patch("core.logic.light.time.time", return_value=t0):
+            light.apply_light_schedule(datetime(2026, 10, 26, 7, 0), force_republish=False)
+        self.hm.trigger_actuator.reset_mock()
+
+        # 40s 后心跳仍为 OFF（说明 07:00 的 a1 丢包）：不进入手动覆盖，还原真实状态待下分钟补发
+        light.record_light_status("main", {"online": True, "state": "OFF", "uptime_s": 5040}, now_ts=t0 + 40.0)
+        ls = light.light_state("main")
+        self.assertFalse(ls["manual_override"])
+        self.assertEqual(ls["status"], "OFF")
+        self.assertIsNone(ls["command_target"])
+
+        # 07:01 整分巡检自动补发开灯指令
+        with patch("core.logic.light.time.time", return_value=t0 + 60.0):
+            light.apply_light_schedule(datetime(2026, 10, 26, 7, 1), force_republish=False)
+        self.hm.trigger_actuator.assert_called_once()
+        self.assertTrue(self.hm.trigger_actuator.call_args.kwargs["state"])
+
+    def test_offline_recovery_and_cold_boot_do_not_trigger_manual_override(self):
+        self._seed_steady_state("main", "ON", uptime_s=50000)
+        t0 = 20000.0
+        # LWT 离线 -> 插座冷启动（默认 OFF）重连 -> 收到 broker retained a1 后回报 ON
+        light.record_light_status("main", {"online": False}, now_ts=t0)
+        light.record_light_feedback("main", "OFF", now_ts=t0 + 60.0)
+        light.record_light_status("main", {"online": True, "state": "OFF", "uptime_s": 3}, now_ts=t0 + 60.02)
+        light.record_light_feedback("main", "ON", now_ts=t0 + 60.1)
+
+        ls = light.light_state("main")
+        self.assertFalse(ls["manual_override"])
+        self.assertEqual(ls["status"], "ON")
+        self.hm.trigger_actuator.assert_not_called()
+
+        # 即使 LWT 未触发（快速重启），uptime_s 回退也会抑制 /status 误判
+        self._seed_steady_state("main", "ON", uptime_s=50000)
+        light.record_light_status("main", {"online": True, "state": "OFF", "uptime_s": 2}, now_ts=t0 + 200.0)
+        self.assertFalse(light.light_state("main")["manual_override"])
+        self.assertEqual(light.light_state("main")["status"], "OFF")
+
+    def test_retained_status_autonomous_and_pulse_do_not_trigger_manual_override(self):
+        # retained /status 不触发手动覆盖
+        self._seed_steady_state("main", "OFF")
+        self._send_msg("main_t/status", {"online": True, "state": "ON", "uptime_s": 5060}, retain=True)
+        self.assertFalse(light.light_state("main")["manual_override"])
+
+        # autonomous 模式上报不触发手动覆盖
+        self._seed_steady_state("main", "OFF")
+        self._send_msg("main_t/status", {"online": True, "state": "ON", "uptime_s": 5060, "mode": "autonomous"})
+        self.assertFalse(light.light_state("main")["manual_override"])
+
+        # pulse=True（拍照补光期间心跳）既不改 status 也不触发手动覆盖
+        self._seed_steady_state("main", "OFF")
+        self._send_msg("main_t/status", {"online": True, "state": "ON", "uptime_s": 5060, "pulse": True})
+        self.assertFalse(light.light_state("main")["manual_override"])
+        self.assertEqual(light.light_state("main")["status"], "OFF")
+
+    def test_status_heartbeat_detects_legacy_toggle_when_feedback_packet_dropped(self):
+        self._seed_steady_state("main", "OFF", uptime_s=5000)
+        now = datetime(2026, 10, 26, 22, 0)
+        with patch("core.logic.light.datetime") as mock_dt:
+            mock_dt.now.return_value = now
+            self._send_msg("main_t/status", {"online": True, "state": "ON", "uptime_s": 5060, "mode": "online"})
+        ls = light.light_state("main")
+        self.assertTrue(ls["manual_override"])
+        self.assertEqual(ls["status"], "ON")
+        self.assertEqual(ls["manual_override_until"], datetime(2026, 10, 27, 7, 0))
+
+    def test_double_physical_toggle_and_web_cross_toggle(self):
+        self._seed_steady_state("main", "OFF")
+        t0 = 30000.0
+        now = datetime(2026, 10, 26, 22, 0)
+        # 1. 插座手动开灯
+        light.record_light_feedback("main", "ON", now_ts=t0, now=now)
+        ls = light.light_state("main")
+        self.assertTrue(ls["manual_override"])
+        self.assertEqual(ls["status"], "ON")
+        self.assertIsNone(ls["command_target"])
+
+        # 2. 插座再次手动关灯
+        light.record_light_feedback("main", "OFF", now_ts=t0 + 2.0, now=now)
+        self.assertTrue(ls["manual_override"])
+        self.assertEqual(ls["status"], "OFF")
+        self.assertIsNone(ls["command_target"])
+
+        # 3. 网页手动开灯 -> 插座确认 -> 插座再手动关灯
+        self.assertTrue(light.set_manual_light("main", True, now=now))
+        self.assertEqual(ls["status"], "ON")
+        self.assertEqual(ls["command_target"], "ON")
+        light.record_light_feedback("main", "ON", now_ts=t0 + 5.0, now=now)
+        self.assertIsNone(ls["command_target"])
+
+        light.record_light_feedback("main", "OFF", now_ts=t0 + 10.0, now=now)
+        self.assertTrue(ls["manual_override"])
+        self.assertEqual(ls["status"], "OFF")
+
+    def test_physical_toggle_on_aqua_does_not_affect_main(self):
+        self._seed_steady_state("main", "OFF")
+        self._seed_steady_state("aqua", "OFF")
+        now = datetime(2026, 10, 26, 22, 0)
+        with patch("core.logic.light.datetime") as mock_dt:
+            mock_dt.now.return_value = now
+            self._send_msg("aqua_t", {"information": "n1"})
+        self.assertTrue(light.light_state("aqua")["manual_override"])
+        self.assertEqual(light.light_state("aqua")["status"], "ON")
+        self.assertFalse(light.light_state("main")["manual_override"])
+        self.assertEqual(light.light_state("main")["status"], "OFF")
 
 
 if __name__ == "__main__":

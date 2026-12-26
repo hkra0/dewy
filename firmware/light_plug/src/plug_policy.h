@@ -20,8 +20,10 @@ constexpr uint32_t kMinBackoffMs = 1000u;
 constexpr uint32_t kMaxBackoffMs = 30000u;
 constexpr uint32_t kPulseMinSec = 1u;
 constexpr uint32_t kPulseMaxSec = 30u;
+constexpr uint32_t kReconnectSyncGuardMs = 1500u;          // 离线按键重连后忽略旧 retained 指令的保护窗口
 constexpr uint32_t kRtcMagic = 0x44455759u;                // "DEWY"
 constexpr uint16_t kRtcVersion = 1u;
+constexpr uint32_t kRtcFlagButtonUnsynced = 1u;
 
 // 仅开放 ESP-12F 安全可用引脚：严格排除 Flash (6..11) 与串口 (1, 3)。
 constexpr int8_t kSafePins[] = {0, 2, 4, 5, 12, 13, 14, 15, 16};
@@ -162,7 +164,7 @@ struct RtcSnapshot {
     uint8_t manual_desired = 0;
     uint8_t crash_streak = 0;
     uint8_t watchdog_reboots = 0;
-    uint32_t reserved = 0;
+    uint32_t flags = 0;
     int64_t saved_epoch = 0;
     int64_t manual_until = 0;
     uint32_t crc32 = 0;
@@ -171,7 +173,6 @@ struct RtcSnapshot {
     void finalize() {
         magic = kRtcMagic;
         version = kRtcVersion;
-        reserved = 0;
         pad = 0;
         crc32 = crc32_compute(reinterpret_cast<const uint8_t*>(this),
                               offsetof(RtcSnapshot, crc32));
@@ -268,6 +269,26 @@ public:
     bool relay_on() const { return relay_on_; }
     bool autonomous_mode() const { return autonomous_mode_; }
     bool pulse_active() const { return pulse_active_; }
+    bool button_override_unsynced() const { return button_override_unsynced_; }
+
+    void mark_button_synced() {
+        button_override_unsynced_ = false;
+        reconnect_sync_active_ = false;
+    }
+
+    void begin_reconnect_sync(uint32_t now_ms) {
+        if (manual.active && clock.valid() && clock.now_epoch(now_ms) >= manual.until_epoch) {
+            manual.active = false;
+            manual.until_epoch = 0;
+            button_override_unsynced_ = false;
+            reconnect_sync_active_ = false;
+            return;
+        }
+        if (button_override_unsynced_) {
+            reconnect_sync_active_ = true;
+            reconnect_sync_start_ms_ = now_ms;
+        }
+    }
 
     void restore_from_rtc(const RtcSnapshot& snap, uint32_t now_ms, int64_t boot_drift_sec = 2) {
         relay_on_ = snap.relay_on != 0;
@@ -278,6 +299,10 @@ public:
             manual.active = true;
             manual.desired_on = snap.manual_desired != 0;
             manual.until_epoch = snap.manual_until;
+        }
+        if (snap.flags & kRtcFlagButtonUnsynced) {
+            button_override_unsynced_ = true;
+            button_epoch_ = snap.time_valid ? snap.saved_epoch : 0;
         }
     }
 
@@ -291,6 +316,7 @@ public:
         snap.manual_until = manual.until_epoch;
         snap.crash_streak = crash_streak;
         snap.watchdog_reboots = watchdog_reboots;
+        snap.flags = button_override_unsynced_ ? kRtcFlagButtonUnsynced : 0u;
         snap.finalize();
         return snap;
     }
@@ -300,6 +326,10 @@ public:
         if (!cmd || !cmd[0]) return res;
 
         if (std::strcmp(cmd, "a1") == 0) {
+            if (reconnect_guard_active(now_ms)) {
+                if (!relay_on_) return res;  // 忽略重连瞬间 broker 下发的旧 retained 指令
+                mark_button_synced();
+            }
             res.action = CommandAction::SetOn;
             res.should_report = true;
             pulse_active_ = false;
@@ -310,6 +340,10 @@ public:
             return res;
         }
         if (std::strcmp(cmd, "b1") == 0) {
+            if (reconnect_guard_active(now_ms)) {
+                if (relay_on_) return res;   // 忽略重连瞬间 broker 下发的旧 retained 指令
+                mark_button_synced();
+            }
             res.action = CommandAction::SetOff;
             res.should_report = true;
             pulse_active_ = false;
@@ -354,10 +388,21 @@ public:
     // 处理来自树莓派的 <topic>/schedule；返回持久化字段是否变更（决定是否写 LittleFS）
     bool apply_schedule(const ScheduleConfig& incoming, int64_t epoch_utc,
                         int64_t manual_until, bool manual_desired, uint32_t now_ms) {
+        bool guard = reconnect_guard_active(now_ms);
         if (epoch_utc >= 1700000000LL) {
-            clock.sync(epoch_utc, now_ms);
+            if (!guard || !clock.valid() || button_epoch_ <= 0 || epoch_utc >= button_epoch_) {
+                clock.sync(epoch_utc, now_ms);
+            }
         }
-        if (manual_until > 0) {
+        if (guard) {
+            // 离线按键重连保护窗口内：仅采纳确认了本次按键状态的日程，防止旧 retained 日程清掉本地覆盖
+            if (manual_until > 0 && manual_desired == relay_on_) {
+                manual.active = true;
+                manual.until_epoch = manual_until;
+                manual.desired_on = manual_desired;
+                mark_button_synced();
+            }
+        } else if (manual_until > 0) {
             manual.active = true;
             manual.until_epoch = manual_until;
             manual.desired_on = manual_desired;
@@ -372,16 +417,19 @@ public:
         return changed;
     }
 
-    // 物理按键短按：立刻翻转继电器；离线且有有效日程与时钟时进入本地手动覆盖至下一个边界
+    // 物理按键短按：立刻翻转继电器；无论在线或离线，有有效日程与时钟时均进入本地手动覆盖至下一边界
     bool handle_button_toggle(uint32_t now_ms, bool mqtt_connected) {
+        (void)mqtt_connected;
         pulse_active_ = false;
         relay_on_ = !relay_on_;
-        if (!mqtt_connected && schedule.valid && schedule.enabled && clock.valid()) {
-            int64_t now_ep = clock.now_epoch(now_ms);
+        button_override_unsynced_ = true;
+        reconnect_sync_active_ = false;
+        button_epoch_ = clock.valid() ? clock.now_epoch(now_ms) : 0;
+        if (schedule.valid && schedule.enabled && clock.valid()) {
             manual.active = true;
             manual.desired_on = relay_on_;
             manual.until_epoch = compute_next_boundary_epoch(
-                now_ep, schedule.tz_offset, schedule.on_min, schedule.off_min);
+                button_epoch_, schedule.tz_offset, schedule.on_min, schedule.off_min);
         }
         return true;
     }
@@ -401,6 +449,7 @@ public:
         if (mqtt_connected) {
             disconnected_tracked_ = false;
             autonomous_mode_ = false;
+            reconnect_guard_active(now_ms);
             return changed;
         }
 
@@ -424,6 +473,7 @@ public:
         if (manual.active && now_ep >= manual.until_epoch) {
             manual.active = false;
             manual.until_epoch = 0;
+            button_override_unsynced_ = false;
         }
 
         bool desired = manual.active
@@ -452,6 +502,16 @@ public:
     void set_wifi_connecting_fast(bool fast) { wifi_connecting_fast_ = fast; }
 
 private:
+    bool reconnect_guard_active(uint32_t now_ms) {
+        if (!button_override_unsynced_ || !reconnect_sync_active_) return false;
+        if (elapsed_since(now_ms, reconnect_sync_start_ms_) >= kReconnectSyncGuardMs) {
+            button_override_unsynced_ = false;
+            reconnect_sync_active_ = false;
+            return false;
+        }
+        return true;
+    }
+
     bool relay_on_ = false;
     bool autonomous_mode_ = false;
     bool pulse_active_ = false;
@@ -460,6 +520,10 @@ private:
     bool disconnected_tracked_ = false;
     uint32_t disconnected_since_ms_ = 0;
     bool wifi_connecting_fast_ = true;
+    bool button_override_unsynced_ = false;
+    int64_t button_epoch_ = 0;
+    bool reconnect_sync_active_ = false;
+    uint32_t reconnect_sync_start_ms_ = 0;
 };
 
 class ReconnectPolicy {

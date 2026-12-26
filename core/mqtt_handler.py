@@ -196,6 +196,12 @@ def _actuator_topic_maps():
     return fb_map, st_map
 
 
+def _is_mqtt_retained(msg):
+    """安全判断 MQTT 消息是否为 retained（兼容未显式配置 retain 属性的测试 MagicMock）。"""
+    retain = getattr(msg, "retain", False)
+    return bool(retain) if isinstance(retain, (bool, int)) else False
+
+
 def on_mqtt_message(client, userdata, msg):
     try:
         payload = msg.payload.decode("utf-8")
@@ -232,12 +238,13 @@ def on_mqtt_message(client, userdata, msg):
         # 继电器 LWT/状态 或 开关回报：O(1) 查表，回报只记到所属节点的灯上——
         # 不是灯的继电器（MQTT 水泵之类）的回报不该被当成灯的状态。
         fb_map, st_map = _actuator_topic_maps()
+        retained = _is_mqtt_retained(msg)
         if topic in st_map:
             node_id, act_id = st_map[topic]
             from core.logic.light import light_config, record_light_status
             cfg = light_config(node_id)
             if cfg is not None and cfg.get("actuator_id", "light") == act_id:
-                record_light_status(node_id, data)
+                record_light_status(node_id, data, retained=retained)
             return
 
         if topic in fb_map:
@@ -250,7 +257,8 @@ def on_mqtt_message(client, userdata, msg):
             # 即使处于拍照补光的忽略窗口，收到回报也说明插座在线
             status = actuator.parse_feedback(data.get("information", ""))
             if status:
-                record_light_feedback(node_id, status)
+                source = data.get("source") if isinstance(data.get("source"), str) else None
+                record_light_feedback(node_id, status, source=source, retained=retained)
             return
 
     except (UnicodeDecodeError, ValueError) as e:

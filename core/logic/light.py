@@ -28,6 +28,8 @@ DEFAULT_ON_MINUTES = 7 * 60 + 30    # 推算失败时的兜底：07:30
 DEFAULT_OFF_MINUTES = 21 * 60 + 30  # 兜底：21:30
 LIGHT_ACK_TIMEOUT_SEC = 15          # 下发指令/查询后超过该秒数未收到回报，判为离线
 LIGHT_LWT_LOG_DEBOUNCE_SEC = 15     # LWT 瞬时抖动日志防抖：持续离线满该秒数才记告警与恢复日志
+LIGHT_COMMAND_SETTLE_SEC = 5        # 下发开关指令后忽略在途相反旧回报的宽限期（防心跳竞态误判）
+LIGHT_RECONNECT_SETTLE_SEC = 3      # 离线恢复/重启后的短暂稳定窗口（防旧固件重连突发报文误判手动切灯）
 
 # 拍照补光。灯总是拍完就主动关掉；两个 FAILSAFE 只是交给插座自己计时的兜底——
 # 关灯指令丢包、或本进程中途退出时灯不会一直亮着。
@@ -43,6 +45,7 @@ FILL_LIGHT_ATTEMPTS = 2
 FILL_LIGHT_SETTLE_SEC = 0.3         # 收到回报后留给灯具达到稳定亮度的时间
 FILL_LIGHT_BLIND_WAIT_SEC = 1.0     # 从不回报状态的第三方继电器：只能固定等一会儿
 
+_light_lock = threading.RLock()
 _lwt_log_lock = threading.Lock()
 _reported_cond = threading.Condition()
 _lwt_timers = {}
@@ -107,6 +110,10 @@ def light_state(node_id):
         "ignore_feedback_until": 0,
         "last_feedback_at": None,
         "pending_since": None,
+        "command_target": None,
+        "command_sent_at": None,
+        "reconnect_settle_until": 0,
+        "_feedback_seq": 0,
         "lwt_online": None,
         "lwt_offline_since": None,
         "plug_meta": {},
@@ -205,49 +212,209 @@ def mark_light_command_sent(node_id, now_ts=None):
         ls["pending_since"] = time.time() if now_ts is None else now_ts
 
 
-def record_light_feedback(node_id, status, now_ts=None):
-    """记录插座的真实状态回报，刷新在线时间并在非忽略窗口内更新开关态。"""
+def _apply_manual_override(node_id, desired, now=None, origin="手动切灯"):
+    """将节点灯置为手动覆盖状态（持续到下一个开/关边界），需在 _light_lock 内调用。"""
     ls = light_state(node_id)
+    cur = datetime.now() if now is None else now
+    on_time, off_time = get_effective_light_times(node_id)
+    ls["manual_override"] = True
+    ls["manual_override_until"] = compute_next_boundary(cur, on_time, off_time)
+    ls["status"] = desired
+    ls["command_target"] = None
+    ls["command_sent_at"] = None
+    logger.info("🔧 节点 %s %s: %s，覆盖至 %s",
+                node_id, origin, desired, ls["manual_override_until"].strftime("%H:%M"))
+    return cur
+
+
+def set_manual_light(node_id, on, now=None):
+    """网页端手动切灯：进入手动覆盖至下一边界，下发 retained 指令并同步日程。"""
+    desired = "ON" if on else "OFF"
+    cur = datetime.now() if now is None else now
+    with _light_lock:
+        ls = light_state(node_id)
+        prev_target = ls.get("command_target")
+        prev_sent_at = ls.get("command_sent_at")
+        _apply_manual_override(node_id, desired, now=cur, origin="手动切灯")
+        if ls.get("reported") != desired:
+            ls["command_target"] = desired
+            ls["command_sent_at"] = time.time()
+    success = set_light(node_id, on, retain=True)
+    if success:
+        publish_light_schedule(node_id, now=cur)
+        return True
+    with _light_lock:
+        ls = light_state(node_id)
+        if ls.get("command_target") == desired:
+            ls["command_target"] = prev_target
+            ls["command_sent_at"] = prev_sent_at
+    return False
+
+
+def _handle_reported_state(
+    node_id,
+    status,
+    ts,
+    *,
+    now=None,
+    source=None,
+    retained=False,
+    was_offline=False,
+    rebooted=False,
+    is_pulse=False,
+    is_autonomous=False,
+):
+    """根据插座上报的新状态同步 ls['status']，并在确认为物理按键操作时进入手动覆盖。"""
+    sync_needed = False
+    override_now = None
+    with _light_lock:
+        ls = light_state(node_id)
+        _note_reported(ls, status, ts)
+
+        # 1. 显式物理按键事件（自研固件 v1.0.7+ 非 retained 回报）：
+        #    不受拍照补光余波窗口、初始未知状态、重连稳定窗口或未确认指令限制。
+        if source == "button" and not retained:
+            override_now = _apply_manual_override(node_id, status, now=now, origin="插座手动切灯")
+            sync_needed = True
+        elif ts <= ls.get("ignore_feedback_until", 0) or is_pulse:
+            # 拍照补光期间（含关灯后的回声窗口）不改写面向用户的状态，更不能误判为手动切灯
+            return
+        else:
+            prev_status = ls["status"]
+            cmd_target = ls.get("command_target")
+            cmd_sent_at = ls.get("command_sent_at")
+
+            if cmd_target is not None:
+                if status == cmd_target:
+                    ls["command_target"] = None
+                    ls["command_sent_at"] = None
+                    ls["status"] = status
+                elif cmd_sent_at is not None and (ts - cmd_sent_at) < LIGHT_COMMAND_SETTLE_SEC:
+                    # 指令刚发出、在途旧心跳或旧查询先到：保持预期状态，不误判为物理按键
+                    return
+                else:
+                    # 超过宽限期仍回报旧状态（指令可能丢包）：非手动覆盖时还原为真实状态，
+                    # 以便下一分钟定时调度自动补发；不进入手动覆盖。
+                    if not ls["manual_override"]:
+                        ls["command_target"] = None
+                        ls["command_sent_at"] = None
+                        ls["status"] = status
+                    return
+            elif (
+                source is None
+                and not retained
+                and not was_offline
+                and not rebooted
+                and not is_autonomous
+                and ts > ls.get("reconnect_settle_until", 0)
+                and not state.camera_in_progress
+                and prev_status in ("ON", "OFF")
+                and status != prev_status
+            ):
+                # 兼容旧版自研固件（<=1.0.6）与第三方插座：在在线稳定状态下
+                # 插座主动翻转到与已知状态相反的值，视为物理按键手动开关。
+                override_now = _apply_manual_override(node_id, status, now=now, origin="插座手动切灯")
+                sync_needed = True
+            else:
+                ls["status"] = status
+
+    if sync_needed and is_mqtt_connected():
+        # 同步更新 broker 上的 retained 指令与日程，防止插座弱网重连时被旧 retained 指令弹回
+        set_light(node_id, status == "ON", retain=True, expect_ack=False)
+        publish_light_schedule(node_id, now=override_now)
+
+
+def record_light_feedback(node_id, status, now_ts=None, source=None, retained=False, now=None):
+    """记录插座的真实状态回报，刷新在线时间并在非忽略窗口内更新开关态。"""
     ts = time.time() if now_ts is None else now_ts
-    ls["last_feedback_at"] = ts
-    ls["pending_since"] = None
-    if ls.get("lwt_online") is False:
-        ls["lwt_online"] = True
+    with _light_lock:
+        ls = light_state(node_id)
+        pending_since = ls.get("pending_since")
+        was_offline = (
+            ls.get("lwt_online") is False
+            or (pending_since is not None and (ts - pending_since) >= LIGHT_ACK_TIMEOUT_SEC)
+        )
+        ls["last_feedback_at"] = ts
+        ls["pending_since"] = None
+        ls["_feedback_seq"] = ls.get("_feedback_seq", 0) + 1
+        if ls.get("lwt_online") is False:
+            ls["lwt_online"] = True
+        if was_offline:
+            ls["reconnect_settle_until"] = max(
+                ls.get("reconnect_settle_until", 0), ts + LIGHT_RECONNECT_SETTLE_SEC
+            )
     _cancel_lwt_offline_log(node_id)
     log_recovery(logger, f"light:offline:{node_id}", "✅ 节点 %s 补光灯插座已恢复在线", node_id)
     if status:
-        _note_reported(ls, status, ts)
-    if status and ts > ls.get("ignore_feedback_until", 0):
-        ls["status"] = status
+        _handle_reported_state(
+            node_id,
+            status,
+            ts,
+            now=now,
+            source=source,
+            retained=retained,
+            was_offline=was_offline,
+        )
 
 
-def record_light_status(node_id, data, now_ts=None):
+def record_light_status(node_id, data, now_ts=None, retained=False, now=None):
     """处理自研插座发来的 <topic>/status（含 MQTT LWT 遗嘱与轻量遥测）。"""
     if not isinstance(data, dict):
         return
-    ls = light_state(node_id)
     ts = time.time() if now_ts is None else now_ts
     online = data.get("online")
     if online is False:
-        ls["lwt_online"] = False
+        with _light_lock:
+            ls = light_state(node_id)
+            ls["lwt_online"] = False
         _schedule_lwt_offline_log(node_id, ts)
         return
     if online is True:
-        ls["lwt_online"] = True
-        ls["last_feedback_at"] = ts
-        ls["pending_since"] = None
+        with _light_lock:
+            ls = light_state(node_id)
+            pending_since = ls.get("pending_since")
+            was_offline = (
+                ls.get("lwt_online") is False
+                or (pending_since is not None and (ts - pending_since) >= LIGHT_ACK_TIMEOUT_SEC)
+            )
+            prev_uptime = ls.get("plug_meta", {}).get("uptime_s")
+            new_uptime = data.get("uptime_s")
+            rebooted = (
+                isinstance(prev_uptime, (int, float))
+                and not isinstance(prev_uptime, bool)
+                and isinstance(new_uptime, (int, float))
+                and not isinstance(new_uptime, bool)
+                and new_uptime < prev_uptime
+            )
+            ls["lwt_online"] = True
+            ls["last_feedback_at"] = ts
+            ls["pending_since"] = None
+            ls["_feedback_seq"] = ls.get("_feedback_seq", 0) + 1
+            if was_offline or rebooted:
+                ls["reconnect_settle_until"] = max(
+                    ls.get("reconnect_settle_until", 0), ts + LIGHT_RECONNECT_SETTLE_SEC
+                )
+            meta = {}
+            for k in ("rssi", "ip", "mode", "fw", "build", "time_valid", "schedule_valid", "uptime_s"):
+                if k in data:
+                    meta[k] = data[k]
+            ls["plug_meta"] = meta
         _cancel_lwt_offline_log(node_id)
-        meta = {}
-        for k in ("rssi", "ip", "mode", "fw", "build", "time_valid", "schedule_valid", "uptime_s"):
-            if k in data:
-                meta[k] = data[k]
-        ls["plug_meta"] = meta
         log_recovery(logger, f"light:offline:{node_id}", "✅ 节点 %s 补光灯插座已恢复在线", node_id)
         st = data.get("state")
         if st in ("ON", "OFF"):
-            _note_reported(ls, st, ts)
-        if st in ("ON", "OFF") and ts > ls.get("ignore_feedback_until", 0):
-            ls["status"] = st
+            _handle_reported_state(
+                node_id,
+                st,
+                ts,
+                now=now,
+                source=None,
+                retained=retained,
+                was_offline=was_offline,
+                rebooted=rebooted,
+                is_pulse=bool(data.get("pulse")),
+                is_autonomous=(data.get("mode") == "autonomous"),
+            )
 
 
 def light_health(node_id, now_ts=None):
@@ -448,17 +615,33 @@ def get_effective_light_times(node_id="main"):
             return DEFAULT_ON_MINUTES, DEFAULT_OFF_MINUTES
 
 
-def set_light(node_id, on, retain=True):
+def set_light(node_id, on, retain=True, expect_ack=True):
     """开灯或关灯。具体下发什么指令由继电器驱动按配置决定。"""
     cfg = light_config(node_id)
     if cfg is None:
         return False
+    desired = "ON" if on else "OFF"
+    sent_at = time.time()
+    with _light_lock:
+        ls = light_state(node_id)
+        prev_seq = ls.get("_feedback_seq", 0)
+        prev_target = ls.get("command_target")
+        prev_sent_at = ls.get("command_sent_at")
+        if ls.get("reported") != desired:
+            ls["command_target"] = desired
+            ls["command_sent_at"] = sent_at
     ok = state.hardware_manager.trigger_actuator(
         node_id, cfg.get("actuator_id", "light"),
         mqtt_client=state.global_mqtt_client, state=on, retain=retain
     )
-    if ok:
-        mark_light_command_sent(node_id)
+    with _light_lock:
+        ls = light_state(node_id)
+        if ok:
+            if expect_ack and ls.get("_feedback_seq", 0) == prev_seq:
+                mark_light_command_sent(node_id, now_ts=sent_at)
+        elif ls.get("command_sent_at") == sent_at:
+            ls["command_target"] = prev_target
+            ls["command_sent_at"] = prev_sent_at
     return ok
 
 
@@ -605,33 +788,53 @@ def _apply_node_schedule(node_id, now, force_republish=True):
 
     ls = light_state(node_id)
     sent = False
-    if ls["manual_override"]:
-        if ls["manual_override_until"] and now >= ls["manual_override_until"]:
-            # 覆盖到期，交还给定时控制
-            ls["manual_override"] = False
-            ls["manual_override_until"] = None
-            logger.info("🔄 节点 %s 手动覆盖已到期，恢复定时控制", node_id)
+    expired_desired = None
+    republish_override_on = None
+    with _light_lock:
+        if ls["manual_override"]:
+            if ls["manual_override_until"] and now >= ls["manual_override_until"]:
+                # 覆盖到期，交还给定时控制
+                ls["manual_override"] = False
+                ls["manual_override_until"] = None
+                expired_desired = "ON" if is_light_time else "OFF"
+                ls["status"] = expired_desired
+                if ls.get("reported") != expired_desired:
+                    ls["command_target"] = expired_desired
+                    ls["command_sent_at"] = time.time()
+            elif force_republish:
+                republish_override_on = ls["status"] == "ON"
 
+    if expired_desired is not None:
+        logger.info("🔄 节点 %s 手动覆盖已到期，恢复定时控制", node_id)
+        set_light(node_id, expired_desired == "ON")
+        sent = True
+    elif republish_override_on is not None:
+        # 覆盖期内：周期性重发以维持用户选定的状态
+        set_light(node_id, republish_override_on)
+        sent = True
+
+    sched_desired = None
+    sched_changed = False
+    should_send_sched = False
+    with _light_lock:
+        if not ls["manual_override"]:
             desired = "ON" if is_light_time else "OFF"
-            set_light(node_id, desired == "ON")
-            ls["status"] = desired
-            sent = True
-        elif force_republish:
-            # 覆盖期内：周期性重发以维持用户选定的状态
-            set_light(node_id, ls["status"] == "ON")
-            sent = True
+            changed = ls["status"] != desired
+            if changed:
+                ls["status"] = desired
+                if ls.get("reported") != desired:
+                    ls["command_target"] = desired
+                    ls["command_sent_at"] = time.time()
+            if changed or force_republish:
+                sched_desired = desired
+                sched_changed = changed
+                should_send_sched = True
 
-    if not ls["manual_override"]:
-        desired = "ON" if is_light_time else "OFF"
-        changed = ls["status"] != desired
-
-        if changed:
-            logger.info("💡 节点 %s 定时灯控: %s", node_id, desired)
-            ls["status"] = desired
-
-        if changed or force_republish:
-            set_light(node_id, desired == "ON")
-            sent = True
+    if should_send_sched:
+        if sched_changed:
+            logger.info("💡 节点 %s 定时灯控: %s", node_id, sched_desired)
+        set_light(node_id, sched_desired == "ON")
+        sent = True
 
     if sent:
         publish_light_schedule(node_id, now=now)

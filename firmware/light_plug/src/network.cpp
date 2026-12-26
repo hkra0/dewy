@@ -9,7 +9,7 @@
 #include <ctime>
 
 #ifndef DEWY_FW_VERSION
-#define DEWY_FW_VERSION "dewy-plug-1.0.6"
+#define DEWY_FW_VERSION "dewy-plug-1.0.7"
 #endif
 
 static RuntimeConfig* g_cfg = nullptr;
@@ -74,6 +74,7 @@ static void publish_lwt_status(uint32_t now_ms) {
     doc["build"] = plug_maint_build_id();
     doc["time_valid"] = g_ctrl->clock.valid();
     doc["schedule_valid"] = g_ctrl->schedule.valid;
+    if (g_ctrl->pulse_active()) doc["pulse"] = true;
     doc["reset_reason"] = ESP.getResetReason();
 
     String out;
@@ -84,16 +85,21 @@ static void publish_lwt_status(uint32_t now_ms) {
     }
 }
 
-void network_report_relay_state() {
-    if (!g_mqtt.connected() || !g_cfg || !g_ctrl) return;
+bool network_report_relay_state(const char* source) {
+    if (!g_mqtt.connected() || !g_cfg || !g_ctrl) return false;
     JsonDocument doc;
     doc["information"] = g_ctrl->relay_on() ? "n1" : "f1";
     doc["id"] = g_cfg->client_id;
+    if (source && source[0]) {
+        doc["source"] = source;
+    }
     String out;
     serializeJson(doc, out);
-    if (mqtt_publish_raw(g_cfg->topic.c_str(), out.c_str(), false)) {
-        publish_lwt_status(millis());
+    if (!mqtt_publish_raw(g_cfg->topic.c_str(), out.c_str(), false)) {
+        return false;
     }
+    publish_lwt_status(millis());
+    return true;
 }
 
 void network_save_rtc_and_reboot(const char* reason) {
@@ -272,15 +278,29 @@ void network_loop(uint32_t now_ms) {
             if (ok) {
                 g_reconnect.on_mqtt_connected(now_ms);
                 g_watchdog_reboots = 0;
-                g_mqtt.subscribe(g_cfg->topic.c_str());
-                g_mqtt.subscribe((g_cfg->topic + "/schedule").c_str());
-                if (plug_maint_enabled()) {
-                    g_mqtt.subscribe((g_cfg->topic + "/plug/set").c_str(), 0);
-                }
+                g_ctrl->begin_reconnect_sync(now_ms);
+                const bool unsynced_btn = g_ctrl->button_override_unsynced();
                 plug_log.logf("MQTT connected host=%s:%u", g_cfg->mqtt_host.c_str(), g_cfg->mqtt_port);
-                network_report_relay_state();
-                plug_maint_on_connected(build_telemetry(now_ms));
-                mqtt_ok = true;
+                bool link_ok = true;
+                if (unsynced_btn) {
+                    // 离线期间按过物理按键：先回报按键事件，再订阅主题，
+                    // 配合重连保护窗口避免被 broker 旧 retained 指令弹回。
+                    link_ok = network_report_relay_state("button");
+                }
+                if (link_ok) {
+                    g_mqtt.subscribe(g_cfg->topic.c_str());
+                    g_mqtt.subscribe((g_cfg->topic + "/schedule").c_str());
+                    if (plug_maint_enabled()) {
+                        g_mqtt.subscribe((g_cfg->topic + "/plug/set").c_str(), 0);
+                    }
+                    if (!unsynced_btn) {
+                        network_report_relay_state("connect");
+                    }
+                    plug_maint_on_connected(build_telemetry(now_ms));
+                    mqtt_ok = g_mqtt.connected();
+                } else {
+                    mqtt_ok = false;
+                }
             } else {
                 g_reconnect.on_mqtt_attempt_failed(now_ms);
                 plug_log.logf("MQTT connect failed rc=%d backoff=%lums",
@@ -292,7 +312,7 @@ void network_loop(uint32_t now_ms) {
             g_mqtt.loop();
             if (g_pending_relay_report) {
                 g_pending_relay_report = false;
-                network_report_relay_state();
+                network_report_relay_state("cmd");
             }
             if (g_pending_maint) {
                 g_pending_maint = false;

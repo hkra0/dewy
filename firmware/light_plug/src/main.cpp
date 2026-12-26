@@ -93,7 +93,9 @@ void loop() {
             g_ctrl.handle_button_toggle(now_ms, network_mqtt_connected());
             hardware_set_relay(g_ctrl.relay_on());
             plug_log.logf("Button toggle -> %s", g_ctrl.relay_on() ? "ON" : "OFF");
-            network_report_relay_state();
+            if (network_report_relay_state("button")) {
+                g_ctrl.mark_button_synced();
+            }
         } else if (ev == ButtonEvent::LongPress) {
             plug_log.logf("Button 5s long press -> entering AP portal");
             ap_portal_start(g_cfg);
@@ -108,7 +110,7 @@ void loop() {
             plug_log.logf("Auto/pulse -> relay %s (auto=%d)",
                           g_ctrl.relay_on() ? "ON" : "OFF",
                           g_ctrl.autonomous_mode() ? 1 : 0);
-            network_report_relay_state();
+            network_report_relay_state(g_ctrl.autonomous_mode() ? "auto" : "pulse");
         }
     }
 

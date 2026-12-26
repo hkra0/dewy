@@ -32,6 +32,7 @@ from core.logic import (
     get_system_stats,
     compute_next_boundary,
     set_light,
+    set_manual_light,
     capture_light_node,
     light_nodes,
     light_state,
@@ -542,19 +543,7 @@ def toggle_manual_light(request: Request):
 
     ls = light_state(node_id)
     turn_on = ls["status"] != "ON"
-
-    now = datetime.now()
-    on_time, off_time = get_effective_light_times(node_id)
-    ls["manual_override"] = True
-    ls["manual_override_until"] = compute_next_boundary(now, on_time, off_time)
-
-    ls["status"] = "ON" if turn_on else "OFF"
-    logger.info("🔧 节点 %s 手动切灯: %s，覆盖至 %s",
-                node_id, ls["status"], ls["manual_override_until"].strftime('%H:%M'))
-
-    success = set_light(node_id, turn_on, retain=True)
-    if success:
-        publish_light_schedule(node_id, now=now)
+    if set_manual_light(node_id, turn_on):
         return {"status": "success"}
     raise HTTPException(status_code=500, detail="Hardware error or light relay not configured")
 

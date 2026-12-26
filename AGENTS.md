@@ -213,7 +213,9 @@ Python 侧的续期**只写在"确认仍需省电"的那个分支里**（`logic/
   `hardware/soil_calibration.py`（零 core 依赖，可单测），编排在 `core/logic/soil_abc.py`。
   详见下方硬件抽象层一节与"容易被误修的既有行为"。
 - **补光灯**：`fixed` 固定时段，或按经纬度实时推算日出日落（支持偏移量，经纬度缺失时用 IP 定位）。
-  手动切灯置 `manual_override`，到下一个开/关边界自动失效。
+  手动切灯（含网页 `/api/light` 与插座物理按键）统一置 `manual_override`，到下一个开/关边界自动失效，
+  并同步更新 broker 的 retained 开关指令与 `<topic>/schedule`（防插座弱网重连被旧 retained 指令弹回；
+  自研插座 v1.0.7+ 在回报中携带 `source` 区分按键/重连/指令，兼容旧固件与第三方插座则通过在线状态翻转加指令/重连宽限期识别）。
   **每个节点至多一盏灯，一切按节点分开**：配置在 `auto_light.<node_id>`（`config.LIGHT_DEFAULTS`
   为单段默认值，挂了 `light` 执行器的节点由 `merge_defaults` 自动补一段；旧版扁平结构读到时
   挪进它的 `node_id` 名下），运行态在 `state.lights[node_id]`（一律经 `light.light_state()` 取），
