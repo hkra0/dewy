@@ -4,6 +4,7 @@ import glob
 import logging
 import os
 import platform
+import re
 import socket
 
 from core.paths import DATA_DIR
@@ -16,7 +17,8 @@ NET_INTERFACE = os.environ.get("DEWY_NET_INTERFACE", "").strip()
 
 _DEFAULT_CHECK_HOSTS = ("223.5.5.5", "8.8.8.8", "1.1.1.1")
 _raw_hosts = os.environ.get("DEWY_CHECK_HOSTS", "").strip()
-CHECK_HOSTS = tuple(h.strip() for h in _raw_hosts.split(",") if h.strip()) if _raw_hosts else _DEFAULT_CHECK_HOSTS
+# 同时兼容逗号与空白分隔（与 scripts/network_watchdog.sh 保持一致）
+CHECK_HOSTS = tuple(h for h in re.split(r"[\s,]+", _raw_hosts) if h) if _raw_hosts else _DEFAULT_CHECK_HOSTS
 _device_model_cache = None
 
 

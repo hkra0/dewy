@@ -14,6 +14,7 @@
 
 from contextlib import nullcontext
 import logging
+import math
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -234,6 +235,19 @@ def set_manual_emergency_stop(node_id, active):
     return {**status, "pump_off_sent": pump_off_sent}
 
 
+def _interlock_latched_soil(status):
+    """从 interlock_reason (如 'soil_drop:90.0->10.0;...') 提取落闸时的低读数，防恢复死锁。"""
+    reason = status.get("interlock_reason") or ""
+    if "->" not in reason:
+        return None
+    try:
+        after_arrow = reason.split("->", 1)[1].split(";", 1)[0].strip()
+        val = float(after_arrow)
+        return val if math.isfinite(val) else None
+    except (ValueError, IndexError):
+        return None
+
+
 def evaluate_soil_sensor_safety(node_id, soil_pct, previous_soil=None):
     """推进“传感器疑似离土”安全联锁状态机。
 
@@ -261,8 +275,13 @@ def evaluate_soil_sensor_safety(node_id, soil_pct, previous_soil=None):
                 status = db.set_soil_sensor_recovery(node_id, 0)
             return status
 
-        # 第一个恢复样本必须相对上一轮有明显上升；后续样本只需稳定保持。
-        if count == 0 and (previous_soil is None or soil_pct - previous_soil < recovery_rise):
+        # 第一个恢复样本必须相对低点有明显上升；优先与落闸低点取较小值，
+        # 避免脉冲中途落闸（低点未归档）或离群清理把低点藏掉后永久死锁。
+        latched_soil = _interlock_latched_soil(status)
+        baseline = previous_soil
+        if latched_soil is not None:
+            baseline = latched_soil if baseline is None else min(baseline, latched_soil)
+        if count == 0 and (baseline is None or soil_pct - baseline < recovery_rise):
             return status
 
         count += 1

@@ -230,9 +230,10 @@ void network_init(RuntimeConfig& cfg,
     g_watchdog_reboots = watchdog_reboots;
     g_crash_streak = crash_streak;
 
-    // ESP8266 软件看门狗超时约 3.2s，socket 超时必须低于此阈值以防弱网阻塞触发软复位
+    // ESP8266 软件看门狗超时约 3.2s，socket 超时必须低于此阈值以防弱网阻塞触发软复位；
+    // ESP8266 WiFiClient::setNoDelay() 在 connect() 之前是空操作，需用 setDefaultNoDelay(true) 生效。
+    WiFiClient::setDefaultNoDelay(true);
     g_wifi_client.setTimeout(2500);
-    g_wifi_client.setNoDelay(true);
     g_mqtt.setBufferSize(2048);
     g_mqtt.setKeepAlive(45);
     g_mqtt.setSocketTimeout(2);
@@ -282,7 +283,7 @@ void network_loop(uint32_t now_ms) {
         }
         try_sync_ntp(now_ms);
 
-        if (!mqtt_ok && !btn_busy && g_reconnect.should_try_mqtt(now_ms)) {
+        if (!mqtt_ok && !btn_busy && !g_cfg->mqtt_host.isEmpty() && g_reconnect.should_try_mqtt(now_ms)) {
             g_wifi_client.setTimeout(2500);
             g_mqtt.setServer(g_cfg->mqtt_host.c_str(), g_cfg->mqtt_port);
             String lwt_topic = g_cfg->topic + "/status";
@@ -291,8 +292,7 @@ void network_loop(uint32_t now_ms) {
                                      nullptr, nullptr,
                                      lwt_topic.c_str(), 1, true, lwt_msg, true);
             if (ok) {
-                g_reconnect.on_mqtt_connected(now_ms);
-                g_watchdog_reboots = 0;
+                g_wifi_client.setNoDelay(true);
                 g_ctrl->begin_reconnect_sync(now_ms);
                 const bool unsynced_btn = g_ctrl->button_override_unsynced();
                 plug_log.logf("MQTT connected host=%s:%u", g_cfg->mqtt_host.c_str(), g_cfg->mqtt_port);
@@ -302,26 +302,28 @@ void network_loop(uint32_t now_ms) {
                     // 配合重连保护窗口避免被 broker 旧 retained 指令弹回。
                     link_ok = network_report_relay_state("button");
                 }
+                bool sub_ok = false;
                 if (link_ok) {
-                    bool sub_ok = g_mqtt.subscribe(g_cfg->topic.c_str()) &&
-                                  g_mqtt.subscribe((g_cfg->topic + "/schedule").c_str());
+                    sub_ok = g_mqtt.subscribe(g_cfg->topic.c_str()) &&
+                             g_mqtt.subscribe((g_cfg->topic + "/schedule").c_str());
                     if (sub_ok && plug_maint_enabled()) {
                         sub_ok = g_mqtt.subscribe((g_cfg->topic + "/plug/set").c_str(), 0);
                     }
-                    if (!sub_ok) {
-                        plug_log.logf("MQTT subscribe failed, resetting session");
-                        g_wifi_client.stop();
-                        g_reconnect.on_mqtt_attempt_failed(now_ms);
-                        mqtt_ok = false;
-                    } else {
-                        if (!unsynced_btn) {
-                            network_report_relay_state("connect");
-                        }
-                        plug_maint_on_connected();
-                        mqtt_ok = g_mqtt.connected();
-                    }
-                } else {
+                }
+                if (!link_ok || !sub_ok) {
+                    plug_log.logf("MQTT post-connect setup failed (link=%d sub=%d), resetting session",
+                                  link_ok ? 1 : 0, sub_ok ? 1 : 0);
+                    g_wifi_client.stop();
+                    g_reconnect.on_mqtt_attempt_failed(now_ms);
                     mqtt_ok = false;
+                } else {
+                    g_reconnect.on_mqtt_connected(now_ms);
+                    g_watchdog_reboots = 0;
+                    if (!unsynced_btn) {
+                        network_report_relay_state("connect");
+                    }
+                    plug_maint_on_connected();
+                    mqtt_ok = g_mqtt.connected();
                 }
             } else {
                 g_reconnect.on_mqtt_attempt_failed(now_ms);

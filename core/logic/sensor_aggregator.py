@@ -10,6 +10,7 @@
 - 窗口采样不足或节点离线时优雅回退至当前快照。
 """
 
+import math
 import threading
 from collections import defaultdict, deque
 from core.metric_metadata import aggregation_mode
@@ -75,6 +76,8 @@ class SensorAggregator:
                 if isinstance(v, bool) or aggregation_mode(k, metadata) == "latest":
                     self._state_buffers[node_id][k] = v
                 elif isinstance(v, (int, float)):
+                    if not math.isfinite(v):
+                        continue
                     self._state_buffers[node_id].pop(k, None)
                     buf = self._numeric_buffers[node_id][k]
                     buf.append(float(v))
@@ -98,7 +101,7 @@ class SensorAggregator:
         all_numeric_keys = set(num_metrics.keys())
         # 如果 fallback 中有数值键，但窗口中未捕获，也纳入考虑
         for k, v in fallback.items():
-            if isinstance(v, (int, float)) and not isinstance(v, bool):
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
                 all_numeric_keys.add(k)
 
         for k in all_numeric_keys:
@@ -114,9 +117,11 @@ class SensorAggregator:
         # 先合并状态缓冲区中的值
         for k, v in state_metrics.items():
             result[k] = v
-        # 再由 fallback 补充尚未覆盖的状态量（例如 node_id 等）
+        # 再由 fallback 补充尚未覆盖的状态量（例如 node_id 等），但绝不把 NaN/Inf 漏回结果
         for k, v in fallback.items():
             if k not in result:
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and not math.isfinite(v):
+                    continue
                 result[k] = v
 
         return result

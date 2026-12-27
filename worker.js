@@ -156,6 +156,9 @@ function staticResponse(request, env, bodyOrFn, contentType) {
     if (matchesETag(request.headers.get("If-None-Match"), etag)) {
         return new Response(null, { status: 304, headers });
     }
+    if (request.method === "HEAD") {
+        return new Response(null, { headers: { ...headers, "Content-Type": contentType } });
+    }
     const body = typeof bodyOrFn === "function" ? bodyOrFn() : bodyOrFn;
     return new Response(body, { headers: { ...headers, "Content-Type": contentType } });
 }
@@ -190,10 +193,13 @@ export default {
                 // 重拍走 water key：它会驱动相机与补光灯，属于写操作。
                 // 注意路径不在 /api/photos/ 前缀下，否则会先被上面那条 viewer key
                 // 分支接走，变成只读鉴权。
-                if (url.pathname !== "/api/config" && !url.pathname.startsWith("/api/maintenance/") && !url.pathname.startsWith("/api/light-plug/") && request.method !== "POST") return new Response("method not allowed", { status: 405, headers: BASE_SECURITY_HEADERS });
+                // 鉴权必须在方法检查之前：避免未授权客户端靠 405 vs 404 探测写端点。
                 const clientWaterKey = request.headers.get("x-water-key");
                 if (!secureEqual(clientWaterKey, WATER_MAGIC_KEY)) {
                     return new Response(JSON.stringify({ error: "invalid key" }), { status: 403, headers: { ...BASE_SECURITY_HEADERS, "Content-Type": "application/json", "Cache-Control": "no-store" } });
+                }
+                if (url.pathname !== "/api/config" && !url.pathname.startsWith("/api/maintenance/") && !url.pathname.startsWith("/api/light-plug/") && request.method !== "POST") {
+                    return new Response("method not allowed", { status: 405, headers: { ...BASE_SECURITY_HEADERS, "Allow": "POST" } });
                 }
             } else {
                 return new Response("not found", { status: 404, headers: BASE_SECURITY_HEADERS });
@@ -268,7 +274,7 @@ export default {
                     if (imgTs) responseHeaders.set("X-Image-Timestamp", imgTs);
                 } else if (isPhotoFile || isExportDownload) {
                     const piCt = piResponse.headers.get("Content-Type") || (isExportDownload ? "video/mp4" : "image/jpeg");
-                    const piCc = piResponse.headers.get("Cache-Control") || (isExportDownload ? "no-cache" : "public, max-age=86400");
+                    const piCc = piResponse.headers.get("Cache-Control") || (isExportDownload ? "no-cache" : "private, max-age=86400");
                     responseHeaders.set("Content-Type", piCt);
                     responseHeaders.set("Cache-Control", piCc);
                     const piCd = piResponse.headers.get("Content-Disposition");
@@ -293,11 +299,18 @@ export default {
             }
         }
 
+        if (request.method !== "GET" && request.method !== "HEAD") {
+            return new Response("method not allowed", {
+                status: 405,
+                headers: { ...BASE_SECURITY_HEADERS, "Allow": "GET, HEAD" },
+            });
+        }
         if (url.pathname === "/favicon.ico") {
             return new Response(null, { status: 204, headers: { ...BASE_SECURITY_HEADERS, "Cache-Control": "public, max-age=86400" } });
         }
         if (url.pathname === "/robots.txt") {
-            return new Response("User-agent: *\nDisallow: /\n", {
+            const body = request.method === "HEAD" ? null : "User-agent: *\nDisallow: /\n";
+            return new Response(body, {
                 headers: { ...BASE_SECURITY_HEADERS, "Content-Type": "text/plain;charset=UTF-8", "Cache-Control": "public, max-age=86400" },
             });
         }

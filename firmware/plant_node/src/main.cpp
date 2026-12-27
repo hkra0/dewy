@@ -1,7 +1,9 @@
 #include <Arduino.h>
 #include <esp_task_wdt.h>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include "config.h"
 #include "sensors.h"
 #include "led.h"
@@ -15,6 +17,10 @@ static char lastStatus[224]{};
 
 void setup() {
     Serial.begin(115200);
+    // 在启动任何依赖 localtime_r/mktime 的模块或网络任务前设置一次时区，
+    // 防止网络任务在另一核调用 setenv("TZ") 触发数据竞争或缓存出 UTC 时间戳。
+    setenv("TZ", DEWY_TZ, 1);
+    tzset();
     maintenance_init();
     config_init(); led_init(); feeding_init(); sensors_init(); network_init();
     esp_task_wdt_add(nullptr);

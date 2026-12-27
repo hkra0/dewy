@@ -654,7 +654,7 @@ def get_photo(request: Request, date: str):
         if date == datetime.now().strftime("%Y-%m-%d"):
             cache_header = "no-cache, no-store, must-revalidate"
         else:
-            cache_header = "public, max-age=86400"
+            cache_header = "private, max-age=86400"
         return FileResponse(target, media_type="image/jpeg", headers={"Cache-Control": cache_header})
     raise HTTPException(status_code=404, detail="Photo not found")
 

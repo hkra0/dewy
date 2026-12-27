@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import select
+import signal
 import subprocess
 import sys
 import threading
@@ -272,6 +273,7 @@ def _export_timelapse_in_subprocess(
         text=True,
         cwd=PROJECT_ROOT,
         env=env,
+        start_new_session=True,
     )
     deadline = time.monotonic() + 600.0
     try:
@@ -319,7 +321,10 @@ def _export_timelapse_in_subprocess(
         return done_path
     finally:
         if proc.poll() is None:
-            proc.kill()
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                proc.kill()
             try:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:

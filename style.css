@@ -4,6 +4,8 @@
     --border-hover: #a8d5ba;
     --toast-bg: #1d1d1d;
     --toast-text: #ffffff;
+    --toast-warning-bg: #b45309;
+    --toast-warning-text: #ffffff;
     --bg-color: #f2f6f3;
     --surface-color: #ffffff;
     --text-main: rgba(0, 0, 0, 0.9);
@@ -62,6 +64,8 @@
         --on-accent: #0d1f14;
         --toast-bg: #e8f5e9;
         --toast-text: #0d1f14;
+        --toast-warning-bg: #fbbf24;
+        --toast-warning-text: #0d1f14;
         /* 浅色的 #d93025 压在 --bg-color(#0d1f14) 上偏暗、对比不足，
            所以暗色单独给一支更亮的红。危险色一律走这个 token，别再硬编码。 */
         --danger: #ef4444;
@@ -1224,8 +1228,8 @@ button.action-btn:active {
 }
 
 .toast.warning {
-    background: var(--metric-temp);
-    color: #ffffff;
+    background: var(--toast-warning-bg);
+    color: var(--toast-warning-text);
 }
 
 @keyframes toastEnter {

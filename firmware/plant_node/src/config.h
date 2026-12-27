@@ -27,6 +27,11 @@
 #define TOUCH_PIN         9
 #endif
 
+// 时区字符串（POSIX TZ），在 setup() 启动任何后台任务前设置一次，避免运行期跨核竞态
+#ifndef DEWY_TZ
+#define DEWY_TZ "CST-8"
+#endif
+
 // 常量
 #define SENSOR_INTERVAL_MS      5000UL
 #define TOUCH_DEBOUNCE_MS       80UL

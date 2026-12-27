@@ -1,6 +1,7 @@
 // 设备/标签页/历史子页的切换与 URL 同步。
 import { state, STORAGE_KEY, WATER_KEY, getViewerKey, getWaterKey, nodeCaps } from './state.js';
-import { setLang } from './i18n.js';
+import { setLang, t } from './i18n.js';
+import { showToast } from './ui.js';
 import { apiGet } from './api.js';
 import { clearHistoryCache, loadHistoryData } from './history.js';
 import { loadPhotoTimeline, stopTimelinePlay } from './timeline.js';
@@ -12,7 +13,11 @@ let _settingsMod = null;
 let _settingsPromise = null;
 function getSettingsMod() {
     if (_settingsMod) return Promise.resolve(_settingsMod);
-    if (!_settingsPromise) _settingsPromise = import('./settings.js').then(m => { _settingsMod = m; return m; });
+    if (!_settingsPromise) {
+        _settingsPromise = import('./settings.js')
+            .then(m => { _settingsMod = m; return m; })
+            .catch(err => { _settingsPromise = null; throw err; });
+    }
     return _settingsPromise;
 }
 
@@ -20,7 +25,11 @@ let _maintMod = null;
 let _maintPromise = null;
 function getMaintMod() {
     if (_maintMod) return Promise.resolve(_maintMod);
-    if (!_maintPromise) _maintPromise = import('./maintenance.js').then(m => { _maintMod = m; return m; });
+    if (!_maintPromise) {
+        _maintPromise = import('./maintenance.js')
+            .then(m => { _maintMod = m; return m; })
+            .catch(err => { _maintPromise = null; throw err; });
+    }
     return _maintPromise;
 }
 
@@ -28,8 +37,26 @@ let _plugMod = null;
 let _plugPromise = null;
 function getPlugMod() {
     if (_plugMod) return Promise.resolve(_plugMod);
-    if (!_plugPromise) _plugPromise = import('./plug_debug.js').then(m => { _plugMod = m; return m; });
+    if (!_plugPromise) {
+        _plugPromise = import('./plug_debug.js')
+            .then(m => { _plugMod = m; return m; })
+            .catch(err => { _plugPromise = null; throw err; });
+    }
     return _plugPromise;
+}
+
+function loadSettingsAndFetch(reqDev) {
+    getSettingsMod().then(m => {
+        if (state.currentTab === 'settings' && state.currentDevice === reqDev && hasSettingsTab(reqDev)) {
+            m.fetchConfig();
+        }
+    }).catch(err => {
+        console.error(err);
+        if (state.currentTab === 'settings' && state.currentDevice === reqDev) {
+            document.getElementById('settings-loading')?.classList.add('hidden');
+            showToast(t('load_failed'), 'error');
+        }
+    });
 }
 
 function hasSystemTab(dev = state.currentDevice) {
@@ -49,12 +76,22 @@ function syncAdminDebugCards() {
     const caps = nodeCaps();
     const onSettings = state.currentTab === 'settings' && !!getWaterKey();
     if ((onSettings && caps.maintenance) || _maintMod) {
-        getMaintMod().then(m => m.refreshMaintenance());
+        getMaintMod()
+            .then(m => m.refreshMaintenance())
+            .catch(err => {
+                console.error(err);
+                if (state.currentTab === 'settings' && nodeCaps().maintenance) showToast(t('load_failed'), 'error');
+            });
     } else {
         document.getElementById('cfg-maintenance-card')?.classList.add('hidden');
     }
     if ((onSettings && caps.plug_maintenance) || _plugMod) {
-        getPlugMod().then(m => m.refreshPlugDebug());
+        getPlugMod()
+            .then(m => m.refreshPlugDebug())
+            .catch(err => {
+                console.error(err);
+                if (state.currentTab === 'settings' && nodeCaps().plug_maintenance) showToast(t('load_failed'), 'error');
+            });
     } else {
         document.getElementById('cfg-plug-debug-card')?.classList.add('hidden');
     }
@@ -136,6 +173,7 @@ export function updateURL() {
  *  live=true、白白让树莓派跑一次 rpicam。启动时由 app.js 统一取一次。
  */
 export function switchDevice(dev, pushState = false, skipFetch = false) {
+    const prevDev = state.currentDevice;
     const knownNodes = Object.keys(state.availableNodes);
     if (knownNodes.length > 0 && !state.availableNodes[dev]) {
         dev = knownNodes[0];
@@ -144,10 +182,11 @@ export function switchDevice(dev, pushState = false, skipFetch = false) {
     const devSel = document.getElementById('device-select');
     if (devSel) devSel.value = dev;
 
-    // 切换设备后历史缓存失效，并停止时间轴播放与旧配置轮询
+    // 切换设备后历史缓存失效，并停止时间轴播放与旧配置轮询；
+    // 同设备重算能力（如 saveConfigAndRefresh）不得中断刚排队的配置回报轮询。
     clearHistoryCache();
     stopTimelinePlay();
-    _settingsMod?.stopConfigPolling?.();
+    if (dev !== prevDev) _settingsMod?.stopConfigPolling?.();
 
     const caps = nodeCaps(dev);
     const hasSystem = hasSystemTab(dev);
@@ -211,7 +250,7 @@ export function switchDevice(dev, pushState = false, skipFetch = false) {
 
     // 若当前正在设置页，切换设备时重新拉取/刷新对应节点的设置表单
     if (state.currentTab === 'settings' && hasSettings && !skipFetch) {
-        getSettingsMod().then(m => m.fetchConfig());
+        loadSettingsAndFetch(dev);
     }
 
     if ((state.currentTab === 'system' && !hasSystem) || (state.currentTab === 'settings' && !hasSettings)) {
@@ -219,10 +258,10 @@ export function switchDevice(dev, pushState = false, skipFetch = false) {
     }
 
     if (state.currentHistType === 'watering' && !hasPump) {
-        switchHistType('24h');
+        switchHistType('24h', true);
     }
     if (state.currentHistType === 'photos' && !hasPhotos) {
-        switchHistType('24h');
+        switchHistType('24h', true);
     }
 
     syncAdminDebugCards();
@@ -242,7 +281,14 @@ export function switchDevice(dev, pushState = false, skipFetch = false) {
  *  （navigation → settings 这条边已经存在）。
  */
 export async function saveConfigAndRefresh() {
-    const settingsMod = await getSettingsMod();
+    let settingsMod;
+    try {
+        settingsMod = await getSettingsMod();
+    } catch (err) {
+        console.error(err);
+        showToast(t('load_failed'), 'error');
+        return;
+    }
     const saved = await settingsMod.saveConfig();
     if (!saved) return;
     await initNodes();
@@ -283,11 +329,11 @@ export function switchTab(tabName, pushState = true, skipFetch = false) {
     document.getElementById('view-' + tabName).classList.remove('hidden');
 
     if (tabName === 'history' && !skipFetch) loadHistoryData(false);
-    if (tabName === 'settings' && hasSettings) getSettingsMod().then(m => m.fetchConfig());
+    if (tabName === 'settings' && hasSettings) loadSettingsAndFetch(state.currentDevice);
     syncAdminDebugCards();
 }
 
-export function switchHistType(type) {
+export function switchHistType(type, skipFetch = false) {
     if (type !== 'photos') stopTimelinePlay();
     state.currentHistType = type;
     document.querySelectorAll('.sub-nav-btn').forEach(btn => btn.classList.remove('active'));
@@ -307,10 +353,12 @@ export function switchHistType(type) {
         document.getElementById('watering-log-wrapper').classList.add('hidden');
         document.getElementById('photo-timeline-wrapper').classList.add('hidden');
     }
-    if (type === 'photos') {
-        loadPhotoTimeline(false);
-    } else {
-        loadHistoryData(false);
+    if (!skipFetch && state.currentTab === 'history') {
+        if (type === 'photos') {
+            loadPhotoTimeline(false);
+        } else {
+            loadHistoryData(false);
+        }
     }
 }
 

@@ -33,7 +33,9 @@ detect_iface() {
 }
 
 IFACE="$(detect_iface)"
+# Accept both comma- and space-separated DEWY_CHECK_HOSTS (matches core/logic/system.py)
 CHECK_HOSTS="${DEWY_CHECK_HOSTS:-223.5.5.5 8.8.8.8 1.1.1.1}"
+CHECK_HOSTS="${CHECK_HOSTS//,/ }"
 TUNNEL_SERVICE="${DEWY_TUNNEL_SERVICE:-cloudflared}"
 FAIL_COUNT_FILE="/run/dewy-watchdog-gw-fails"
 FAIL_THRESHOLD=2

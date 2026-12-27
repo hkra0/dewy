@@ -400,6 +400,8 @@ export async function renderHistoryUI(data, type, animate = false) {
                 myChart.getDatasetMeta(i).hidden = !tempVisible;
             } else if (wasVisible.has(ds.label)) {
                 myChart.getDatasetMeta(i).hidden = !wasVisible.get(ds.label);
+            } else {
+                myChart.getDatasetMeta(i).hidden = null;
             }
         });
 
@@ -489,7 +491,12 @@ export async function loadHistoryData(forceFetch = false) {
         }
     } else {
         if (reqType === 'watering') document.getElementById('watering-log-wrapper').innerHTML = `<div class="loading-text" style="position: relative; height: 100px; margin-top: 15px;">${t('chart_loading')}</div>`;
-        else { if (myChart) { myChart.destroy(); myChart = null; } document.getElementById('chart-loading').classList.remove('hidden'); }
+        else {
+            if (myChart) { myChart.destroy(); myChart = null; }
+            const loadingEl = document.getElementById('chart-loading');
+            loadingEl.innerText = t('chart_loading');
+            loadingEl.classList.remove('hidden');
+        }
     }
 
     const hasData = !!historyCache[cacheKey];
@@ -502,11 +509,11 @@ export async function loadHistoryData(forceFetch = false) {
         // 其余失败是真的连不上，必须报出来——一起吞掉的话界面就永远停在
         // loading 上，用户没有任何线索。
         if (res.status === 404) return;
-        if (!res.ok) { showHistoryError(reqType, hasData); return; }
+        if (!res.ok) { if (state.currentHistType === reqType) showHistoryError(reqType, hasData); return; }
 
         const data = await res.json();
         if (state.currentDevice !== reqDev) return;
-        if (data.error) { showHistoryError(reqType, hasData); return; }
+        if (data.error) { if (state.currentHistType === reqType) showHistoryError(reqType, hasData); return; }
 
         historyCache[cacheKey] = data;
         historyFetchTime[cacheKey] = Date.now();

@@ -35,6 +35,7 @@ void plug_maint_notify_schedule_changed();
 void plug_maint_handle_message(const uint8_t* payload, size_t length);
 void plug_maint_tick(uint32_t now_ms, bool mqtt_connected);
 bool plug_maint_ota_active();
+void plug_maint_abort_ota(const char* reason);
 bool plug_maint_enabled();
 const char* plug_maint_build_id();
 const char* plug_maint_boot_id();

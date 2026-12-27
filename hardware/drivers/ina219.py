@@ -26,21 +26,30 @@ class INA219_UPS:
         self.bus = None
         self._open_bus()
 
-    def _apply_registers(self):
+    def _apply_registers(self, bus=None):
+        target = self.bus if bus is None else bus
         cfg = getattr(self, "_config_bytes", [0x39, 0x9F])
         cal = getattr(self, "_cal_bytes", [0x1A, 0x00])
-        self.bus.write_i2c_block_data(self.address, 0x00, cfg)
-        self.bus.write_i2c_block_data(self.address, 0x05, cal)
+        target.write_i2c_block_data(self.address, 0x00, cfg)
+        target.write_i2c_block_data(self.address, 0x05, cal)
         self._needs_reinit = False
 
     def _open_bus(self):
         if smbus2 is None:
             return False
+        bus = None
         try:
-            self.bus = smbus2.SMBus(self.bus_num)
-            self._apply_registers()
+            bus = smbus2.SMBus(self.bus_num)
+            self._apply_registers(bus)
+            self.bus = bus
             return True
         except Exception as e:
+            # smbus2.SMBus 没有 __del__，寄存器写入失败时必须显式关闭释放 /dev/i2c-* FD
+            if bus is not None:
+                try:
+                    bus.close()
+                except Exception:
+                    pass
             log_failure(
                 logger, f"ina219:open:{self.bus_num}:{self.address}",
                 "INA219 初始化失败 (bus=%s addr=0x%02X): %s",

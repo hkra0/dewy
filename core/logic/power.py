@@ -132,21 +132,27 @@ def is_local_node_stale(node_id, now_mono=None, max_age_sec=None):
 
 
 def _read_all_nodes():
-    """全量读取所有本地节点。读到有效数据时刷新时间戳与聚合窗口；全失败则保留原值供过期判定。"""
+    """全量读取所有本地节点，返回本轮拿到有效读数的节点集合。
+
+    读到有效数据时刷新时间戳与聚合窗口；全失败则保留原值供界面展示，但不视作本轮新鲜样本。
+    """
+    refreshed = set()
     for node_id in state.hardware_manager.local_sensors:
         data = state.hardware_manager.read_local_node(node_id)
         if data:
             state.local_latest_data[node_id] = data
             mark_local_updated(node_id)
+            refreshed.add(node_id)
             try:
                 from core.logic.sensor_aggregator import aggregator
                 aggregator.record_sample(node_id, data)
             except Exception:
                 pass
+    return refreshed
 
 
 def _read_ups_only(ups_node_id, sensor_ids):
-    """只读提供电流的那些传感器，结果合并进已有读数。
+    """只读提供电流的那些传感器，结果合并进已有读数，返回本轮是否读到有效数据。
 
     合并前先摘掉这些传感器已知会提供的字段：这样读失败时对应字段消失，
     与全量读取的语义一致，界面上不会留下一个看着正常的过期电流值。
@@ -166,6 +172,8 @@ def _read_ups_only(ups_node_id, sensor_ids):
             aggregator.record_sample(ups_node_id, data)
         except Exception:
             pass
+        return True
+    return False
 
 
 def local_sensor_updater():
@@ -192,56 +200,71 @@ def local_sensor_updater():
                          or state.power_save_mode
                          or (now_mono - last_full_mono) >= FULL_INTERVAL_SEC)
 
+            fresh_ups_read = False
             if need_full:
-                _read_all_nodes()
+                refreshed = _read_all_nodes()
                 last_full_mono = time.monotonic()
                 # 每次全量读取后重新探测：坏掉又恢复的传感器能自动归队
                 ups_node_id, ups_sensor_ids = _discover_ups_target()
+                fresh_ups_read = ups_node_id in refreshed
             elif ups_sensor_ids:
-                _read_ups_only(ups_node_id, ups_sensor_ids)
+                fresh_ups_read = _read_ups_only(ups_node_id, ups_sensor_ids)
 
             now_mono = time.monotonic()
-            if ups_node_id in state.local_latest_data and ups_sensor_ids:
+            # 只有本轮真正读到新鲜样本才取 current：全量读取失败时会保留旧快照用于过期判定，
+            # 绝不能拿过期放电读数给省电看门狗续期，否则 I2C 挂死会导致无网口树莓派永久失联。
+            current = None
+            if fresh_ups_read and ups_sensor_ids and ups_node_id in state.local_latest_data:
                 current = state.local_latest_data[ups_node_id].get(UPS_FIELD)
-                if current is not None:
-                    if current < DISCHARGE_CURRENT_MA:
-                        if ups_discharge_start_mono is None:
-                            ups_discharge_start_mono = now_mono
-                    else:
-                        ups_discharge_start_mono = None
 
-                    if not state.power_save_mode:
-                        if (ups_discharge_start_mono is not None
-                                and (now_mono - ups_discharge_start_mono) > DISCHARGE_CONFIRM_SEC):
-                            if not is_wifi_connected():
-                                logger.warning("⚠️ UPS 长期放电 (电流: %smA) 且无网络，进入省电模式", current)
-                                if _can_use_power_saver() and _run_power_saver("enable"):
-                                    state.power_save_mode = True
-                                    power_save_exit_count = 0
-                                    last_pet_mono = time.monotonic()
-                                else:
-                                    # 脚本拒绝（多半是看门狗挂不上）——保持正常模式，
-                                    # 重置计时器以免每轮重试刷屏
-                                    logger.error("省电模式启用失败，维持正常模式运行")
-                                    ups_discharge_start_mono = None
-                    elif state.power_save_mode:
-                        if current > RECOVER_CURRENT_MA or is_wifi_connected():
-                            power_save_exit_count += 1
-                            if power_save_exit_count >= CONFIRM_THRESHOLD:
-                                logger.info("🔌 电源或网络恢复 (电流: %smA)，连续 %d 次确认，退出省电模式",
-                                            current, CONFIRM_THRESHOLD)
-                                if _run_power_saver("disable"):
-                                    state.power_save_mode = False
-                                    power_save_exit_count = 0
-                                    ups_discharge_start_mono = None
-                                # disable 失败则保持 power_save_mode=True，下一轮继续重试；
-                                # 即使一直失败，看门狗也会兜底恢复网络
-                        else:
+            if current is not None:
+                if current < DISCHARGE_CURRENT_MA:
+                    if ups_discharge_start_mono is None:
+                        ups_discharge_start_mono = now_mono
+                else:
+                    ups_discharge_start_mono = None
+            else:
+                ups_discharge_start_mono = None
+
+            if not state.power_save_mode:
+                if (current is not None
+                        and ups_discharge_start_mono is not None
+                        and (now_mono - ups_discharge_start_mono) > DISCHARGE_CONFIRM_SEC):
+                    if not is_wifi_connected():
+                        logger.warning("⚠️ UPS 长期放电 (电流: %smA) 且无网络，进入省电模式", current)
+                        if _can_use_power_saver() and _run_power_saver("enable"):
+                            state.power_save_mode = True
                             power_save_exit_count = 0
-                            # 确认仍需停留在省电模式 —— 唯一给看门狗续期的地方
-                            if (now_mono - last_pet_mono) >= WATCHDOG_PET_INTERVAL_SEC:
-                                if _run_power_saver("pet"):
-                                    last_pet_mono = time.monotonic()
+                            last_pet_mono = time.monotonic()
+                        else:
+                            # 脚本拒绝（多半是看门狗挂不上）——保持正常模式，
+                            # 重置计时器以免每轮重试刷屏
+                            logger.error("省电模式启用失败，维持正常模式运行")
+                            ups_discharge_start_mono = None
+            else:
+                # 退出省电判定不依赖 current 非空：即使电流传感器故障且看门狗已拉起 Wi-Fi，
+                # 也能凭网络恢复正常退出省电模式；但看门狗 pet 仍严格要求新鲜放电读数且无网。
+                wifi_up = is_wifi_connected()
+                if (current is not None and current > RECOVER_CURRENT_MA) or wifi_up:
+                    power_save_exit_count += 1
+                    if power_save_exit_count >= CONFIRM_THRESHOLD:
+                        logger.info("🔌 电源或网络恢复 (电流: %s, WiFi: %s)，连续 %d 次确认，退出省电模式",
+                                    f"{current}mA" if current is not None else "未知", wifi_up, CONFIRM_THRESHOLD)
+                        if _run_power_saver("disable"):
+                            state.power_save_mode = False
+                            power_save_exit_count = 0
+                            ups_discharge_start_mono = None
+                        # disable 失败则保持 power_save_mode=True，下一轮继续重试；
+                        # 即使一直失败，看门狗也会兜底恢复网络
+                elif current is not None:
+                    power_save_exit_count = 0
+                    # 确认仍需停留在省电模式 —— 唯一给看门狗续期的地方
+                    if (now_mono - last_pet_mono) >= WATCHDOG_PET_INTERVAL_SEC:
+                        if _run_power_saver("pet"):
+                            last_pet_mono = time.monotonic()
+                else:
+                    # 电流读不到且仍无网：绝不续期，让看门狗到点恢复网络
+                    power_save_exit_count = 0
         except Exception:
             # I2C 偶发失败很常见；用 debug 避免刷屏，
             # 排查时设 DEWY_LOG_LEVEL=DEBUG 即可看到

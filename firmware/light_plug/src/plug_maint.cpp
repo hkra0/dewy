@@ -141,6 +141,10 @@ static void abort_ota_local(const char* reason) {
     plug_log.logf("OTA aborted: %s", reason);
 }
 
+void plug_maint_abort_ota(const char* reason) {
+    abort_ota_local(reason ? reason : "aborted");
+}
+
 static bool send_signed_doc(const JsonDocument& doc) {
     if (!plug_maint_enabled() || !g_pub || !g_cfg) return false;
     String body;

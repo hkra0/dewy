@@ -320,11 +320,13 @@ class Driver:
             _turn_off()
             if frame is None:
                 return None
-            # 明亮环境下 level=0 会立刻取帧，此时只有实际观察到明显增亮才记为 lit，
-            # 避免灯损坏时把环境光曝光错记成补光曝光。
+            # 明亮环境下 level=0 会立刻取帧：
+            # - 缓存 self._exposure 仍严格要求 observed_lit（看到增亮），避免灯损坏时错记环境光曝光；
+            # - 但上报给每日照片的 last_flash_lit 在强日光下允许 lit and bright_skip 视作光照充足，
+            #   避免正午强光时因为补光增幅 <= 10 lux 误判为“暗图”而反复重拍 3 次。
             bright_skip = (not known) and ambient >= FLASH_BRIGHT_LUX
             observed_lit = lit and (not bright_skip or frame.meta["Lux"] > ambient + 10)
-            self.last_flash_lit = observed_lit
+            self.last_flash_lit = bool(observed_lit or (lit and bright_skip))
             if observed_lit:
                 meta = frame.meta
                 self._exposure = Exposure(

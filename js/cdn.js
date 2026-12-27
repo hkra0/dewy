@@ -11,7 +11,11 @@ function loadScript(url) {
             const script = document.createElement('script');
             script.src = url;
             script.onload = () => resolve(true);
-            script.onerror = () => resolve(false);
+            script.onerror = () => {
+                loaded.delete(url);
+                script.remove();
+                resolve(false);
+            };
             document.head.appendChild(script);
         }));
     }
@@ -27,6 +31,7 @@ export async function ensureLib(isReady, urls) {
     for (const url of urls) {
         const ok = await loadScript(url);
         if (ok && isReady()) return true;
+        loaded.delete(url);
         console.warn(`failed to load library from ${url}`);
     }
     return isReady();

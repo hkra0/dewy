@@ -61,9 +61,10 @@ void temperature_alarm_save() {
 }
 void temperature_alarm_update(const aqua::Sample& sample) {
     auto n=local_time_now();
-    // Only fresh samples count toward confirmation; invalid samples checked at 5 s cadence.
+    // Only fresh samples count toward confirmation; stale/invalid check uses SENSOR_INTERVAL_MS + 1s
+    // so 5s DS18B20 conversion jitter never injects a stale sample that resets Probe recovery progress.
     static uint32_t checked=0;
-    if(sample.fresh || uint32_t(n.ms-checked)>=5000) {
+    if(sample.fresh || uint32_t(n.ms-checked)>=(SENSOR_INTERVAL_MS+1000UL)) {
         checked=n.ms; temperature_alarms.sample(rtConfig,n,sample);
     }
     temperature_alarms.tick(n);

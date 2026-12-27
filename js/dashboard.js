@@ -397,6 +397,7 @@ export async function fetchSensorData() {
         statusEl.innerText = nodeData?.stale ? t('feeding_stale') : t('last_synced', { time: time.toLocaleTimeString().toLowerCase() });
         statusEl.style.color = '';
     } catch (e) {
+        if (reqGen !== sensorReqGen) return;
         // fetch 抛异常 = 网络层就没通，与 404 无关，可以放心提示
         console.error(e);
         showConnectionLost();

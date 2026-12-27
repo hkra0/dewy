@@ -8,7 +8,6 @@
 #include <DallasTemperature.h>
 #include <algorithm>
 
-static Adafruit_AHTX0 aht;
 static Adafruit_BMP280 bmp;
 static OneWire oneWire(DS18B20_PIN);
 static DallasTemperature ds18b20(&oneWire);
@@ -47,10 +46,50 @@ static int bmp_valid = 0;
 static SensorReadings staging = {};
 static SensorReadings latest = {};
 
+static bool aht_read_status(uint8_t& status) {
+    if (Wire.requestFrom(uint8_t(AHTX0_I2CADDR_DEFAULT), uint8_t(1)) != 1) return false;
+    status = static_cast<uint8_t>(Wire.read());
+    return true;
+}
+
+// 有界 AHT20 初始化：Adafruit_AHTX0::begin() 内部有两处无超时 while(BUSY) 死循环，
+// I2C 读错返回 0xFF 时会永久挂死 setup() 或在 30s 重探时触发看门狗复位。
+static bool aht_init_bounded() {
+    Wire.beginTransmission(uint8_t(AHTX0_I2CADDR_DEFAULT));
+    Wire.write(uint8_t(AHTX0_CMD_SOFTRESET));
+    if (Wire.endTransmission() != 0) return false;
+    delay(20);
+
+    uint8_t status = 0xFF;
+    uint32_t start = millis();
+    while (uint32_t(millis() - start) < 40) {
+        if (!aht_read_status(status)) return false;
+        if (!(status & AHTX0_STATUS_BUSY)) break;
+        delay(5);
+    }
+    if (status & AHTX0_STATUS_BUSY) return false;
+
+    if (!(status & AHTX0_STATUS_CALIBRATED)) {
+        Wire.beginTransmission(uint8_t(AHTX0_I2CADDR_DEFAULT));
+        Wire.write(uint8_t(AHTX0_CMD_CALIBRATE));
+        Wire.write(uint8_t(0x08));
+        Wire.write(uint8_t(0x00));
+        if (Wire.endTransmission() != 0) return false;
+        start = millis();
+        while (uint32_t(millis() - start) < 40) {
+            delay(5);
+            if (!aht_read_status(status)) return false;
+            if (!(status & AHTX0_STATUS_BUSY)) break;
+        }
+    }
+    return !(status & AHTX0_STATUS_BUSY) && (status & AHTX0_STATUS_CALIBRATED);
+}
+
 static bool scan_i2c_bus(int sda, int scl) {
     Wire.end();
     Wire.begin(sda, scl);
     Wire.setClock(100000); // 100kHz 标准速率
+    Wire.setTimeOut(50);   // 防止 SDA/SCL 卡死导致 I2C 永久阻塞
     delay(50);
 
     RemoteSerial.printf("🔍 扫描 I2C (SDA=%d, SCL=%d): ", sda, scl);
@@ -85,11 +124,12 @@ void sensors_init() {
             Wire.end();
             Wire.begin(SDA_PIN, SCL_PIN);
             Wire.setClock(100000);
+            Wire.setTimeOut(50);
         }
     }
 
-    // 1. 初始化 AHT20
-    if (aht.begin()) {
+    // 1. 初始化 AHT20（有界超时，避免总线异常时死等）
+    if (aht_init_bounded()) {
         aht_online = true;
         RemoteSerial.println("✅ AHT20 初始化成功!");
     } else {
@@ -206,7 +246,7 @@ void sensors_tick() {
         staging = {};
         if (!aht_online && uint32_t(now - last_aht_probe_ms) >= I2C_REPROBE_INTERVAL_MS) {
             last_aht_probe_ms = now;
-            aht_online = aht.begin();
+            aht_online = aht_init_bounded();
         }
         if (!bmp_online && uint32_t(now - last_bmp_probe_ms) >= I2C_REPROBE_INTERVAL_MS) {
             last_bmp_probe_ms = now;

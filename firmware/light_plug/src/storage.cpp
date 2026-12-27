@@ -9,7 +9,7 @@
 #define WIFI_PASSWORD ""
 #endif
 #ifndef MQTT_HOST
-#define MQTT_HOST "192.168.1.200"
+#define MQTT_HOST ""
 #endif
 #ifndef MQTT_PORT
 #define MQTT_PORT 1883

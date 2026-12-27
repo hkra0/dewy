@@ -1,6 +1,7 @@
 #include "ap_portal.h"
 #include "network.h"
 #include "plug_log.h"
+#include "plug_maint.h"
 #include "plug_policy.h"
 #include <DNSServer.h>
 #include <ESP8266WebServer.h>
@@ -269,6 +270,8 @@ static void handle_ota_done() {
 
 void ap_portal_start(RuntimeConfig& cfg) {
     if (g_active) return;
+    // 终止在途 MQTT OTA 会话并释放 Updater 缓冲，防止 AP 网页 OTA 被锁死或泄漏 4KB 内存。
+    plug_maint_abort_ota("ap_portal");
     g_cfg = &cfg;
     g_active = true;
     g_pending_reboot = false;

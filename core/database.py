@@ -66,17 +66,20 @@ def get_conn():
             return
 
         conn = sqlite3.connect(state.DB_FILE, timeout=5.0)
-        conn.execute("PRAGMA cache_size = -512")
-        conn.execute("PRAGMA mmap_size = 0")
-        conn.execute("PRAGMA synchronous = NORMAL")
-        conn.execute("PRAGMA busy_timeout = 5000")
         prev_conn, prev_depth, prev_file = _active_conn, _active_depth, _active_db_file
-        _active_conn, _active_depth, _active_db_file = conn, 1, state.DB_FILE
         try:
+            conn.execute("PRAGMA cache_size = -512")
+            conn.execute("PRAGMA mmap_size = 0")
+            conn.execute("PRAGMA synchronous = NORMAL")
+            conn.execute("PRAGMA busy_timeout = 5000")
+            _active_conn, _active_depth, _active_db_file = conn, 1, state.DB_FILE
             yield conn
             conn.commit()
         except Exception:
-            conn.rollback()
+            try:
+                conn.rollback()
+            except Exception:
+                pass
             raise
         finally:
             _active_conn, _active_depth, _active_db_file = prev_conn, prev_depth, prev_file
@@ -573,6 +576,7 @@ def query_dry_downs(node_id, limit=40, days=120, skip_hours=4):
         waterings = conn.execute('''
             SELECT CAST(julianday(timestamp) * 24 AS INTEGER), soil_before FROM watering_log
             WHERE node_id=? AND timestamp >= datetime('now', ?)
+              AND COALESCE(duration, 0) > 0 AND COALESCE(pulse_count, 1) > 0
             ORDER BY timestamp DESC LIMIT ?
         ''', (node_id, f"-{int(days)} days", int(limit) + 1)).fetchall()[::-1]
         if not waterings:

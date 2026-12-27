@@ -53,7 +53,12 @@ def pick(env_name, key, default=""):
 
 wifi_ssid = pick("DEWY_WIFI_SSID", "wifi_ssid", "")
 wifi_password = pick("DEWY_WIFI_PASSWORD", "wifi_password", "")
-mqtt_host = pick("DEWY_MQTT_HOST", "mqtt_host", "192.168.1.200")
+mqtt_host = pick("DEWY_MQTT_HOST", "mqtt_host", "")
+if wifi_ssid and not mqtt_host:
+    raise ValueError(
+        "mqtt_host is required when wifi_ssid is configured "
+        "(set DEWY_MQTT_HOST or mqtt_host in hardware_config.toml)"
+    )
 mqtt_port_raw = pick("DEWY_MQTT_PORT", "mqtt_port", "1883")
 try:
     mqtt_port = int(mqtt_port_raw)

@@ -23,7 +23,7 @@ import {
 } from './js/navigation.js';
 import { triggerWatering, toggleLight, toggleSoilView, toggleFeeding, initFeedingCardControls } from './js/dashboard.js';
 import { fetchHDImage, closeHD, initModalDismiss } from './js/camera.js';
-import { initKeyboardActivation } from './js/ui.js';
+import { initKeyboardActivation, showToast } from './js/ui.js';
 import {
     toggleTimelinePlay,
     seekTimeline,
@@ -46,13 +46,17 @@ let _settingsPromise = null;
 function loadSettings() {
     if (_settingsMod) return Promise.resolve(_settingsMod);
     if (!_settingsPromise) {
-        _settingsPromise = import('./js/settings.js').then(m => { _settingsMod = m; return m; });
+        _settingsPromise = import('./js/settings.js')
+            .then(m => { _settingsMod = m; return m; })
+            .catch(err => { _settingsPromise = null; throw err; });
     }
     return _settingsPromise;
 }
 function callSettings(fnName, ...args) {
     if (_settingsMod) return _settingsMod[fnName](...args);
-    return loadSettings().then(m => m[fnName](...args));
+    return loadSettings()
+        .then(m => m[fnName](...args))
+        .catch(err => { console.error(err); showToast(t('load_failed'), 'error'); });
 }
 
 let _maintMod = null;
@@ -60,9 +64,13 @@ let _maintPromise = null;
 function callMaint(fnName, ...args) {
     if (_maintMod) return _maintMod[fnName](...args);
     if (!_maintPromise) {
-        _maintPromise = import('./js/maintenance.js').then(m => { _maintMod = m; return m; });
+        _maintPromise = import('./js/maintenance.js')
+            .then(m => { _maintMod = m; return m; })
+            .catch(err => { _maintPromise = null; throw err; });
     }
-    return _maintPromise.then(m => m[fnName](...args));
+    return _maintPromise
+        .then(m => m[fnName](...args))
+        .catch(err => { console.error(err); showToast(t('load_failed'), 'error'); });
 }
 
 let _plugMod = null;
@@ -70,9 +78,13 @@ let _plugPromise = null;
 function callPlug(fnName, ...args) {
     if (_plugMod) return _plugMod[fnName](...args);
     if (!_plugPromise) {
-        _plugPromise = import('./js/plug_debug.js').then(m => { _plugMod = m; return m; });
+        _plugPromise = import('./js/plug_debug.js')
+            .then(m => { _plugMod = m; return m; })
+            .catch(err => { _plugPromise = null; throw err; });
     }
-    return _plugPromise.then(m => m[fnName](...args));
+    return _plugPromise
+        .then(m => m[fnName](...args))
+        .catch(err => { console.error(err); showToast(t('load_failed'), 'error'); });
 }
 
 // —— 供 index.html 的内联事件处理器调用 ——

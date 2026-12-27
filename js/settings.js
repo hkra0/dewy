@@ -10,6 +10,7 @@ let wateringSafety = {};
 let configLoadFailed = false;
 
 let configPollGeneration = 0;
+let configFetchGen = 0;
 
 /** 离开设置页或切换设备时取消尚未触发的远端配置回报轮询。 */
 export function stopConfigPolling() {
@@ -24,11 +25,12 @@ function renderNodeConfigStatus(statuses = {}) {
 }
 async function pollNodeConfigStatus(generation, attempts = 0) {
     if (generation !== configPollGeneration || !getWaterKey()) return;
+    if (state.currentTab && state.currentTab !== 'settings') return;
     try {
         const res = await apiWater('/api/config');
         if (!res.ok) return;
         const data = await res.json();
-        if (generation !== configPollGeneration) return;
+        if (generation !== configPollGeneration || (state.currentTab && state.currentTab !== 'settings')) return;
         renderNodeConfigStatus(data.node_config_status);
         const status = data.node_config_status?.[state.currentDevice]?.status;
         if (status === 'pending' && attempts < 19) {
@@ -445,12 +447,15 @@ function showSettingsLoading(loading) {
 }
 
 export async function fetchConfig() {
+    const gen = ++configFetchGen;
+    const reqDev = state.currentDevice;
     configLoadFailed = true;
     const saveBtn = document.getElementById('save-cfg-btn');
     if (saveBtn) saveBtn.disabled = true;
     showSettingsLoading(true);
     try {
         const res = await apiWater('/api/config');
+        if (gen !== configFetchGen || state.currentDevice !== reqDev) return;
 
         // 设置页只对持有浇水密钥的人可见，所以这里的失败不是访客路径——
         // 多半是密钥失效或树莓派掉线，必须让用户看见。
@@ -458,6 +463,7 @@ export async function fetchConfig() {
         if (!res.ok) { showToast(t('fail_load_cfg'), 'error'); return; }
 
         const data = await res.json();
+        if (gen !== configFetchGen || state.currentDevice !== reqDev) return;
         if (data.error) { showToast(t('fail_load_cfg'), 'error'); return; }
 
         loadedConfig = data;
@@ -489,8 +495,8 @@ export async function fetchConfig() {
         document.getElementById('cfg-light-off').value = light.off_time || '21:30';
         document.getElementById('cfg-light-on-offset').value = light.sun_on_offset ?? 0;
         document.getElementById('cfg-light-off-offset').value = light.sun_off_offset ?? 0;
-        document.getElementById('cfg-light-lat').value = light.lat || "";
-        document.getElementById('cfg-light-lng').value = light.lng || "";
+        document.getElementById('cfg-light-lat').value = light.lat ?? "";
+        document.getElementById('cfg-light-lng').value = light.lng ?? "";
         const effective = (data.effective_light_times || {})[state.currentDevice];
         document.getElementById('cfg-light-effective-times').innerText =
             effective ? t('currently_scheduled', { on: effective.on, off: effective.off }) : '';
@@ -538,12 +544,13 @@ export async function fetchConfig() {
         toggleSettingsGroup('cfg-photo-enabled', 'cfg-photo-daily-group');
         toggleSettingsGroup('cfg-calib-enabled', 'cfg-calib-group');
     } catch (e) {
+        if (gen !== configFetchGen || state.currentDevice !== reqDev) return;
         console.error(e);
         showToast(t('fail_load_cfg'), 'error');
     } finally {
         // 无论成功、失败还是抛异常都要收起占位卡——错误已经用 toast 说明了，
-        // 不该让用户永远停在转圈上。
-        showSettingsLoading(false);
+        // 不该让用户永远停在转圈上。仅最新一轮请求有权切换加载态。
+        if (gen === configFetchGen) showSettingsLoading(false);
     }
 }
 
@@ -867,7 +874,9 @@ export async function saveConfig() {
             loadedConfig = { ...loadedConfig, ...cfg };
             if (result.node_config_status) loadedConfig.node_config_status = result.node_config_status;
             renderNodeConfigStatus(result.node_config_status);
-            setTimeout(() => pollNodeConfigStatus(++configPollGeneration), 1500);
+            // 先占代再排定时器，保证 stopConfigPolling() 能在 1.5s 窗口内真正取消它
+            const pollGen = ++configPollGeneration;
+            setTimeout(() => pollNodeConfigStatus(pollGen), 1500);
             showToast(t('cfg_saved'), 'success');
 
             setTimeout(() => {

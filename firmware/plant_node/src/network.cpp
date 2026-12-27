@@ -15,15 +15,11 @@
 #endif
 
 #ifndef MQTT_HOST
-#define MQTT_HOST "robin"
+#define MQTT_HOST ""
 #endif
 
 #ifndef MQTT_PORT
 #define MQTT_PORT 1883
-#endif
-
-#ifndef DEWY_TZ
-#define DEWY_TZ "CST-8"
 #endif
 
 #ifndef DEWY_NTP_SERVER_1
@@ -47,14 +43,102 @@
 #endif
 
 #include "temperature_alarm.h"
+#include <errno.h>
+#include <esp_netif.h>
 #include <esp_task_wdt.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 #include <freertos/task.h>
+#include <lwip/apps/sntp.h>
+#include <lwip/dns.h>
+#include <sys/select.h>
+#include <sys/socket.h>
 class BudgetWiFiClient : public WiFiClient {
 public:
     int connect(IPAddress ip,uint16_t port) override { return WiFiClient::connect(ip,port,250); }
+    // 默认 WiFiClient::write() 最多阻塞 10s（10x1s select），超过默认 5s 任务看门狗。
+    // 这里把单次发送总预算钳在 1s 内并按 200ms 步进，保证弱网/半开连接绝不触发看门狗复位。
+    size_t write(const uint8_t* buf,size_t size) override {
+        const int sfd=fd();
+        if(!_connected || sfd<0 || !buf || size==0) return 0;
+        size_t sent=0;
+        const uint32_t deadline=millis()+1000UL;
+        while(sent<size) {
+            int32_t rem=int32_t(deadline-millis());
+            if(rem<=0) break;
+            fd_set wset;
+            FD_ZERO(&wset);
+            FD_SET(sfd,&wset);
+            struct timeval tv;
+            tv.tv_sec=0;
+            tv.tv_usec=(rem>200 ? 200 : rem)*1000;
+            int rc=select(sfd+1,nullptr,&wset,nullptr,&tv);
+            if(rc<0) { stop(); break; }
+            if(rc==0) continue;
+            ssize_t n=send(sfd,buf+sent,size-sent,MSG_DONTWAIT);
+            if(n>0) {
+                sent+=size_t(n);
+            } else if(n<0 && errno!=EAGAIN && errno!=EWOULDBLOCK) {
+                stop();
+                break;
+            }
+        }
+        return sent;
+    }
+    using WiFiClient::write;
 };
+struct BoundedDnsState {
+    volatile uint32_t addr=0;
+    volatile bool done=true;
+    volatile bool in_flight=false;
+};
+static BoundedDnsState g_dns{};
+static void bounded_dns_cb(const char*,const ip_addr_t* ipaddr,void* arg) {
+    auto* st=static_cast<BoundedDnsState*>(arg);
+    st->addr=(ipaddr && IP_IS_V4(ipaddr)) ? ip_2_ip4(ipaddr)->addr : 0u;
+    st->done=true;
+    st->in_flight=false;
+}
+// 有界 DNS 解析：WiFi.hostByName 最长阻塞 15s 会触发 5s TWDT 复位；
+// 这里使用静态状态 + 20ms 轮询并在等待期间喂狗，超时上限 1500ms。
+static bool resolve_host_bounded(const char* host,IPAddress& out,uint32_t timeout_ms) {
+    if(!host || !host[0]) return false;
+    if(out.fromString(host)) return out!=IPAddress(0,0,0,0);
+    if(g_dns.in_flight) {
+        uint32_t start=millis();
+        while(g_dns.in_flight && uint32_t(millis()-start)<timeout_ms) {
+            esp_task_wdt_reset();
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+        if(g_dns.in_flight) return false;
+        out=IPAddress(g_dns.addr);
+        return out!=IPAddress(0,0,0,0);
+    }
+    ip_addr_t addr{};
+    g_dns.addr=0;
+    g_dns.done=false;
+    g_dns.in_flight=true;
+    err_t err=dns_gethostbyname_addrtype(host,&addr,&bounded_dns_cb,&g_dns,LWIP_DNS_ADDRTYPE_IPV4);
+    if(err==ERR_OK) {
+        g_dns.in_flight=false;
+        g_dns.done=true;
+        out=IP_IS_V4(&addr) ? IPAddress(ip_2_ip4(&addr)->addr) : IPAddress(0,0,0,0);
+        return out!=IPAddress(0,0,0,0);
+    }
+    if(err!=ERR_INPROGRESS) {
+        g_dns.in_flight=false;
+        g_dns.done=true;
+        return false;
+    }
+    uint32_t start=millis();
+    while(!g_dns.done && uint32_t(millis()-start)<timeout_ms) {
+        esp_task_wdt_reset();
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    if(!g_dns.done) return false;
+    out=IPAddress(g_dns.addr);
+    return out!=IPAddress(0,0,0,0);
+}
 static BudgetWiFiClient espClient;
 static PubSubClient client(espClient);
 struct Message { char text[2048]; };
@@ -128,7 +212,14 @@ static void network_task(void*) {
                 MDNS.end();
                 MDNS.begin(MQTT_CLIENT_ID);
                 if(!ntpConfigured) {
-                    configTzTime(DEWY_TZ,DEWY_NTP_SERVER_1,DEWY_NTP_SERVER_2);
+                    // 仅配置 SNTP，不调用 configTzTime()（后者会在后台核并发改写 TZ 环境变量）；
+                    // TZ 已在 setup() 单线程阶段设置完成。
+                    esp_netif_init();
+                    if(sntp_enabled()) sntp_stop();
+                    sntp_setoperatingmode(SNTP_OPMODE_POLL);
+                    sntp_setservername(0,const_cast<char*>(DEWY_NTP_SERVER_1));
+                    sntp_setservername(1,const_cast<char*>(DEWY_NTP_SERVER_2));
+                    sntp_init();
                     ntpConfigured=true;
                 }
                 wasWifi=true;
@@ -149,21 +240,27 @@ static void network_task(void*) {
                     continue;
                 }
             }
-            if(!client.connected() && uint32_t(now-retry)>=backoff) {
+            if(!client.connected() && MQTT_HOST[0]!='\0' && uint32_t(now-retry)>=backoff) {
                 retry=now; IPAddress ip;
                 bool found=ip.fromString(MQTT_HOST);
                 if(!found) { ip=MDNS.queryHost(MQTT_HOST,250); found=ip!=IPAddress(0,0,0,0); }
-                if(!found) { found=WiFi.hostByName(MQTT_HOST,ip)==1 && ip!=IPAddress(0,0,0,0); }
+                if(!found) { found=resolve_host_bounded(MQTT_HOST,ip,1500); }
                 if(found) {
                     client.setServer(ip,MQTT_PORT);
                     if(client.connect(MQTT_CLIENT_ID)) {
-                        client.subscribe(MQTT_CONFIG_TOPIC "/set");
-                        client.subscribe(MQTT_CONFIG_TOPIC "/feeding/set");
-                        client.subscribe(MQTT_CONFIG_TOPIC "/maintenance/set",1);
-                        maintenance_connected();
-                        Message request{}; xQueueOverwrite(configIn,&request);
-                        dataPending=latest.text[0]; configPending=cfg.text[0]; backoff=1000;
-                        mqttDownTracked=false;
+                        bool sub_ok=client.subscribe(MQTT_CONFIG_TOPIC "/set")
+                            && client.subscribe(MQTT_CONFIG_TOPIC "/feeding/set")
+                            && client.subscribe(MQTT_CONFIG_TOPIC "/maintenance/set",1);
+                        if(sub_ok) {
+                            maintenance_connected();
+                            Message request{}; xQueueOverwrite(configIn,&request);
+                            dataPending=latest.text[0]; configPending=cfg.text[0]; backoff=1000;
+                            mqttDownTracked=false;
+                        } else {
+                            espClient.stop();
+                            backoff=std::min(backoff*2,30000u);
+                            RemoteSerial.println("MQTT subscribe failed; resetting session");
+                        }
                     } else backoff=std::min(backoff*2,30000u);
                 } else backoff=std::min(backoff*2,30000u);
             }

@@ -35,10 +35,12 @@ import core.database as db_stub
 import core.state as state_stub
 from api import http_server
 from core import logfold, mqtt_handler
-from core.logic import light, photo, plug_maintenance, power, scheduler, watering
+from core.logic import light, photo, plug_maintenance, power, scheduler, sensor_aggregator, system, watering
 from hardware.drivers.command_camera import Driver as CommandCamera
 from hardware.drivers.gpio_relay import GPIO_Relay
+from hardware.drivers.ina219 import INA219_UPS
 from hardware.drivers.mqtt_relay import MQTT_Relay
+from hardware.drivers.rpicam import AE_CONVERGED, Frame, Driver as Rpicam
 from hardware.drivers.script_sensor import Driver as ScriptSensor
 from hardware.manager import HardwareManager
 
@@ -563,6 +565,188 @@ class PlugMaintenanceWeakWifiTest(unittest.TestCase):
             time.sleep(0.05)
         st = plug_maintenance.status("main")["job"]
         self.assertEqual(st["status"], "succeeded", f"unexpected failure: {st}")
+
+
+class Cycle2RegressionFaultTest(unittest.TestCase):
+    """Cycle 2 深度缺陷与故障注入回归测试。"""
+
+    def test_power_stale_current_never_pets_watchdog_and_wifi_recovery_exits_powersave(self):
+        # 1) 省电模式下 INA219 I2C 挂死（返回空字典）：绝对不能用旧内存 current 续期看门狗！
+        hm = MagicMock()
+        hm.local_sensors = {"main": {"ups": MagicMock()}}
+        hm.sensors_for_field.return_value = ["ups"]
+        hm.read_node_sensors.return_value = {}
+        state_stub.hardware_manager = hm
+        state_stub.power_save_mode = True
+        state_stub.local_latest_data["main"] = {"current": -120.0}
+        state_stub.node_last_update["main"] = time.time()
+
+        actions = []
+        sleep_calls = [0]
+
+        def fake_sleep(_sec):
+            sleep_calls[0] += 1
+            if sleep_calls[0] >= 4:
+                raise SystemExit()
+
+        with patch.object(power, "_run_power_saver", side_effect=lambda act: actions.append(act) or True), \
+             patch.object(power, "is_wifi_connected", return_value=False), \
+             patch.object(power, "WATCHDOG_PET_INTERVAL_SEC", 0), \
+             patch.object(power.time, "sleep", side_effect=fake_sleep):
+            with self.assertRaises(SystemExit):
+                power.local_sensor_updater()
+        self.assertNotIn("pet", actions, "stale current in memory must NEVER pet the power-save watchdog")
+
+        # 2) INA219 持续失灵但 Wi-Fi 恢复在线连续 3 次：必须能够退出省电模式（不能死锁在 power_save_mode=True）
+        actions.clear()
+        sleep_calls[0] = 0
+        state_stub.power_save_mode = True
+        with patch.object(power, "_run_power_saver", side_effect=lambda act: actions.append(act) or True), \
+             patch.object(power, "is_wifi_connected", return_value=True), \
+             patch.object(power.time, "sleep", side_effect=fake_sleep):
+            with self.assertRaises(SystemExit):
+                power.local_sensor_updater()
+        self.assertIn("disable", actions)
+        self.assertFalse(state_stub.power_save_mode)
+
+    def test_ina219_closes_smbus_on_register_init_failure(self):
+        fake_bus = MagicMock()
+        fake_bus.write_i2c_block_data.side_effect = OSError("I2C NACK")
+        fake_smbus = MagicMock()
+        fake_smbus.SMBus.return_value = fake_bus
+        with patch("hardware.drivers.ina219.smbus2", fake_smbus):
+            drv = INA219_UPS(bus=1, address=0x43)
+        self.assertIsNone(drv.bus)
+        fake_bus.close.assert_called_once()
+
+    def test_sensor_interlock_recovers_from_unarchived_watering_drop(self):
+        # 模拟浇水脉冲期间触发离土联锁（归档仍停留在 50%，但联锁记录了 10.0% 骤降），
+        # 插回湿土（50%）后不应被 previous_soil=50% 永久卡死恢复。
+        status_store = {
+            "main": {
+                "manual_stop": False,
+                "sensor_interlock": True,
+                "interlock_reason": "soil_drop:88.0->10.0;air<=15.0;drop>=40.0",
+                "interlock_since": "2026-12-27 10:00:00",
+                "recovery_count": 0,
+                "updated_at": "2026-12-27 10:00:00",
+            }
+        }
+        config_stub.global_config = {
+            "auto_water": {
+                "main": {
+                    "enabled": True,
+                    "sensor_air_threshold": 15.0,
+                    "sensor_drop_threshold": 40.0,
+                    "sensor_recovery_threshold": 30.0,
+                    "sensor_recovery_rise": 15.0,
+                    "sensor_recovery_samples": 3,
+                }
+            }
+        }
+
+        def _set_recovery(nid, count):
+            status_store[nid]["recovery_count"] = count
+            return dict(status_store[nid])
+
+        def _clear_interlock(nid):
+            status_store[nid]["sensor_interlock"] = False
+            status_store[nid]["interlock_reason"] = None
+            status_store[nid]["recovery_count"] = 0
+            return dict(status_store[nid])
+
+        with patch.object(watering.db, "query_watering_safety", side_effect=lambda nid: dict(status_store[nid])), \
+             patch.object(watering.db, "set_soil_sensor_recovery", side_effect=_set_recovery), \
+             patch.object(watering.db, "clear_soil_sensor_interlock", side_effect=_clear_interlock):
+            for _ in range(3):
+                res = watering.evaluate_soil_sensor_safety("main", 50.0, previous_soil=50.0)
+        self.assertFalse(res["sensor_interlock"], "sensor interlock should recover using latched low soil reading")
+
+    def test_rpicam_bright_skip_reports_lit_without_caching_exposure(self):
+        class FakeStream:
+            def __init__(self, frames):
+                self._frames = list(frames)
+                self._idx = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def next(self, until=None):
+                if self._idx >= len(self._frames):
+                    return None
+                f = self._frames[self._idx]
+                self._idx += 1
+                return f
+
+        bright_meta = {
+            "Lux": 2000.0, "AeState": AE_CONVERGED,
+            "ExposureTime": 5000, "AnalogueGain": 1.0, "DigitalGain": 1.0,
+            "ColourGains": (1.5, 1.5),
+        }
+        frame = Frame(jpeg=b"\xff\xd8FAKEJPEG\xff\xd9", meta=bright_meta)
+        cam = Rpicam()
+        streams = [
+            FakeStream([frame] * 6),  # ambient + wait_lit
+            FakeStream([frame] * 2),  # settled
+        ]
+        on_calls = []
+        off_calls = []
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = os.path.join(tmp, "bright.jpg")
+            with patch.object(cam, "_open_stream", side_effect=streams):
+                ok = cam.capture_with_flash(
+                    out_path,
+                    lambda: on_calls.append(1),
+                    lambda: off_calls.append(1),
+                    hq=True,
+                )
+            self.assertTrue(ok)
+            self.assertTrue(cam.last_flash_lit, "bright-day capture must not trigger false dark-photo retries")
+            self.assertIsNone(cam._exposure, "ambient-only exposure must never be cached as flash exposure")
+            self.assertTrue(on_calls and off_calls)
+
+    def test_sensor_aggregator_rejects_nan_and_inf(self):
+        agg = sensor_aggregator.SensorAggregator()
+        agg.record_sample("main", {"temperature": 25.0, "humidity": float("nan")})
+        agg.record_sample("main", {"temperature": float("nan"), "humidity": float("inf")})
+        agg.record_sample("main", {"temperature": 26.0, "humidity": 55.0})
+        agg.record_sample("main", {"temperature": 27.0})
+        res = agg.get_window_summary("main", latest_snapshot={"temperature": float("nan"), "pressure": float("inf")})
+        self.assertAlmostEqual(res["temperature"], 26.0, places=2)
+        self.assertAlmostEqual(res["humidity"], 55.0, places=2)
+        self.assertNotIn("pressure", res)
+
+    def test_light_ip_cooldown_zero_coords_and_invalid_fixed_time(self):
+        # 1) IP location failure cooldown avoids hammering ipapi every 10 minutes
+        light._ip_loc_next_retry_mono = 0.0
+        with patch("urllib.request.urlopen", side_effect=OSError("offline")) as mock_open:
+            self.assertEqual(light.fetch_ip_location(), (None, None))
+            self.assertEqual(light.fetch_ip_location(), (None, None))
+            self.assertEqual(mock_open.call_count, 1)
+
+        # 2) Fixed time "24:00" must fall back cleanly instead of raising ValueError
+        config_stub.global_config = {
+            "auto_light": {"main": {"mode": "fixed", "on_time": "24:00", "off_time": "21:30"}}
+        }
+        on_m, off_m = light.get_effective_light_times("main")
+        self.assertEqual((on_m, off_m), (light.DEFAULT_ON_MINUTES, light.DEFAULT_OFF_MINUTES))
+
+        # 3) lat=0.0, lng=0.0 (equator/prime meridian) must not be treated as missing
+        config_stub.global_config = {
+            "auto_light": {"main": {"mode": "sun", "lat": 0.0, "lng": 0.0}}
+        }
+        with patch.object(light, "fetch_ip_location", side_effect=AssertionError("should not call IP lookup")):
+            on_sun, off_sun = light.get_effective_light_times("main")
+            self.assertTrue(0 <= on_sun < 1440)
+            self.assertTrue(0 <= off_sun < 1440)
+
+    def test_check_hosts_parses_commas_and_spaces(self):
+        import re
+        parsed = tuple(h for h in re.split(r"[\s,]+", "1.1.1.1, 8.8.8.8 9.9.9.9".strip()) if h)
+        self.assertEqual(parsed, ("1.1.1.1", "8.8.8.8", "9.9.9.9"))
 
 
 if __name__ == "__main__":

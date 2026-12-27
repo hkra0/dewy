@@ -257,6 +257,7 @@ public:
     }
     void tick(const Config& c,const Time& n,const Sample& s) {
         if(!n.date) return;
+        const int prevMealsFed=(state.action_date==state.evaluated) ? state.meals_fed : 0;
         if(hasBefore && state.action_date && n.date>state.action_date) { hasBefore=false; dirty=true; }
         if(state.action_date && n.date>state.action_date && (state.meals_fed || state.meals_skipped)) {
             state.meals_fed=0; state.meals_skipped=0; dirty=true;
@@ -265,8 +266,7 @@ public:
         if(m>1) {
             if(state.due && n.date>state.evaluated) {
                 if(c.end_hour==24 && state.evaluated) {
-                    int prevFed=(state.action_date==state.evaluated) ? state.meals_fed : 0;
-                    state.action=(prevFed>0) ? Action::Fed : Action::Skipped;
+                    state.action=(prevMealsFed>0) ? Action::Fed : Action::Skipped;
                     state.action_date=state.evaluated;
                     state.next_date=add_days(state.evaluated,1);
                     state.meals_fed=0; state.meals_skipped=0;

@@ -144,7 +144,8 @@ def encode_selected_frames(
         )
 
     output_filename = os.path.basename(output_path)
-    tmp_output_path = os.path.join(cache_dir, f"tmp_{os.getpid()}_{output_filename}")
+    # 以 "." 开头命名临时工作文件，避免每日拍照触发 invalidate_export_cache() 误删进行中的导出临时文件
+    tmp_output_path = os.path.join(cache_dir, f".tmp_{os.getpid()}_{output_filename}")
 
     try:
         if export_format == "mp4":
@@ -172,33 +173,46 @@ def encode_selected_frames(
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
             )
-
-            target_size = None
-            for idx, (date_str, photo_path) in enumerate(selected):
-                frame_img = _process_frame(photo_path, date_str, target_max_dim, watermark, target_size=target_size)
-                if frame_img is None:
-                    continue
-                try:
-                    if target_size is None:
-                        target_size = frame_img.size
-                    buf = io.BytesIO()
-                    frame_img.save(buf, format="JPEG", quality=90)
-                finally:
-                    frame_img.close()
-                try:
-                    proc.stdin.write(buf.getvalue())
-                except (BrokenPipeError, OSError):
-                    break
-                if progress_callback:
-                    progress_callback(idx + 1, total_frames)
-
             try:
-                proc.stdin.close()
-            except Exception:
-                pass
-            # 必须将 proc.stdin 设为 None，否则 communicate() 内部会再次尝试 flush 已关闭的 stdin
-            proc.stdin = None
-            _, stderr = proc.communicate(timeout=180)
+                target_size = None
+                for idx, (date_str, photo_path) in enumerate(selected):
+                    frame_img = _process_frame(photo_path, date_str, target_max_dim, watermark, target_size=target_size)
+                    if frame_img is None:
+                        continue
+                    try:
+                        if target_size is None:
+                            target_size = frame_img.size
+                        buf = io.BytesIO()
+                        frame_img.save(buf, format="JPEG", quality=90)
+                    finally:
+                        frame_img.close()
+                    try:
+                        proc.stdin.write(buf.getvalue())
+                    except (BrokenPipeError, OSError):
+                        break
+                    if progress_callback:
+                        progress_callback(idx + 1, total_frames)
+
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
+                # 必须将 proc.stdin 设为 None，否则 communicate() 内部会再次尝试 flush 已关闭的 stdin
+                proc.stdin = None
+                _, stderr = proc.communicate(timeout=180)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
+                for stream in (proc.stdin, proc.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
 
             if proc.returncode != 0:
                 logger.error("ffmpeg 编码失败 (code %d): %s", proc.returncode, (stderr or b"").decode("utf-8", errors="ignore"))
@@ -210,8 +224,8 @@ def encode_selected_frames(
                 # 避免 `split + palettegen + paletteuse` 在单管道中把全部 120 帧解码画面
                 # 同时缓存在 RAM 中导致 512MB 树莓派 OOM。
                 gif_max_dim = 720 if quality == "hd" else 480
-                tmp_mjpeg = os.path.join(cache_dir, f"tmp_{os.getpid()}_frames.mjpeg")
-                tmp_palette = os.path.join(cache_dir, f"tmp_{os.getpid()}_palette.png")
+                tmp_mjpeg = os.path.join(cache_dir, f".tmp_{os.getpid()}_frames.mjpeg")
+                tmp_palette = os.path.join(cache_dir, f".tmp_{os.getpid()}_palette.png")
                 logger.info("使用 ffmpeg 两遍流式合成 GIF (共 %d 帧, 帧率 %.1f, 最大边 %dpx)...",
                             total_frames, fps, gif_max_dim)
                 try:

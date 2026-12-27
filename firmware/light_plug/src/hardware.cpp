@@ -1,6 +1,7 @@
 #include "hardware.h"
 
 static plug::PinConfig g_pins{};
+static bool g_pins_applied = false;
 static bool g_relay_on = false;
 static bool g_blue_lit = false;
 static bool g_blue_initialized = false;
@@ -61,7 +62,19 @@ void hardware_apply_pins(const plug::PinConfig& pins, bool relay_on) {
         configure_input_pin(old);
     }
 
+    // 运行期重配引脚时，把不再承担输出角色的旧输出引脚退回输入，避免原继电器/LED 引脚持续带电锁死。
+    if (g_pins_applied) {
+        const int8_t old_outputs[3] = { g_pins.relay_pin, g_pins.red_led_pin, g_pins.blue_led_pin };
+        for (int8_t p : old_outputs) {
+            if (!plug::is_safe_pin(p)) continue;
+            if (p != pins.relay_pin && p != pins.red_led_pin && p != pins.blue_led_pin) {
+                configure_input_pin(p);
+            }
+        }
+    }
+
     g_pins = pins;
+    g_pins_applied = true;
     g_relay_on = relay_on;
     g_blue_initialized = false;
 

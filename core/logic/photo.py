@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 from datetime import datetime
 
 import core.state as state
@@ -23,6 +24,7 @@ DELETE_BATCH_SIZE = 5       # 每删这么多张检查一次磁盘
 DAILY_PHOTO_MAX_LIT_RETRIES = 3  # 当日补光失败后，插座恢复时最多自动补拍次数
 
 _lit_retry_counts = {}      # {date_str: 已尝试补拍次数}
+_daily_photo_lock = threading.Lock()
 
 
 def _generate_thumbnail(photo_path, thumb_path):
@@ -32,10 +34,11 @@ def _generate_thumbnail(photo_path, thumb_path):
     ffmpeg 失败时退回一次性 Python+Pillow 子进程，原子替换写入避免半写损坏。
     """
     pid = os.getpid() if callable(getattr(os, "getpid", None)) else 0
+    tid = threading.get_ident()
     if isinstance(thumb_path, str) and thumb_path.lower().endswith(".jpg"):
-        tmp_thumb = f"{thumb_path[:-4]}.part{pid}.jpg"
+        tmp_thumb = f"{thumb_path[:-4]}.part{pid}_{tid}.jpg"
     else:
-        tmp_thumb = f"{thumb_path}.part{pid}.jpg"
+        tmp_thumb = f"{thumb_path}.part{pid}_{tid}.jpg"
 
     def _cleanup_tmp():
         if os.path.exists(tmp_thumb):
@@ -102,6 +105,11 @@ def daily_photo_capture(force=False):
     但会在 photo_log 标记 lit=0；同日内插座/MQTT 恢复后自动补拍覆盖（最多
     DAILY_PHOTO_MAX_LIT_RETRIES 次），重启树莓派后也能从数据库恢复补拍状态。
     """
+    with _daily_photo_lock:
+        return _daily_photo_capture_locked(force=force)
+
+
+def _daily_photo_capture_locked(force=False):
     now = datetime.now()
     photo_cfg = config.global_config["daily_photo"]
 

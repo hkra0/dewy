@@ -73,16 +73,31 @@ def compute_next_boundary(now, on_minutes, off_minutes):
     return target
 
 
+_IP_LOC_FAIL_COOLDOWN_SEC = 3600.0
+_ip_loc_next_retry_mono = 0.0
+
+
 def fetch_ip_location():
-    """按出口 IP 猜经纬度。失败返回 (None, None)，调用方会退回默认时段。"""
+    """按出口 IP 猜经纬度。失败返回 (None, None) 并进入 1 小时冷却，避免离线每分钟阻塞与刷屏。"""
+    global _ip_loc_next_retry_mono
+    now = time.monotonic()
+    if now < _ip_loc_next_retry_mono:
+        return None, None
+
     import urllib.error
     import urllib.request
     try:
         with urllib.request.urlopen("http://ip-api.com/json", timeout=3) as req:
             data = json.loads(req.read())
-        return data.get("lat"), data.get("lon")
+        lat, lon = data.get("lat"), data.get("lon")
+        if lat is not None and lon is not None:
+            _ip_loc_next_retry_mono = 0.0
+            log_recovery(logger, "light:ip_location", "✅ IP 定位已恢复")
+            return lat, lon
+        raise ValueError("ip-api response missing lat/lon")
     except (urllib.error.URLError, OSError, ValueError) as e:
-        logger.warning("IP 定位失败，无法推算日出日落: %s", e)
+        _ip_loc_next_retry_mono = now + _IP_LOC_FAIL_COOLDOWN_SEC
+        log_failure(logger, "light:ip_location", "IP 定位失败，无法推算日出日落（1 小时后重试）: %s", e)
         return None, None
 
 
@@ -606,6 +621,8 @@ def get_effective_light_times(node_id="main"):
         try:
             on_h, on_m = map(int, cfg["on_time"].split(":"))
             off_h, off_m = map(int, cfg["off_time"].split(":"))
+            if not (0 <= on_h <= 23 and 0 <= on_m <= 59 and 0 <= off_h <= 23 and 0 <= off_m <= 59):
+                raise ValueError(f"时间越界 on={on_h}:{on_m} off={off_h}:{off_m}")
             return on_h * 60 + on_m, off_h * 60 + off_m
         except (KeyError, ValueError, AttributeError) as e:
             logger.error("固定时段配置非法 (on=%r off=%r)，退回默认 07:30-21:30: %s",
@@ -613,12 +630,13 @@ def get_effective_light_times(node_id="main"):
             return DEFAULT_ON_MINUTES, DEFAULT_OFF_MINUTES
     else:
         lat, lng = cfg.get("lat"), cfg.get("lng")
-        if not lat or not lng:
+        if lat in (None, "") or lng in (None, ""):
             lat, lng = fetch_ip_location()
-            if lat and lng:
+            if lat not in (None, "") and lng not in (None, ""):
                 cfg["lat"], cfg["lng"] = str(lat), str(lng)
                 config.save_config(config.global_config)
-            else: return DEFAULT_ON_MINUTES, DEFAULT_OFF_MINUTES
+            else:
+                return DEFAULT_ON_MINUTES, DEFAULT_OFF_MINUTES
         try:
             lat_f, lng_f = float(lat), float(lng)
             offset_td = datetime.now().astimezone().utcoffset()

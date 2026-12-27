@@ -30,12 +30,17 @@ class Driver:
         addr_config = kwargs.get("address", "0x76")
         self.address = int(addr_config.strip(), 0) if isinstance(addr_config, str) else int(addr_config)
 
-        self.bus = smbus2.SMBus(self.port)
+        bus = smbus2.SMBus(self.port)
 
         # 加载并缓存校准参数，避免每次 sample() 重复经 I2C 读取 32 字节校准寄存器
         try:
-            self.calibration_params = bme280.load_calibration_params(self.bus, self.address)
+            self.calibration_params = bme280.load_calibration_params(bus, self.address)
+            self.bus = bus
         except Exception as e:
+            try:
+                bus.close()
+            except Exception:
+                pass
             raise RuntimeError(f"Failed to load BME280 calibration on address {hex(self.address)}: {e}")
 
     def read(self, samples=3):

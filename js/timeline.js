@@ -10,9 +10,10 @@ let tlPlaying = false;
 let tlInterval = null;
 let tlSpeed = 500;
 const tlThumbCache = new Map();
-const tlFetching = new Set();
+const tlFetching = new Map();
 let tlLastFetchTime = 0;
 let fullPhotoBlobUrl = null;
+let fullPhotoReqGen = 0;
 let tlVisBound = false;
 
 export function stopTimelinePlay() {
@@ -108,37 +109,41 @@ export async function loadPhotoTimeline(forceFetch = false) {
     renderTimelineFrame(tlCurrentIdx);
 }
 
-async function fetchThumb(date) {
-    if (tlThumbCache.has(date) || tlFetching.has(date)) return;
-    tlFetching.add(date);
-    try {
-        const photo = tlPhotos.find(p => p.date === date);
-        const ver = getPhotoVersion(photo);
-        const res = await apiGet(`/api/photos/${date}?thumb=1${ver ? '&v=' + ver : ''}`);
-        if (res.ok) {
-            const blob = await res.blob();
-            const url = URL.createObjectURL(blob);
-            tlThumbCache.set(date, url);
-            // 真正按 LRU 淘汰最久未用且非当前帧的缩略图，防止缓存无限增长
-            const currentDate = tlPhotos[tlCurrentIdx]?.date;
-            while (tlThumbCache.size > 20) {
-                let evicted = false;
-                for (const key of tlThumbCache.keys()) {
-                    if (key !== currentDate) {
-                        URL.revokeObjectURL(tlThumbCache.get(key));
-                        tlThumbCache.delete(key);
-                        evicted = true;
-                        break;
+function fetchThumb(date) {
+    if (tlThumbCache.has(date)) return Promise.resolve();
+    if (tlFetching.has(date)) return tlFetching.get(date);
+    const task = (async () => {
+        try {
+            const photo = tlPhotos.find(p => p.date === date);
+            const ver = getPhotoVersion(photo);
+            const res = await apiGet(`/api/photos/${date}?thumb=1${ver ? '&v=' + ver : ''}`);
+            if (res.ok) {
+                const blob = await res.blob();
+                const url = URL.createObjectURL(blob);
+                tlThumbCache.set(date, url);
+                // 真正按 LRU 淘汰最久未用且非当前帧的缩略图，防止缓存无限增长
+                const currentDate = tlPhotos[tlCurrentIdx]?.date;
+                while (tlThumbCache.size > 20) {
+                    let evicted = false;
+                    for (const key of tlThumbCache.keys()) {
+                        if (key !== currentDate) {
+                            URL.revokeObjectURL(tlThumbCache.get(key));
+                            tlThumbCache.delete(key);
+                            evicted = true;
+                            break;
+                        }
                     }
+                    if (!evicted) break;
                 }
-                if (!evicted) break;
             }
+        } catch (e) {
+            console.error(`Failed to fetch thumb for ${date}`, e);
+        } finally {
+            tlFetching.delete(date);
         }
-    } catch (e) {
-        console.error(`Failed to fetch thumb for ${date}`, e);
-    } finally {
-        tlFetching.delete(date);
-    }
+    })();
+    tlFetching.set(date, task);
+    return task;
 }
 
 export async function renderTimelineFrame(idx) {
@@ -580,6 +585,7 @@ export const exportTimelineGIF = openExportModal;
 export async function viewFullPhoto() {
     if (!tlPhotos || tlPhotos.length === 0 || tlCurrentIdx < 0 || tlCurrentIdx >= tlPhotos.length) return;
     const photo = tlPhotos[tlCurrentIdx];
+    const reqGen = ++fullPhotoReqGen;
     const modal = document.getElementById('hd-modal');
     const loader = document.getElementById('hd-loader');
     const statusText = document.getElementById('hd-status');
@@ -599,9 +605,12 @@ export async function viewFullPhoto() {
     try {
         const ver = getPhotoVersion(photo);
         const res = await apiGet(`/api/photos/${photo.date}?thumb=0${ver ? '&v=' + ver : ''}`);
+        if (reqGen !== fullPhotoReqGen || modal.style.display !== 'flex') return;
         if (!res.ok) throw new Error('failed to load full photo');
         const blob = await res.blob();
+        if (reqGen !== fullPhotoReqGen || modal.style.display !== 'flex') return;
         hdImg.onload = () => {
+            if (reqGen !== fullPhotoReqGen || modal.style.display !== 'flex') return;
             statusText.style.display = 'none';
             loader.style.display = 'none';
             hdImg.style.display = 'block';
@@ -609,6 +618,7 @@ export async function viewFullPhoto() {
             hdTs.classList.remove('hidden');
         };
         hdImg.onerror = () => {
+            if (reqGen !== fullPhotoReqGen || modal.style.display !== 'flex') return;
             loader.style.display = 'none';
             statusText.style.display = 'block';
             statusText.innerText = t('fail_hd');
@@ -618,6 +628,7 @@ export async function viewFullPhoto() {
         fullPhotoBlobUrl = URL.createObjectURL(blob);
         hdImg.src = fullPhotoBlobUrl;
     } catch (e) {
+        if (reqGen !== fullPhotoReqGen || modal.style.display !== 'flex') return;
         loader.style.display = 'none';
         statusText.style.display = 'block';
         statusText.innerText = t('fail_hd');

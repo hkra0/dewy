@@ -85,6 +85,27 @@ import vm from 'node:vm';
     const r502 = await worker.fetch(new Request('https://w.test/api/monitor', { headers: { 'X-Viewer-Key': 'viewer-secret' } }), env, {});
     assert.equal(r502.status, 502);
     assert.equal(r502.headers.get('Content-Type'), 'application/json');
+
+    // Cycle 2 Worker hardening: auth before method check, private photo Cache-Control, static 405 & HEAD
+    fetchMode = 'ok';
+    const unauthWaterGet = await worker.fetch(new Request('https://w.test/api/water', { method: 'GET' }), env, {});
+    assert.equal(unauthWaterGet.status, 403, 'unauthenticated GET /api/water must return 403, not 405');
+    const authWaterGet = await worker.fetch(new Request('https://w.test/api/water', { method: 'GET', headers: { 'x-water-key': 'water-secret' } }), env, {});
+    assert.equal(authWaterGet.status, 405);
+    assert.equal(authWaterGet.headers.get('Allow'), 'POST');
+
+    const photoRes = await worker.fetch(new Request('https://w.test/api/photos/2026-12-27', { headers: { 'X-Viewer-Key': 'viewer-secret' } }), env, {});
+    assert.equal(photoRes.status, 200);
+    assert.equal(photoRes.headers.get('Cache-Control'), 'private, max-age=86400');
+
+    const staticPost = await worker.fetch(new Request('https://w.test/', { method: 'POST' }), env, {});
+    assert.equal(staticPost.status, 405);
+    assert.equal(staticPost.headers.get('Allow'), 'GET, HEAD');
+
+    const staticHead = await worker.fetch(new Request('https://w.test/', { method: 'HEAD' }), env, {});
+    assert.equal(staticHead.status, 200);
+    assert.equal(await staticHead.text(), '');
+    assert.equal(staticHead.headers.get('ETag'), '"ver-42"');
 }
 
 // 2. Frontend XSS escaping, read-only light card, silent guest history, settings start_hour=0 & load-failure guard, parseURL generalization
@@ -111,8 +132,11 @@ import vm from 'node:vm';
 
     let apiGetCalls = 0;
     let savedPayload = null;
+    const scheduledTimers = [];
     const ctx = vm.createContext({
-        console, setTimeout() {}, clearTimeout() {},
+        console,
+        setTimeout(fn, ms) { scheduledTimers.push({ fn, ms }); return scheduledTimers.length; },
+        clearTimeout() {},
         navigator: { language: 'en' },
         localStorage: { getItem() { return ''; }, setItem() {} },
         window: { location: { pathname: '/greenhouse/invalid_tab', hash: '', search: '' }, history: { pushState() {}, replaceState() {} }, addEventListener() {} },
@@ -208,6 +232,76 @@ import vm from 'node:vm';
     const parsedRoot = vm.runInContext('parseURL()', ctx);
     assert.equal(parsedRoot.dev, 'greenhouse');
     assert.equal(parsedRoot.tab, 'environment');
+
+    // 2g. Cycle 2: stopConfigPolling cancels scheduled 1.5s post-save poll & lat/lng=0 is preserved
+    let waterPollCalls = 0;
+    ctx.apiWater = async () => {
+        waterPollCalls++;
+        return {
+            ok: true, status: 200,
+            json: async () => ({
+                auto_water: { greenhouse: { enabled: true } },
+                auto_light: { greenhouse: { mode: 'sun', lat: 0, lng: 0 } },
+            }),
+        };
+    };
+    ctx.state.currentTab = 'settings';
+    await vm.runInContext('fetchConfig()', ctx);
+    assert.equal(makeEl('cfg-light-lat').value, 0, 'equator lat=0 must not be blanked');
+    assert.equal(makeEl('cfg-light-lng').value, 0, 'prime meridian lng=0 must not be blanked');
+
+    scheduledTimers.length = 0;
+    waterPollCalls = 0;
+    assert.equal(await vm.runInContext('saveConfig()', ctx), true);
+    vm.runInContext('stopConfigPolling()', ctx);
+    for (const timer of scheduledTimers) {
+        if (timer.ms === 1500) await timer.fn();
+    }
+    assert.equal(waterPollCalls, 0, 'stopConfigPolling must cancel freshly scheduled 1500ms config poll');
+
+    // 2h. Cycle 2: switchHistType while not on history tab must not trigger /api/history
+    ctx.getViewerKey = () => 'viewer-secret';
+    ctx.state.currentTab = 'environment';
+    apiGetCalls = 0;
+    vm.runInContext("switchHistType('24h')", ctx);
+    assert.equal(apiGetCalls, 0, 'switchHistType off history tab must not fetch /api/history');
 }
 
-console.log('PASS: hardening_frontend (Worker ETag/auth/502/504, XSS escaping, guest history, settings 0h/load-guard, parseURL)');
+// 3. Cycle 2: timeline fetchThumb deduplicates in-flight preload instead of skipping frame
+{
+    let thumbFetchCount = 0;
+    let releaseThumb;
+    const tlCtx = vm.createContext({
+        console, URL: { createObjectURL: () => 'blob:ok', revokeObjectURL() {} },
+        setTimeout() {}, clearTimeout() {}, setInterval() {}, clearInterval() {},
+        document: { getElementById: () => ({ value: '', innerText: '', alt: '', src: '', getAttribute() { return ''; }, classList: { add() {}, remove() {}, toggle() {} }, style: {} }) },
+        t: (k) => k,
+        showToast() {},
+        getViewerKey: () => 'v',
+        nodeCaps: () => ({ daily_photo: true }),
+        apiGet: () => {
+            thumbFetchCount++;
+            return new Promise(resolve => {
+                releaseThumb = () => resolve({ ok: true, blob: async () => ({}) });
+            });
+        },
+        apiViewerPost: async () => ({ ok: true, json: async () => ({}) }),
+        bust: (u) => u,
+    });
+    const tlSrc = fs.readFileSync(new URL('../js/timeline.js', import.meta.url), 'utf8')
+        .replace(/^import .*;\r?$/gm, '').replace(/\bexport /g, '');
+    vm.runInContext(tlSrc, tlCtx, { filename: 'js/timeline.js' });
+    vm.runInContext("tlPhotos = [{ date: '2026-12-27' }]; tlCurrentIdx = 0;", tlCtx);
+    const p1 = vm.runInContext("fetchThumb('2026-12-27')", tlCtx);
+    const p2 = vm.runInContext("fetchThumb('2026-12-27')", tlCtx);
+    assert.equal(thumbFetchCount, 1, 'concurrent fetchThumb must issue exactly one network request');
+    let p2Done = false;
+    p2.then(() => { p2Done = true; });
+    await Promise.resolve();
+    assert.equal(p2Done, false, 'second fetchThumb caller must await in-flight preload rather than returning early');
+    releaseThumb();
+    await Promise.all([p1, p2]);
+    assert.equal(vm.runInContext("tlThumbCache.get('2026-12-27')", tlCtx), 'blob:ok');
+}
+
+console.log('PASS: hardening_frontend (Worker ETag/auth/502/504/HEAD/405, XSS escaping, guest history, settings 0h/poll-cancel, timeline dedup)');

@@ -11,6 +11,8 @@ let busy = false;
 let online = false;
 let uploadNode = null;
 let pinsLoadedNode = null;
+let localError = '';
+let lastJobSig = '';
 
 function fmtMin(m) {
     if (typeof m !== 'number' || m < 0 || m >= 1440) return '--:--';
@@ -122,8 +124,18 @@ function renderStatus(data, node) {
     }
     renderGpioGrid(data.safe_pins, dev.gpio);
 
+    const jobSig = job ? `${job.status || ''}:${job.size || 0}:${job.sent || 0}:${job.error || ''}` : '';
+    const jobChanged = jobSig !== lastJobSig;
+    lastJobSig = jobSig;
+
     if (job?.status === 'failed' && job.error) {
+        localError = '';
         setFeedback(job.error);
+    } else if (jobChanged && (job?.status === 'succeeded' || job?.status === 'sending' || job?.status === 'rebooting')) {
+        localError = '';
+        setFeedback('');
+    } else if (localError) {
+        setFeedback(localError);
     } else if (job?.status === 'succeeded') {
         setFeedback('');
     }
@@ -134,6 +146,8 @@ export function refreshPlugDebug() {
     cursor = 0;
     online = false;
     pinsLoadedNode = null;
+    localError = '';
+    lastJobSig = '';
     busy = uploadNode === state.currentDevice;
 
     const card = document.getElementById('cfg-plug-debug-card');
@@ -202,16 +216,21 @@ async function poll(gen, node) {
 }
 
 async function postAction(op, params = {}) {
+    const gen = generation;
     const node = state.currentDevice;
+    localError = '';
     setFeedback('');
     try {
         const res = await apiWaterPost(`/api/light-plug/${encodeURIComponent(node)}/action`, { op, params });
         const data = await res.json().catch(() => ({}));
+        if (gen !== generation) return false;
         if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
         renderStatus(data, node);
         return true;
     } catch (err) {
-        setFeedback(err.message || String(err));
+        if (gen !== generation) return false;
+        localError = err.message || String(err);
+        setFeedback(localError);
         showToast(t('plug_action_fail'), 'error');
         return false;
     }
@@ -265,8 +284,10 @@ export async function uploadPlugFirmware() {
     }
     if (!window.confirm(t('plug_ota_confirm', { file: file.name, node }))) return;
 
+    const gen = generation;
     uploadNode = node;
     busy = true;
+    localError = '';
     setFeedback('');
     const btn = document.getElementById('plug-firmware-upload');
     if (btn) btn.disabled = true;
@@ -278,13 +299,16 @@ export async function uploadPlugFirmware() {
             body: file,
         });
         const data = await res.json().catch(() => ({}));
+        if (gen !== generation) return;
         if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
         showToast(t('plug_ota_started'), 'success');
     } catch (err) {
-        setFeedback(`${t('maint_upload_failed')}\n${err.message || err}`);
+        if (gen !== generation) return;
+        localError = `${t('maint_upload_failed')}\n${err.message || err}`;
+        setFeedback(localError);
         showToast(t('plug_action_fail'), 'error');
     } finally {
-        uploadNode = null;
+        if (uploadNode === node) uploadNode = null;
         busy = false;
     }
 }

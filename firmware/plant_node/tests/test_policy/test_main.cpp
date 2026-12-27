@@ -553,6 +553,32 @@ void end_hour_24_auto_skips_on_midnight_rollover() {
     TEST_ASSERT_EQUAL(day0.date,f.state.action_date);
     TEST_ASSERT_FLOAT_WITHIN(0.01f,0.f,f.state.score);
 }
+void multi_meal_end_hour_24_midnight_rollover_preserves_fed_action() {
+    Config c; c.low_alarm_enabled=false; c.accumulation=false; c.interval_days=1;
+    c.meals_per_day=2; c.start_hour=7; c.end_hour=24;
+    TEST_ASSERT_TRUE(c.valid());
+    Feeding f; auto s=good(22);
+    // Day 0 07:00 -> meal 1 becomes due and is fed.
+    Time m1=at(0);
+    f.tick(c,m1,s);
+    TEST_ASSERT_TRUE(f.state.due);
+    f.feed(c,m1);
+    TEST_ASSERT_EQUAL(1,f.state.meals_fed);
+    TEST_ASSERT_EQUAL(int(Action::Fed),int(f.state.action));
+    // Day 0 16:00 -> meal 2 becomes due (slot 2 starts around 15:30), user misses it before midnight.
+    Time m2=at(9*3600);
+    f.tick(c,m2,s);
+    TEST_ASSERT_TRUE(f.state.due);
+    TEST_ASSERT_EQUAL(1,f.state.meals_fed);
+    // Midnight rollover to Day 1 00:05 -> day 0 must record Action::Fed (not Skipped!) since meal 1 was fed.
+    Time day1early=at(17*3600+300);
+    f.tick(c,day1early,s);
+    TEST_ASSERT_FALSE(f.state.due);
+    TEST_ASSERT_EQUAL(int(Action::Fed),int(f.state.action));
+    TEST_ASSERT_EQUAL(m1.date,f.state.action_date);
+    TEST_ASSERT_EQUAL(0,f.state.meals_fed);
+    TEST_ASSERT_EQUAL(0,f.state.meals_skipped);
+}
 int main() {
     UNITY_BEGIN();
     RUN_TEST(cool_third_morning); RUN_TEST(warm_next_morning); RUN_TEST(skip_dates_and_auto_skip);
@@ -566,5 +592,6 @@ int main() {
     RUN_TEST(led_engine_oklab_temp_spectrum_and_motion);
     RUN_TEST(correct_fed_backfills_past_feed_and_score);
     RUN_TEST(end_hour_24_auto_skips_on_midnight_rollover);
+    RUN_TEST(multi_meal_end_hour_24_midnight_rollover_preserves_fed_action);
     return UNITY_END();
 }

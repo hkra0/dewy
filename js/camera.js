@@ -6,6 +6,7 @@ import { apiGet, bust } from './api.js';
 let sessionHDSrc = null, sessionHDTime = null, sessionHDEpoch = 0;
 let currentCamBlobUrl = null;
 let camReqGen = 0;
+let liveCaptureDev = null;
 
 // 当前这张预览图的拍摄时间（秒）。作为 ?since= 发给树莓派做条件请求：
 // 这张图只有在有人请求 live 时才会被重写，而前端 30 秒轮询一次，
@@ -25,9 +26,12 @@ export async function fetchImage(forceLive = false) {
     const cameraBlock = document.getElementById('camera-block');
 
     if (!getViewerKey() || !nodeCaps().camera) { cameraBlock.classList.add('hidden'); return; }
+    // 后台 30 秒轮询不抢占正在进行中的实时抓拍（live=true），避免慢抓拍被 304/缓存结果丢弃
+    if (!forceLive && state.isCameraSyncing && liveCaptureDev === state.currentDevice) return;
 
     const reqGen = ++camReqGen;
     const reqDev = state.currentDevice;
+    liveCaptureDev = forceLive ? reqDev : null;
     const img = document.getElementById('cam-img');
     const camTs = document.getElementById('cam-timestamp');
 
@@ -79,7 +83,10 @@ export async function fetchImage(forceLive = false) {
         camTs.style.color = 'var(--danger)';
         if (state.currentTab === 'environment' && nodeCaps().camera) cameraBlock.classList.remove('hidden');
     } finally {
-        if (reqGen === camReqGen) state.isCameraSyncing = false;
+        if (reqGen === camReqGen) {
+            state.isCameraSyncing = false;
+            liveCaptureDev = null;
+        }
     }
 }
 

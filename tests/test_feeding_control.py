@@ -98,17 +98,20 @@ class FeedingControlTest(unittest.TestCase):
         self.assertEqual(res["snapshot"]["fed"], 1)
 
     def test_undo_clears_today_db_metrics_only(self):
-        with sqlite3.connect(self.db_path) as conn:
-            conn.execute(
-                "INSERT INTO node_metrics (timestamp, node_id, key, value) VALUES (datetime('now'), 'aqua', 'fed', 1.0)"
-            )
-            conn.execute(
-                "INSERT INTO node_metrics (timestamp, node_id, key, value) VALUES (datetime('now'), 'aqua', 'skipped', 1.0)"
-            )
-            conn.execute(
-                "INSERT INTO node_metrics (timestamp, node_id, key, value) VALUES (datetime('now', '-2 days'), 'aqua', 'fed', 1.0)"
-            )
-            conn.commit()
+        conn = sqlite3.connect(self.db_path)
+        try:
+            with conn:
+                conn.execute(
+                    "INSERT INTO node_metrics (timestamp, node_id, key, value) VALUES (datetime('now'), 'aqua', 'fed', 1.0)"
+                )
+                conn.execute(
+                    "INSERT INTO node_metrics (timestamp, node_id, key, value) VALUES (datetime('now'), 'aqua', 'skipped', 1.0)"
+                )
+                conn.execute(
+                    "INSERT INTO node_metrics (timestamp, node_id, key, value) VALUES (datetime('now', '-2 days'), 'aqua', 'fed', 1.0)"
+                )
+        finally:
+            conn.close()
 
         now = time.time()
         update_node_snapshot(
@@ -130,13 +133,16 @@ class FeedingControlTest(unittest.TestCase):
         self.assertTrue(res["confirmed"])
         self.assertEqual(res["snapshot"]["feeding_state"], "due")
 
-        with sqlite3.connect(self.db_path) as conn:
+        conn = sqlite3.connect(self.db_path)
+        try:
             today_vals = conn.execute(
                 "SELECT key, value FROM node_metrics WHERE node_id='aqua' AND date(timestamp, 'localtime') = date('now', 'localtime')"
             ).fetchall()
             past_vals = conn.execute(
                 "SELECT key, value FROM node_metrics WHERE node_id='aqua' AND date(timestamp, 'localtime') < date('now', 'localtime')"
             ).fetchall()
+        finally:
+            conn.close()
         self.assertEqual(dict(today_vals), {"fed": 0.0, "skipped": 0.0})
         self.assertEqual(past_vals, [("fed", 1.0)])
 
