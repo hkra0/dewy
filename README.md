@@ -6,14 +6,14 @@ An automated plant monitoring and watering system built on a **Raspberry Pi Zero
 
 ```mermaid
 flowchart LR
-    ESP32["ESP32 node<br>firmware/"] -- "MQTT" --> Pi["Raspberry Pi<br>FastAPI + SQLite"]
+    ESP32["ESP32 node<br>firmware/"] -- "MQTT" --> Pi["Raspberry Pi<br>Python HTTP + SQLite"]
     Browser["Browser SPA<br>app.js / index.html"] -- "HTTPS" --> Worker["Cloudflare Worker (BFF)<br>worker.js · auth + proxy only"]
     Worker -- "HTTPS" --> Pi
     HW["sensors / pump / camera"] -- "I2C / GPIO" --> Pi
 ```
 
-- The **Pi** is the only tier that holds data and talks to hardware. It listens on `127.0.0.1:8000` and is reached by the Worker through a tunnel.
-- The **Worker** (~90 lines) contains no business logic — it authenticates, proxies, and serves the static frontend.
+- The **Pi** is the only tier that holds data and talks to hardware. It listens on `127.0.0.1:8000` (configurable via `DEWY_HTTP_HOST` / `DEWY_HTTP_PORT`) and is reached by the Worker through a tunnel.
+- The **Worker** contains no business logic — it authenticates, proxies, and serves the static frontend.
 - The **frontend** is a dependency-free single-page app served by the Worker; it calls the Pi API through the Worker's reverse proxy.
 
 ## Features
@@ -33,9 +33,10 @@ flowchart LR
 ## Repository layout
 
 ```
-main.py                  Pi entrypoint: logging → FastAPI → background threads → MQTT
+main.py                  Pi entrypoint: logging → background threads → MQTT → stdlib HTTP/1.1 server
 core/                    state, config, SQLite DAL, MQTT handler
-core/logic/              watering, light, power, photo, scheduler, system
+core/logic/              watering, light, power, photo, photo_export, scheduler, system
+api/http_server.py       stdlib HTTP/1.1 server (bounded thread pool, router auth, FileResponse)
 api/routers.py           all HTTP endpoints (router-level token dependency)
 hardware/                hardware abstraction layer
   manager.py             reads config, discovers and loads drivers by name
@@ -116,7 +117,11 @@ Without a key the page stays deliberately silent: no API calls, no prompts — i
 | `DEWY_LOG_LEVEL` | `INFO` | log level |
 | `DEWY_LOG_FILE` | unset | if set, also log to file (5 MB × 3 rotation) |
 | `DEWY_UPS_SAMPLE_SEC` | `10` | fast-lane UPS current sampling interval |
+| `DEWY_UPS_NODE_ID` | auto | local node ID for UPS power monitoring (auto-discovers local node reporting `current` if unset) |
 | `DEWY_POWERSAVE_WATCHDOG_MIN` | `30` | watchdog timeout for power saver mode |
+| `DEWY_HTTP_HOST` / `DEWY_HTTP_PORT` | `127.0.0.1` / `8000` | HTTP server bind host and port |
+| `DEWY_MQTT_HOST` / `DEWY_MQTT_PORT` | `127.0.0.1` / `1883` | local MQTT broker host and port |
+| `DEWY_CHECK_HOSTS` | `1.1.1.1,8.8.8.8,223.5.5.5` | comma-separated hosts for connectivity probe |
 
 ## Adding a sensor or actuator
 

@@ -2,13 +2,19 @@ import { t, tf } from './i18n.js';
 import { showToast, escapeHtml } from './ui.js';
 import { getWaterKey, state } from './state.js';
 import { apiWater, apiWaterPost } from './api.js';
-import { loadPhotoTimeline } from './timeline.js';
+import { loadPhotoTimeline, invalidatePhotoTimeline } from './timeline.js';
 
 let dualSliderInitialized = false;
 let loadedConfig = {};
 let wateringSafety = {};
+let configLoadFailed = false;
 
 let configPollGeneration = 0;
+
+/** 离开设置页或切换设备时取消尚未触发的远端配置回报轮询。 */
+export function stopConfigPolling() {
+    configPollGeneration++;
+}
 function renderNodeConfigStatus(statuses = {}) {
     const el = document.getElementById('node-config-status');
     if (!el) return;
@@ -439,6 +445,9 @@ function showSettingsLoading(loading) {
 }
 
 export async function fetchConfig() {
+    configLoadFailed = true;
+    const saveBtn = document.getElementById('save-cfg-btn');
+    if (saveBtn) saveBtn.disabled = true;
     showSettingsLoading(true);
     try {
         const res = await apiWater('/api/config');
@@ -452,6 +461,8 @@ export async function fetchConfig() {
         if (data.error) { showToast(t('fail_load_cfg'), 'error'); return; }
 
         loadedConfig = data;
+        configLoadFailed = false;
+        if (saveBtn) saveBtn.disabled = false;
         // 自动浇水与补光灯一样按节点分段，表单只展示当前设备那一段；
         // 当前设备没有水泵时整张卡片是隐藏的，保存时也不会写这一段。
         const water = currentWaterConfig();
@@ -559,7 +570,7 @@ function nodeControl(key, meta, val) {
         return `<select id="${id}" class="form-select">${(meta.options || []).map(option =>
             `<option value="${escapeHtml(option)}" ${option === val ? 'selected' : ''}>${escapeHtml(t('option_' + option))}</option>`).join('')}</select>`;
     }
-    const attrs = ['min', 'max', 'step'].filter(a => meta[a] !== undefined).map(a => `${a}="${meta[a]}"`).join(' ');
+    const attrs = ['min', 'max', 'step'].filter(a => meta[a] !== undefined).map(a => `${a}="${escapeHtml(String(meta[a]))}"`).join(' ');
     return `<input type="${meta.type === 'number' ? 'number' : 'text'}" id="${id}" class="form-input" value="${escapeHtml(String(val))}" ${attrs}>`;
 }
 
@@ -743,6 +754,10 @@ export function applyNodeSettingsVisibility(root) {
  *  界面显隐（每日照片开关会改变"照片"子页签的存在与否）。 */
 export async function saveConfig() {
     if (!getWaterKey()) return false;
+    if (configLoadFailed) {
+        showToast(t('fail_load_cfg'), 'error');
+        return false;
+    }
 
     const btn = document.getElementById('save-cfg-btn');
     const originalText = btn.innerText;
@@ -791,6 +806,15 @@ export async function saveConfig() {
     // Safari 点击按钮时未必先触发当前输入框的 blur，保存前先提交可能未落盘的数字框编辑
     commitDualSlider?.();
 
+    const intVal = (id, min, max, fallback) => {
+        const v = parseInt(document.getElementById(id).value, 10);
+        return Number.isFinite(v) ? Math.min(max, Math.max(min, v)) : fallback;
+    };
+    const floatVal = (id, min, max, fallback) => {
+        const v = parseFloat(document.getElementById(id).value);
+        return Number.isFinite(v) ? Math.min(max, Math.max(min, v)) : fallback;
+    };
+
     const rawThresh = parseFloat(document.getElementById('cfg-water-threshold').value);
     const rawTarget = parseFloat(document.getElementById('cfg-water-target').value);
     // 同样只改当前设备那一段，其它植物的浇水设置原样回传
@@ -801,12 +825,12 @@ export async function saveConfig() {
             enabled: document.getElementById('cfg-water-enabled').checked,
             threshold: Math.min(100, Math.max(0, Number.isFinite(rawThresh) ? rawThresh : 65.0)),
             target_moisture: Math.min(100, Math.max(0, Number.isFinite(rawTarget) ? rawTarget : 85.0)),
-            duration: Math.min(5.0, Math.max(0.1, parseFloat(document.getElementById('cfg-water-duration').value) || 0.5)),
-            pulse_interval: Math.min(300, Math.max(10, parseInt(document.getElementById('cfg-water-pulse-interval').value) || 60)),
-            max_pulses: Math.min(30, Math.max(1, parseInt(document.getElementById('cfg-water-max-pulses').value) || 10)),
-            min_interval_hours: Math.min(72, Math.max(1, parseInt(document.getElementById('cfg-water-min-interval').value) || 12)),
-            start_hour: Math.min(23, Math.max(0, parseInt(document.getElementById('cfg-water-start-hour').value) || 6)),
-            end_hour: Math.min(23, Math.max(0, parseInt(document.getElementById('cfg-water-end-hour').value) || 20)),
+            duration: floatVal('cfg-water-duration', 0.1, 5.0, 0.5),
+            pulse_interval: intVal('cfg-water-pulse-interval', 10, 300, 60),
+            max_pulses: intVal('cfg-water-max-pulses', 1, 30, 10),
+            min_interval_hours: intVal('cfg-water-min-interval', 1, 72, 12),
+            start_hour: intVal('cfg-water-start-hour', 0, 23, 6),
+            end_hour: intVal('cfg-water-end-hour', 0, 23, 20),
             ...readSeasonForm()
         };
     }
@@ -822,15 +846,15 @@ export async function saveConfig() {
             ...(loadedConfig.daily_photo || {}),
             enabled: document.getElementById('cfg-photo-enabled').checked,
             // 后端按整点判断（背景循环 10 分钟一轮），越界值会让每日照片永远拍不成
-            hour: Math.min(23, Math.max(0, parseInt(document.getElementById('cfg-photo-hour').value) || 0))
+            hour: intVal('cfg-photo-hour', 0, 23, 0)
         },
         soil_calibration: {
             ...(loadedConfig.soil_calibration || {}),
             enabled: document.getElementById('cfg-calib-enabled').checked,
             // 窗口太短统计不稳，太长又会超过 DEWY_DATA_RETENTION_DAYS（默认 365）
-            window_days: Math.min(365, Math.max(7, parseInt(document.getElementById('cfg-calib-window-days').value) || 30)),
+            window_days: intVal('cfg-calib-window-days', 7, 365, 30),
             // 界面按百分比展示，后端存 0-1 的比率
-            max_drift_ratio: Math.min(1, Math.max(0.01, (parseFloat(document.getElementById('cfg-calib-max-drift').value) || 15) / 100))
+            max_drift_ratio: Math.min(1, Math.max(0.01, floatVal('cfg-calib-max-drift', 1, 100, 15) / 100))
         },
         node_settings: nodeSettings
     };
@@ -838,8 +862,10 @@ export async function saveConfig() {
     try {
         const res = await apiWaterPost('/api/config', cfg);
         if (res.ok) {
-            loadedConfig = cfg;
             const result = await res.json();
+            // 保留服务端附带的计算字段（watering_season、effective_light_times 等），避免保存后季节预览丢失均温
+            loadedConfig = { ...loadedConfig, ...cfg };
+            if (result.node_config_status) loadedConfig.node_config_status = result.node_config_status;
             renderNodeConfigStatus(result.node_config_status);
             setTimeout(() => pollNodeConfigStatus(++configPollGeneration), 1500);
             showToast(t('cfg_saved'), 'success');
@@ -922,9 +948,11 @@ export async function retakeTodayPhoto() {
         if (!res.ok) { showToast(t('retake_fail'), 'error'); return; }
 
         showToast(t('retake_success'), 'success');
-        // 时间轴的缩略图缓存按 timestamp_size_thumbSize 失效，
-        // 重拍已经刷新了 timestamp，这里强拉一次列表就能换成新图。
-        loadPhotoTimeline(true);
+        // 只失效时间轴缓存；用户正在看照片页时才立即强拉，避免在设置页白拉列表和缩略图。
+        if (typeof invalidatePhotoTimeline === 'function') invalidatePhotoTimeline();
+        if (state.currentTab === 'history' && state.currentHistType === 'photos') {
+            loadPhotoTimeline(true);
+        }
     } catch (e) {
         console.error(e);
         btn.disabled = false;

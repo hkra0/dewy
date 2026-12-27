@@ -1,12 +1,3 @@
-import { uploadFirmware, refreshMaintenance } from './js/maintenance.js';
-import {
-    refreshPlugDebug,
-    plugReadGpio,
-    plugPulseGpio,
-    plugSavePins,
-    plugAction,
-    uploadPlugFirmware,
-} from './js/plug_debug.js';
 // dewy 前端入口。
 //
 // 以 ES 模块加载（index.html 里是 <script type="module" src="/app.js">）。
@@ -14,6 +5,8 @@ import {
 // 用了 onclick="xxx()" 这类内联处理器——它们只认 window 上的函数，
 // 所以下面必须把用到的函数显式挂到 window，缺一个就是运行时报错。
 //
+// 管理端模块（settings / maintenance / plug_debug）按需动态导入，
+// 只读访客不会在首屏下载约 50KB 的配置与远程刷机代码。
 // 新增内联处理器时记得同步这里。
 
 import { applyTranslations, t } from './js/i18n.js';
@@ -31,7 +24,6 @@ import {
 import { triggerWatering, toggleLight, toggleSoilView, toggleFeeding, initFeedingCardControls } from './js/dashboard.js';
 import { fetchHDImage, closeHD, initModalDismiss } from './js/camera.js';
 import { initKeyboardActivation } from './js/ui.js';
-import { toggleLightMode, toggleSettingsGroup, retakeTodayPhoto, togglePumpEmergencyStop, updateSeasonPreview, applySeasonPreset } from './js/settings.js';
 import {
     toggleTimelinePlay,
     seekTimeline,
@@ -49,26 +41,60 @@ import {
 } from './js/timeline.js';
 import { fetchAllData } from './js/refresh.js';
 
+let _settingsMod = null;
+let _settingsPromise = null;
+function loadSettings() {
+    if (_settingsMod) return Promise.resolve(_settingsMod);
+    if (!_settingsPromise) {
+        _settingsPromise = import('./js/settings.js').then(m => { _settingsMod = m; return m; });
+    }
+    return _settingsPromise;
+}
+function callSettings(fnName, ...args) {
+    if (_settingsMod) return _settingsMod[fnName](...args);
+    return loadSettings().then(m => m[fnName](...args));
+}
+
+let _maintMod = null;
+let _maintPromise = null;
+function callMaint(fnName, ...args) {
+    if (_maintMod) return _maintMod[fnName](...args);
+    if (!_maintPromise) {
+        _maintPromise = import('./js/maintenance.js').then(m => { _maintMod = m; return m; });
+    }
+    return _maintPromise.then(m => m[fnName](...args));
+}
+
+let _plugMod = null;
+let _plugPromise = null;
+function callPlug(fnName, ...args) {
+    if (_plugMod) return _plugMod[fnName](...args);
+    if (!_plugPromise) {
+        _plugPromise = import('./js/plug_debug.js').then(m => { _plugMod = m; return m; });
+    }
+    return _plugPromise.then(m => m[fnName](...args));
+}
+
 // —— 供 index.html 的内联事件处理器调用 ——
 Object.assign(window, {
-    uploadFirmware,
-    refreshMaintenance,   // 固件更新卡片展开/折叠时（ontoggle）
-    refreshPlugDebug,     // 补光灯插座调试与固件卡片
-    plugReadGpio,
-    plugPulseGpio,
-    plugSavePins,
-    plugAction,
-    uploadPlugFirmware,
+    uploadFirmware: () => callMaint('uploadFirmware'),
+    refreshMaintenance: () => callMaint('refreshMaintenance'),
+    refreshPlugDebug: () => callPlug('refreshPlugDebug'),
+    plugReadGpio: () => callPlug('plugReadGpio'),
+    plugPulseGpio: (pin, high) => callPlug('plugPulseGpio', pin, high),
+    plugSavePins: () => callPlug('plugSavePins'),
+    plugAction: (op) => callPlug('plugAction', op),
+    uploadPlugFirmware: () => callPlug('uploadPlugFirmware'),
     switchTab,
     switchDevice,
     switchHistType,
-    toggleLightMode,
-    toggleSettingsGroup,
+    toggleLightMode: () => callSettings('toggleLightMode'),
+    toggleSettingsGroup: (switchId, groupId) => callSettings('toggleSettingsGroup', switchId, groupId),
     saveConfigAndRefresh,   // 保存 + 重算显隐（见 navigation.js），不是裸的 saveConfig
-    retakeTodayPhoto,
-    togglePumpEmergencyStop,
-    updateSeasonPreview,
-    applySeasonPreset,
+    retakeTodayPhoto: () => callSettings('retakeTodayPhoto'),
+    togglePumpEmergencyStop: () => callSettings('togglePumpEmergencyStop'),
+    updateSeasonPreview: () => callSettings('updateSeasonPreview'),
+    applySeasonPreset: () => callSettings('applySeasonPreset'),
     triggerWatering,
     toggleLight,          // 由 dashboard.js 生成的卡片 HTML 内联调用
     toggleFeeding,        // 点击鱼缸喂食卡片记录喂食 / 撤销当日喂食或跳过
@@ -154,14 +180,25 @@ function enterApp() {
     initFeedingCardControls();
     initModalDismiss();
     initExportModalDismiss();
-    fetchAllData(true);
+    let lastRefreshAt = Date.now();
+    const doRefresh = (forceLive) => {
+        lastRefreshAt = Date.now();
+        return fetchAllData(forceLive);
+    };
+    doRefresh(true);
 
-    // 页面不可见时不轮询，省流量也省树莓派的电
+    // 页面不可见时不轮询，省流量也省树莓派的电；切回前台且超过一个周期时立即补刷一次
     setInterval(() => {
         if (document.visibilityState === 'visible') {
-            fetchAllData(false);
+            doRefresh(false);
         }
     }, REFRESH_INTERVAL_MS);
+
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible' && Date.now() - lastRefreshAt >= REFRESH_INTERVAL_MS) {
+            doRefresh(false);
+        }
+    });
 }
 
 /** 取节点列表，成功就进界面，失败就停在加载层上报错。
@@ -184,7 +221,7 @@ async function boot() {
     else showBootError(result);
 }
 
-window.onload = () => {
+function startApp() {
     checkMagicLink();
     applyTranslations();
 
@@ -197,4 +234,11 @@ window.onload = () => {
     document.getElementById('boot-skip-btn').onclick = () => enterApp();
 
     boot();
-};
+}
+
+// 不等 window.onload（会被慢/被墙的 Google Fonts 阻塞几十秒），DOM 就绪立即启动。
+if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', startApp, { once: true });
+} else {
+    startApp();
+}

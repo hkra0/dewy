@@ -7,6 +7,7 @@
 using PlugMqttPublishFn = bool (*)(const char* topic, const char* payload, bool retain);
 using PlugSaveRebootFn = void (*)(const char* reason);
 using PlugPinsUpdatedFn = void (*)();
+using PlugTelemetryFn = struct PlugTelemetry (*)(uint32_t now_ms);
 
 struct PlugTelemetry {
     bool relay_on = false;
@@ -26,12 +27,13 @@ struct PlugTelemetry {
 void plug_maint_init(RuntimeConfig& cfg,
                      PlugMqttPublishFn pub_fn,
                      PlugSaveRebootFn reboot_fn,
-                     PlugPinsUpdatedFn pins_cb);
+                     PlugPinsUpdatedFn pins_cb,
+                     PlugTelemetryFn tel_fn);
 
-void plug_maint_on_connected(const PlugTelemetry& tel);
+void plug_maint_on_connected();
 void plug_maint_notify_schedule_changed();
-void plug_maint_handle_message(const uint8_t* payload, size_t length, const PlugTelemetry& tel);
-void plug_maint_tick(uint32_t now_ms, bool mqtt_connected, const PlugTelemetry& tel);
+void plug_maint_handle_message(const uint8_t* payload, size_t length);
+void plug_maint_tick(uint32_t now_ms, bool mqtt_connected);
 bool plug_maint_ota_active();
 bool plug_maint_enabled();
 const char* plug_maint_build_id();

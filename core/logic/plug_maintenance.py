@@ -392,18 +392,40 @@ def _transfer(node_id, image, device, job, size=None, md5_hex=None):
 
         with _condition:
             job["status"] = "rebooting"
-        _exchange(node_id, {**common, "op": "end", "build": job["build"]},
-                  expected_offset=size, retries=6 if weak_link else 4, timeout_sec=5.0)
+        # end 指令会触发插座刷写完 350ms 后重启；弱 Wi-Fi 下 QoS-0 end ACK 容易丢包，
+        # 因此允许直接靠新 boot + 目标 build 确认成功，而不是把重启误判为失败。
+        end_cmd = {**common, "op": "end", "build": job["build"]}
+        _send(node_id, end_cmd)
+        end_acked = False
+        last_end_sent = time.monotonic()
 
-        deadline = time.monotonic() + (120 if weak_link else BOOT_CONFIRM_TIMEOUT)
-        with _condition:
-            while time.monotonic() < deadline:
+        confirm_timeout = 120 if weak_link else BOOT_CONFIRM_TIMEOUT
+        deadline = time.monotonic() + confirm_timeout
+        while time.monotonic() < deadline:
+            resend_end = False
+            with _condition:
                 report = _nodes.get(node_id, {}).get("report", {})
                 if report.get("boot") != device["boot"] and report.get("build") == job["build"]:
                     job.update(status="succeeded", error=None, finished_at=time.time())
                     return
+                if report.get("session") == job["id"]:
+                    if report.get("ack") == "end" and report.get("offset") == size:
+                        end_acked = True
+                    elif report.get("error") and not (end_acked and report.get("error") == "no_active_session"):
+                        raise RuntimeError(report["error"])
                 _condition.wait(2.0)
-        raise TimeoutError("New firmware boot was not confirmed within 60s")
+                report = _nodes.get(node_id, {}).get("report", {})
+                if report.get("boot") != device["boot"] and report.get("build") == job["build"]:
+                    job.update(status="succeeded", error=None, finished_at=time.time())
+                    return
+                if (not end_acked
+                        and report.get("boot") == device["boot"]
+                        and (time.monotonic() - last_end_sent) >= 4.0):
+                    resend_end = True
+            if resend_end:
+                _send(node_id, end_cmd)
+                last_end_sent = time.monotonic()
+        raise TimeoutError(f"New firmware boot was not confirmed within {confirm_timeout}s")
     except Exception as exc:
         with _condition:
             after_commit = job["status"] == "rebooting"

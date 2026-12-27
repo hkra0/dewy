@@ -1,8 +1,14 @@
 import asyncio
-from bleak import BleakScanner
 import datetime
+import os
+import sys
+from bleak import BleakScanner
 
-TARGET_MAC = "A4:C1:38:4C:A0:58"
+TARGET_MAC = (
+    (sys.argv[1] if len(sys.argv) > 1 else os.environ.get("DEWY_BT_MAC", ""))
+    .strip()
+    .upper()
+)
 
 def parse_bthome_v2(data: bytes, rssi: int):
     # 检查是否是 BTHome v2 的标准未加密开头 (0x40)
@@ -50,6 +56,9 @@ def detection_callback(device, advertisement_data):
                 parse_bthome_v2(data, advertisement_data.rssi)
 
 async def main():
+    if not TARGET_MAC:
+        print("用法: python3 scripts/hardware_check/mi_themo.py <AA:BB:CC:DD:EE:FF>（或设置 DEWY_BT_MAC）", file=sys.stderr)
+        sys.exit(2)
     print(datetime.datetime.now())
     print(f"持续监听 {TARGET_MAC} ... (按 Ctrl+C 停止)")
     

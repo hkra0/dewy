@@ -30,6 +30,8 @@ from core.logic import (
     trigger_watering,
     get_effective_light_times,
     get_system_stats,
+    get_device_model,
+    is_local_node_stale,
     compute_next_boundary,
     set_light,
     set_manual_light,
@@ -37,6 +39,7 @@ from core.logic import (
     light_nodes,
     light_state,
     light_health,
+    light_uses_mqtt,
     publish_light_schedule,
     capture_photo,
     daily_photo_capture,
@@ -46,6 +49,7 @@ from core.logic import (
     watering_forecasts,
     season_status,
     clear_forecast_cache,
+    clear_alerts_cache,
     watering_safety_status,
     watering_block_reason,
     set_manual_emergency_stop,
@@ -187,14 +191,42 @@ def get_nodes(request: Request = None):
     return result
 
 
+def _default_node_id(preferred="main", candidates=None):
+    """缺省 node_id 解析：优先兼容历史默认值，若该节点不存在则回退到首个可用节点。"""
+    if candidates is None:
+        candidates = list(getattr(state.hardware_manager, "nodes", {}))
+    if preferred in candidates or not candidates:
+        return preferred
+    return candidates[0]
+
+
+def _service_status():
+    """根据后台线程心跳判断服务健康状态（未启动后台线程的测试环境默认 Healthy）。"""
+    heartbeats = getattr(state, "bg_heartbeats", None)
+    if not isinstance(heartbeats, dict) or not heartbeats:
+        return "Healthy"
+    now = time.monotonic()
+    limits = {"sensor-poll": 300.0, "light-sched": 900.0, "bg-logger": 4200.0}
+    for name, limit in limits.items():
+        ts = heartbeats.get(name)
+        if ts is not None and (now - ts) > limit:
+            return "Degraded"
+    return "Healthy"
+
+
 @router.get("/api/monitor")
 def get_monitor_data(request: Request = None):
     from core.mqtt_handler import node_snapshot
     nodes_data = {}
 
+    local_updated = getattr(state, "local_last_updated", {})
     for node_id in state.hardware_manager.local_sensors:
         if node_id in state.local_latest_data:
-            nodes_data[node_id] = state.local_latest_data[node_id].copy()
+            snap = state.local_latest_data[node_id].copy()
+            if isinstance(local_updated, dict) and node_id in local_updated:
+                snap["received_at"] = local_updated[node_id][0]
+                snap["stale"] = is_local_node_stale(node_id)
+            nodes_data[node_id] = snap
 
     for node_id, info in state.mqtt_latest_data.items():
         nodes_data[node_id] = enrich_feeding_snapshot(node_id, node_snapshot(info))
@@ -208,7 +240,7 @@ def get_monitor_data(request: Request = None):
         "watering_alerts": watering_alerts(),
         "watering_forecast": watering_forecasts(),
         "system_health": get_system_stats(),
-        "system": {"device": "Raspberry Pi Zero 2 WH", "status": "Healthy"},
+        "system": {"device": get_device_model(), "status": _service_status()},
     }
 
 
@@ -410,7 +442,7 @@ def get_history_data(hist_type: str = "24h", node_id: str = "main"):
 def _get_history_route(request: Request):
     return get_history_data(
         hist_type=query_str(request.query, "hist_type", "24h"),
-        node_id=query_str(request.query, "node_id", "main"),
+        node_id=query_str(request.query, "node_id", _default_node_id("main")),
     )
 
 
@@ -437,7 +469,7 @@ def get_extra_metrics(node_id: str = "main", key: str = None, hours: int = 24):
 @router.get("/api/metrics")
 def _get_extra_metrics_route(request: Request):
     return get_extra_metrics(
-        node_id=query_str(request.query, "node_id", "main"),
+        node_id=query_str(request.query, "node_id", _default_node_id("main")),
         key=query_str(request.query, "key", None),
         hours=query_int(request.query, "hours", 24),
     )
@@ -447,7 +479,7 @@ def _get_extra_metrics_route(request: Request):
 def trigger_manual_watering(request: Request):
     data = _json_dict(request)
     duration = parse_float_field(data.get("duration", 0.5), "duration")
-    node_id = parse_str_field(data.get("node_id", "main"), "node_id")
+    node_id = parse_str_field(data.get("node_id", _default_node_id("main", water_nodes())), "node_id")
     duration = max(0.1, min(duration, 1.0))
 
     blocked = watering_block_reason(node_id)
@@ -475,7 +507,7 @@ def set_pump_emergency_stop(request: Request):
     """
     data = _json_dict(request)
     active = parse_bool_field(data.get("active", True), "active")
-    node_id = parse_str_field(data.get("node_id", "main"), "node_id")
+    node_id = parse_str_field(data.get("node_id", _default_node_id("main", water_nodes())), "node_id")
     status = set_manual_emergency_stop(node_id, active)
     return {"status": "success", "watering_safety": status}
 
@@ -505,6 +537,7 @@ def update_config(request: Request):
         old_ns = copy.deepcopy(config.global_config.get("node_settings", {}))
         config.save_config(cfg)
         clear_forecast_cache()
+        clear_alerts_cache()
         new_ns = config.global_config.get("node_settings", {})
 
         try:
@@ -530,12 +563,12 @@ def update_config(request: Request):
 
 @router.post("/api/light")
 def toggle_manual_light(request: Request):
-    # 请求体可省略：旧版前端不带 node_id，按 main 处理（与 /api/water 的默认一致）
+    # 请求体可省略：旧版前端不带 node_id，按 main（或首个有灯节点）处理
     data = _json_dict(request, allow_empty=True)
-    node_id = parse_str_field(data.get("node_id", "main"), "node_id")
+    node_id = parse_str_field(data.get("node_id", _default_node_id("main", light_nodes())), "node_id")
     if node_id not in light_nodes():
         raise HTTPException(status_code=404, detail="No light on this node")
-    if not is_mqtt_connected():
+    if light_uses_mqtt(node_id) and not is_mqtt_connected():
         raise HTTPException(status_code=500, detail="MQTT not connected")
     # 只挡正在给相机补光的那盏灯：主节点拍照时切 aqua 的灯不影响曝光
     if state.camera_in_progress and node_id == capture_light_node():
@@ -554,7 +587,8 @@ def control_feeding(request: Request):
     data = _json_dict(request)
     if "action" not in data:
         raise HTTPException(status_code=422, detail="Missing required field: action")
-    node_id = parse_str_field(data.get("node_id", "aqua"), "node_id")
+    mqtt_nodes = list(getattr(state.hardware_manager, "mqtt_nodes", {}))
+    node_id = parse_str_field(data.get("node_id", _default_node_id("aqua", mqtt_nodes)), "node_id")
     action = parse_str_field(data["action"], "action")
     try:
         return send_feeding_action(node_id, action)

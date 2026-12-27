@@ -76,9 +76,6 @@ const translations = {
         feeding_next_tomorrow: "tomorrow",
         feeding_next_day_after: "in 2d",
         feeding_next_days: "in {days}d",
-        feeding_meal_due: "Meal {n}/{total}",
-        feeding_meal_progress: "{fed}/{total} fed",
-        feeding_next_meal: "Next {time}",
         feeding_tap_record: "Tap to record",
         feeding_tap_or_skip: "Tap to feed · Hold / right-click to skip",
         feeding_tap_undo: "Tap to undo",
@@ -89,7 +86,6 @@ const translations = {
         feeding_sent: "Command sent · waiting for device",
         feeding_fail: "Feeding action failed",
         feeding_offline: "Node is offline",
-        last_fed: "Last fed {when}",
         fed_when_today: "{time}",
         fed_when_yesterday: "yesterday",
         fed_when_days: "{days}d ago",
@@ -174,7 +170,6 @@ const translations = {
         // 环境视图与卡片
         no_data_node: "no data for this node", temp: "temperature", humidity: "humidity",
         soil_moisture: "soil moisture", soil_adc_raw: "soil ADC", pressure: "pressure",
-        other_metrics: "other metrics",
         camera: "camera", cam_alt: "live preview, click to capture high-res image",
         capturing_hd: "capturing hd image...", hd_capture_est: "capturing hd image... (est. 10s+)",
         cam_capturing: "camera is capturing, please wait", cam_offline: "camera hardware offline or error",
@@ -208,7 +203,7 @@ const translations = {
         export_format_label: "Export Format", format_mp4_title: "MP4 Video",
         format_mp4_desc: "High definition, smooth playback, tiny file size",
         format_gif_title: "GIF Animation", format_gif_desc: "Animated image, best for social sharing",
-        recommended: "Recommended", export_quality_label: "Quality",
+        export_quality_label: "Quality",
         quality_hd_title: "HD Original (1080p)", quality_hd_desc: "Rendered on Pi from original photos",
         quality_sd_title: "Standard / Fast (480p)", quality_sd_desc: "Rendered from thumbnails, smaller file and faster",
         export_speed_label: "Playback Speed",
@@ -221,17 +216,13 @@ const translations = {
         export_notif_title: "Plant Timelapse Ready",
         export_notif_body: "Your plant timelapse is ready. Click to download!",
         export_re_export: "New Export", export_download: "Download Export",
-        export_download_ready: "Export Ready ({size})", export_file_size: "File Size: {size}",
+        export_file_size: "File Size: {size}",
         cancel: "Cancel", start_export: "Start Export",
         export_success: "Export completed and downloaded successfully", export_fail: "Export failed: {msg}",
         export_started_toast: "Export started in background. You'll be notified when ready.",
         export_in_progress: "Rendering timelapse ({percent}%)...",
         export_frames_progress: "{current} / {total} frames ({percent}%)",
         export_busy: "An export task is already in progress, please wait",
-        export_gif: "GIF", exporting: "creating...", gif_start: "Synthesizing GIF timeline, please wait...",
-        gif_success: "GIF downloaded successfully", gif_error: "Failed to generate GIF",
-        gif_lib_missing: "GIF library loading, please try again in a moment",
-        gif_sampled: "Photos sampled to {n} frames from {total} to prevent memory overflow",
 
         // 设置页
         auto_water: "Automatic Watering",
@@ -257,7 +248,7 @@ const translations = {
         sentence_pump: "Pump", sentence_sec_wait: "s, wait", sentence_sec: "s",
         water_limits: "Limits", sentence_max: "Max", sentence_pulses_wait: "pulses. Min wait",
         sentence_hours: "h", water_time_window: "Operating Window",
-        pump_safety: "Pump Safety", pump_safety_loading: "Checking safety state...",
+        pump_safety_loading: "Checking safety state...",
         pump_supply_alert: "No rise after watering — check the water bottle",
         pump_ready: "Watering safety is normal. Manual and automatic watering are allowed.",
         pump_manual_stopped: "Manual emergency stop active. All pump actions are paused.",
@@ -287,8 +278,6 @@ const translations = {
         fail_load_cfg: "Failed to load configuration",
 
         // 节点设置
-        node_settings_title: "Node Settings",
-        node_settings_desc: "Remote parameters synced to ESP32 node via MQTT",
         cfg_temp_alarm_high: "High Temp Alarm",
         cfg_temp_alarm_low: "Low Temp Alarm",
         cfg_feed_reset_hour: "Daily Feeding Reset Hour",
@@ -382,9 +371,6 @@ const translations = {
         feeding_next_tomorrow: "明天",
         feeding_next_day_after: "后天",
         feeding_next_days: "{days} 天后",
-        feeding_meal_due: "第 {n}/{total} 顿",
-        feeding_meal_progress: "已喂 {fed}/{total} 顿",
-        feeding_next_meal: "下顿 {time}",
         feeding_tap_record: "点击记录喂食",
         feeding_tap_or_skip: "点击记录 · 长按/右键跳过",
         feeding_tap_undo: "点击撤销",
@@ -395,7 +381,6 @@ const translations = {
         feeding_sent: "指令已发送 · 等待设备回报",
         feeding_fail: "喂食操作失败",
         feeding_offline: "节点已离线",
-        last_fed: "上次 {when}",
         fed_when_today: "{time}",
         fed_when_yesterday: "昨天",
         fed_when_days: "{days} 天前",
@@ -480,7 +465,6 @@ const translations = {
         // 环境视图与卡片
         no_data_node: "该节点暂无数据", temp: "温度", humidity: "湿度",
         soil_moisture: "土壤湿度", soil_adc_raw: "土壤 ADC", pressure: "气压",
-        other_metrics: "其它指标",
         camera: "相机", cam_alt: "实时画面，点击获取高清抓拍",
         capturing_hd: "正在拍摄高清图片...", hd_capture_est: "正在拍摄高清图片... (约10秒+)",
         cam_capturing: "相机正在拍摄中，请稍后再试", cam_offline: "相机硬件离线或故障",
@@ -514,7 +498,7 @@ const translations = {
         export_format_label: "导出格式", format_mp4_title: "MP4 视频",
         format_mp4_desc: "全平台兼容，高画质，体积极小，播放极其流畅",
         format_gif_title: "GIF 动图", format_gif_desc: "动态图片，适合社交分享与动图展示",
-        recommended: "推荐", export_quality_label: "画面质量",
+        export_quality_label: "画面质量",
         quality_hd_title: "高清原图 (1080p)", quality_hd_desc: "树莓派端基于高清原图流式合成，画面清晰细腻",
         quality_sd_title: "标清快速 (480p)", quality_sd_desc: "使用缩略图合成，文件更小、生成速度更快",
         export_speed_label: "播放速度",
@@ -527,17 +511,13 @@ const translations = {
         export_notif_title: "延时摄影已生成",
         export_notif_body: "植物延时已合成完毕，点击即可下载！",
         export_re_export: "重新导出", export_download: "下载文件",
-        export_download_ready: "已有生成好的文件 ({size})", export_file_size: "文件大小: {size}",
+        export_file_size: "文件大小: {size}",
         cancel: "取消", start_export: "开始导出",
         export_success: "导出完成，已触发下载", export_fail: "导出失败: {msg}",
         export_started_toast: "已在后台开始导出，完成后将通知您",
         export_in_progress: "正在后台合成延时 ({percent}%)...",
         export_frames_progress: "{current} / {total} 帧 ({percent}%)",
         export_busy: "当前已有导出任务正在进行中，请稍候",
-        export_gif: "导出 GIF", exporting: "合成中...", gif_start: "正在合成延时动图，请稍候...",
-        gif_success: "GIF 动图已生成", gif_error: "GIF 合成失败，请重试",
-        gif_lib_missing: "动图组件准备中，请稍后再试",
-        gif_sampled: "照片较多，已从 {total} 张中均匀抽取 {n} 张合成",
 
         // 设置页
         auto_water: "自动浇水",
@@ -563,7 +543,7 @@ const translations = {
         sentence_pump: "单次抽水", sentence_sec_wait: "秒，等待", sentence_sec: "秒",
         water_limits: "限制", sentence_max: "最多连续", sentence_pulses_wait: "次脉冲。之后至少等待",
         sentence_hours: "小时", water_time_window: "允许运行时间段",
-        pump_safety: "水泵安全", pump_safety_loading: "正在检查安全状态…",
+        pump_safety_loading: "正在检查安全状态…",
         pump_supply_alert: "浇水后湿度没上升，请检查水瓶",
         pump_ready: "安全状态正常，允许手动与自动浇水。",
         pump_manual_stopped: "人工急停已开启，水泵所有供水动作已暂停。",
@@ -593,8 +573,6 @@ const translations = {
         fail_load_cfg: "配置读取失败",
 
         // 节点设置
-        node_settings_title: "节点设置",
-        node_settings_desc: "通过 MQTT 实时同步到 ESP32 节点的运行参数",
         cfg_temp_alarm_high: "高温报警阈值",
         cfg_temp_alarm_low: "低温报警阈值",
         cfg_feed_reset_hour: "每日喂食重置时刻",
@@ -654,7 +632,7 @@ export function setLang(lang) {
 function t(key, replacements = {}) {
     let text = translations[currentLang][key] || key;
     for (let k in replacements) {
-        text = text.replace(`{${k}}`, replacements[k]);
+        text = text.replaceAll(`{${k}}`, () => String(replacements[k]));
     }
     return text;
 }

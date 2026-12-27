@@ -16,8 +16,8 @@ flowchart LR
     HW["传感器 / 水泵 / 摄像头"] -- "I2C / GPIO" --> Pi
 ```
 
-- **树莓派**是唯一持有数据和硬件的一端，只监听 `127.0.0.1:8000`，经隧道由 Worker 访问。
-- **Worker**（约 90 行）不含业务逻辑，只做鉴权、转发和下发静态前端。
+- **树莓派**是唯一持有数据和硬件的一端，默认监听 `127.0.0.1:8000`（可用 `DEWY_HTTP_HOST` / `DEWY_HTTP_PORT` 调整），经隧道由 Worker 访问。
+- **Worker** 不含业务逻辑，只做鉴权、转发和下发静态前端。
 - **前端**由 Worker 下发，通过 Worker 反代调用树莓派 API。
 
 ## 功能
@@ -119,7 +119,11 @@ https://<你的-worker-域名>/#key=<VIEWER_MAGIC_KEY>&water_key=<WATER_MAGIC_KE
 | `DEWY_LOG_LEVEL` | `INFO` | 日志级别 |
 | `DEWY_LOG_FILE` | 未设 | 设置后额外落盘（5MB × 3 份轮转） |
 | `DEWY_UPS_SAMPLE_SEC` | `10` | UPS 电流快档采样间隔（秒） |
+| `DEWY_UPS_NODE_ID` | 自动发现 | UPS 电量监测节点 ID（留空时自动探测上报 `current` 的本地节点） |
 | `DEWY_POWERSAVE_WATCHDOG_MIN` | `30` | 省电模式看门狗超时（分钟） |
+| `DEWY_HTTP_HOST` / `DEWY_HTTP_PORT` | `127.0.0.1` / `8000` | HTTP 服务监听地址与端口 |
+| `DEWY_MQTT_HOST` / `DEWY_MQTT_PORT` | `127.0.0.1` / `1883` | 本地 MQTT broker 地址与端口 |
+| `DEWY_CHECK_HOSTS` | `1.1.1.1,8.8.8.8,223.5.5.5` | 网络连通性探测主机列表（逗号分隔） |
 
 ## 新增传感器 / 执行器
 

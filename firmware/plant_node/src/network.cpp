@@ -18,6 +18,22 @@
 #define MQTT_HOST "robin"
 #endif
 
+#ifndef MQTT_PORT
+#define MQTT_PORT 1883
+#endif
+
+#ifndef DEWY_TZ
+#define DEWY_TZ "CST-8"
+#endif
+
+#ifndef DEWY_NTP_SERVER_1
+#define DEWY_NTP_SERVER_1 "pool.ntp.org"
+#endif
+
+#ifndef DEWY_NTP_SERVER_2
+#define DEWY_NTP_SERVER_2 "time.cloudflare.com"
+#endif
+
 #ifndef MQTT_CLIENT_ID
 #define MQTT_CLIENT_ID "ESP32_Aqua_Node"
 #endif
@@ -31,6 +47,7 @@
 #endif
 
 #include "temperature_alarm.h"
+#include <esp_task_wdt.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 #include <freertos/task.h>
@@ -73,6 +90,7 @@ static void callback(char* topic,byte* payload,unsigned length) {
         }
         return;
     }
+    if(strcmp(topic,MQTT_CONFIG_TOPIC "/set")!=0) return;
     if(length>=sizeof(Message::text)) return;
     Message m{}; memcpy(m.text,payload,length); xQueueOverwrite(configIn,&m);
 }
@@ -80,46 +98,78 @@ static bool publish(const char* topic,const char* json,bool retain=false) {
     // 4096 bytes includes MQTT header, topic and JSON, not just document capacity.
     if(strlen(topic)+strlen(json)+9>4096) return false;
     bool ok=client.publish(topic,json,retain);
-    if(!ok) RemoteSerial.println("MQTT publish failed; snapshot retained for reconnect");
+    if(!ok) {
+        // Close socket immediately on partial write failure so PubSubClient cannot
+        // splice the next packet onto a truncated MQTT frame.
+        espClient.stop();
+        RemoteSerial.println("MQTT publish failed; snapshot retained for reconnect");
+    }
     return ok;
 }
 static void network_task(void*) {
+    esp_task_wdt_add(nullptr);
     WiFi.mode(WIFI_STA); WiFi.begin(WIFI_SSID,WIFI_PASSWORD);
     client.setSocketTimeout(1);
     client.setCallback(callback); client.setBufferSize(4096);
-    bool wasWifi=false; uint32_t retry=0, wifiRetry=millis(), backoff=1000;
+    bool wasWifi=false, ntpConfigured=false, mqttDownTracked=false;
+    uint32_t retry=0, wifiRetry=millis(), mqttDownSince=0, lastWifiReset=0, backoff=1000;
     Message latest{}, cfg{}; bool dataPending=false, configPending=false;
     for(;;) {
+        esp_task_wdt_reset();
         if(xQueueReceive(dataOut,&latest,0)==pdPASS) dataPending=true;
         if(xQueueReceive(configOut,&cfg,0)==pdPASS) configPending=true;
         uint32_t now=millis(); bool wifi=WiFi.status()==WL_CONNECTED;
         if(!wifi) {
             wasWifi=false;
+            mqttDownTracked=false;
             if(uint32_t(now-wifiRetry)>=30000) { WiFi.reconnect(); wifiRetry=now; }
         } else {
             if(!wasWifi) {
+                MDNS.end();
                 MDNS.begin(MQTT_CLIENT_ID);
-                configTzTime("CST-8","ntp.aliyun.com","pool.ntp.org"); wasWifi=true;
+                if(!ntpConfigured) {
+                    configTzTime(DEWY_TZ,DEWY_NTP_SERVER_1,DEWY_NTP_SERVER_2);
+                    ntpConfigured=true;
+                }
+                wasWifi=true;
+            }
+            if(client.connected()) {
+                mqttDownTracked=false;
+            } else {
+                if(!mqttDownTracked) { mqttDownTracked=true; mqttDownSince=now; }
+                // Recover zombie Wi-Fi (WL_CONNECTED but broker unreachable for >=120s).
+                if(uint32_t(now-mqttDownSince)>=120000 && uint32_t(now-lastWifiReset)>=60000) {
+                    lastWifiReset=now;
+                    mqttDownSince=now;
+                    espClient.stop();
+                    WiFi.disconnect(false);
+                    WiFi.reconnect();
+                    RemoteSerial.println("MQTT stuck on connected WiFi; reconnecting WiFi");
+                    vTaskDelay(pdMS_TO_TICKS(100));
+                    continue;
+                }
             }
             if(!client.connected() && uint32_t(now-retry)>=backoff) {
                 retry=now; IPAddress ip;
                 bool found=ip.fromString(MQTT_HOST);
                 if(!found) { ip=MDNS.queryHost(MQTT_HOST,250); found=ip!=IPAddress(0,0,0,0); }
+                if(!found) { found=WiFi.hostByName(MQTT_HOST,ip)==1 && ip!=IPAddress(0,0,0,0); }
                 if(found) {
-                    client.setServer(ip,1883);
+                    client.setServer(ip,MQTT_PORT);
                     if(client.connect(MQTT_CLIENT_ID)) {
-                        client.subscribe((String(MQTT_CONFIG_TOPIC)+"/set").c_str());
-                        client.subscribe((String(MQTT_CONFIG_TOPIC)+"/feeding/set").c_str());
-                        client.subscribe((String(MQTT_CONFIG_TOPIC)+"/maintenance/set").c_str(),1);
+                        client.subscribe(MQTT_CONFIG_TOPIC "/set");
+                        client.subscribe(MQTT_CONFIG_TOPIC "/feeding/set");
+                        client.subscribe(MQTT_CONFIG_TOPIC "/maintenance/set",1);
                         maintenance_connected();
                         Message request{}; xQueueOverwrite(configIn,&request);
                         dataPending=latest.text[0]; configPending=cfg.text[0]; backoff=1000;
+                        mqttDownTracked=false;
                     } else backoff=std::min(backoff*2,30000u);
                 } else backoff=std::min(backoff*2,30000u);
             }
             if(client.connected()) {
                 client.loop();
-                if(configPending && publish((String(MQTT_CONFIG_TOPIC)+"/state").c_str(),cfg.text,true)) configPending=false;
+                if(configPending && publish(MQTT_CONFIG_TOPIC "/state",cfg.text,true)) configPending=false;
                 if(dataPending && publish(MQTT_DATA_TOPIC,latest.text)) dataPending=false;
             }
         }
@@ -129,7 +179,7 @@ static void network_task(void*) {
 }
 void network_init() {
     maintenance_set_transport([](const char* topic,const char* text,bool retain) {
-        return client.publish(topic,text,retain);
+        return publish(topic,text,retain);
     });
     configIn=xQueueCreate(1,sizeof(Message)); configOut=xQueueCreate(1,sizeof(Message)); dataOut=xQueueCreate(1,sizeof(Message)); feedingIn=xQueueCreate(1,sizeof(FeedingRemoteCommand));
     network_publish_config_state();

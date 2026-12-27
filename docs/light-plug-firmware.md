@@ -15,7 +15,7 @@
   - 蓝灯：在线常亮、连接/重连快闪、未连接/离线自治慢闪、配网 AP **双闪停顿**；
   - 红灯：随继电器通断亮灭（若硬件并接继电器，引脚留 `-1` 即可）；
   - 按键：短按本地切灯（在线与离线均与网页手动开关一致，覆盖至下一开/关边界）；长按 5 秒临时开启应急配网热点 `DewyPlug-XXXX`（`192.168.4.1`，默认密码 `dewyplug`，支持改 Wi-Fi/MQTT 与应急本地 OTA，10 分钟无操作自动退回 STA）。
-- **主站统一调试与 OTA**：平时关闭 80 端口，所有状态遥测、免拆板安全 GPIO 探测/引脚保存、远程重启和无线 OTA 全部在 `dewy.hkra.xyz` 设置页完成，走 `water_key` + 每插座独立 `maintenance_key` HMAC-SHA256 双向鉴权。
+- **主站统一调试与 OTA**：平时关闭 80 端口，所有状态遥测、免拆板安全 GPIO 探测/引脚保存、远程重启和无线 OTA 全部在 Dewy 网页设置页完成，走 `water_key` + 每插座独立 `maintenance_key` HMAC-SHA256 双向鉴权。
 
 ---
 
@@ -63,9 +63,9 @@ DEWY_NODE=aqua pio run -d firmware/light_plug -e esp12e -t upload --upload-port 
 ```
 刷完拔掉 `IO0–GND` 短接线和 CH340G，装回外壳插上 220V 电源。
 
-### 5. 在 `dewy.hkra.xyz` 免拆板识别并保存引脚（1 分钟）
+### 5. 在 Dewy 网页端免拆板识别并保存引脚（1 分钟）
 1. 同步树莓派代码、更新树莓派 `hardware_config.toml` 中对应的 `maintenance_key` 并重启 `dewy`，部署 Worker。
-2. 打开 `dewy.hkra.xyz` → 选择对应设备 → **设置** → 展开 **补光灯插座调试与固件**。
+2. 打开你的 Dewy 网页端（`https://<your-worker-domain>/`）→ 选择对应设备 → **设置** → 展开 **补光灯插座调试与固件**。
 3. 展开 **GPIO 探测与引脚映射**：
    - 逐个点击安全 GPIO 的 `H 2s` / `L 2s`，听继电器“咔哒”声并观察红/蓝灯亮灭，记录引脚号及是否低电平有效；
    - 按住插座侧面物理按键，点击 **读取 GPIO 电平**，电平变为 `LOW` 的那个脚即为按键引脚；
@@ -78,5 +78,5 @@ DEWY_NODE=aqua pio run -d firmware/light_plug -e esp12e -t upload --upload-port 
    ```bash
    DEWY_NODE=main pio run -d firmware/light_plug -e esp12e
    ```
-2. 在 `dewy.hkra.xyz` → 设置 → **补光灯插座调试与固件** 中选择 `firmware/light_plug/.pio/build/esp12e/firmware.bin`，点击 **更新固件** 即可通过 MQTT 分块 + SHA-256 校验无线升级。
+2. 在 Dewy 网页端 → 设置 → **补光灯插座调试与固件** 中选择 `firmware/light_plug/.pio/build/esp12e/firmware.bin`，点击 **更新固件** 即可通过 MQTT 分块 + SHA-256 校验无线升级。
 3. 若极端情况下连不上树莓派，长按插座物理按键 5 秒（蓝灯双闪停顿），手机/电脑连上热点 `DewyPlug-XXXX`（密码 `dewyplug`），访问 `http://192.168.4.1` 即可改网或本地上传 `.bin` 救砖。

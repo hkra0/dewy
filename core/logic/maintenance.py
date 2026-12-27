@@ -291,24 +291,31 @@ def _transfer(node, image, device, job, size=None, md5_hex=None):
             job["status"] = "rebooting"
         _send(node, {**common, "op": "end", "build": job["build"]})
         deadline = time.monotonic() + BOOT_CONFIRM_TIMEOUT
-        with _condition:
-            while time.monotonic() < deadline:
+        while time.monotonic() < deadline:
+            cmd_to_send = None
+            with _condition:
                 report = _nodes[node]["report"]
                 if _reconcile_result(job, report):
                     return
                 if report.get("boot") != device["boot"] and report.get("build") == job["build"]:
                     job["status"] = "verifying"
                     if report.get("boot_state") == "pending_verify" and report.get("health_ready") is True:
-                        _send(node, {"op": "confirm", "boot": report["boot"],
-                                     "session": job["id"], "build": job["build"]})
-                        if _reconcile_result(job, _nodes[node]["report"]):
-                            return
+                        cmd_to_send = {"op": "confirm", "boot": report["boot"],
+                                       "session": job["id"], "build": job["build"]}
                 if report.get("session") == job["id"] and report.get("error"):
                     raise RuntimeError(report["error"])
-                # Retry commit if its MQTT delivery was lost.
+            if cmd_to_send is not None:
+                # 在释放 _condition 后发送 MQTT，避免阻塞同锁上的心跳/状态读取
+                _send(node, cmd_to_send)
+                with _condition:
+                    if _reconcile_result(job, _nodes[node]["report"]):
+                        return
+            # Retry commit if its MQTT delivery was lost.
+            with _condition:
                 _condition.wait(3)
-                if _nodes[node]["report"].get("boot") == device["boot"]:
-                    _send(node, {**common, "op": "end", "build": job["build"]})
+                should_retry_end = (_nodes[node]["report"].get("boot") == device["boot"])
+            if should_retry_end:
+                _send(node, {**common, "op": "end", "build": job["build"]})
         raise TimeoutError("Boot/rollback outcome is unconfirmed; inspect current build and connectivity before retrying")
     except Exception as exc:
         with _condition:

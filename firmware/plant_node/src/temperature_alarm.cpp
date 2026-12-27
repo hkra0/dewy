@@ -5,14 +5,29 @@
 #include <time.h>
 aqua::Alarms temperature_alarms;
 aqua::Time local_time_now() {
-    aqua::Time n; n.ms=millis();
-    time_t epoch=time(nullptr);
-    if(epoch<1704067200) return n;
-    n.utc=epoch;
-    tm t; localtime_r(&epoch,&t);
-    n.date=(t.tm_year+1900)*10000+(t.tm_mon+1)*100+t.tm_mday; n.hour=t.tm_hour; n.minute=t.tm_min;
-    t.tm_mday++; t.tm_hour=12; mktime(&t);
-    n.tomorrow=(t.tm_year+1900)*10000+(t.tm_mon+1)*100+t.tm_mday;
+    static time_t cached_epoch = 0;
+    static aqua::Time cached{};
+    time_t epoch = time(nullptr);
+    if (epoch < 1704067200) {
+        aqua::Time n;
+        n.ms = millis();
+        return n;
+    }
+    if (epoch != cached_epoch) {
+        cached_epoch = epoch;
+        cached.utc = epoch;
+        tm t;
+        localtime_r(&epoch, &t);
+        cached.date = (t.tm_year + 1900) * 10000 + (t.tm_mon + 1) * 100 + t.tm_mday;
+        cached.hour = t.tm_hour;
+        cached.minute = t.tm_min;
+        t.tm_mday++;
+        t.tm_hour = 12;
+        mktime(&t);
+        cached.tomorrow = (t.tm_year + 1900) * 10000 + (t.tm_mon + 1) * 100 + t.tm_mday;
+    }
+    aqua::Time n = cached;
+    n.ms = millis();
     return n;
 }
 void temperature_alarm_init() {

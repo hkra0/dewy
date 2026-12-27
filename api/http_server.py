@@ -19,6 +19,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import logging
+import math
 import os
 import re
 import tempfile
@@ -254,13 +255,34 @@ def parse_bool_field(value, name: str) -> bool:
     raise HTTPException(422, f"Invalid boolean field: {name}")
 
 
+def _sanitize_json_value(obj):
+    """递归将非有限浮点 (NaN/Inf) 转为 None，防止产出不合法 JSON 破坏浏览器 JSON.parse。"""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_json_value(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json_value(v) for v in obj]
+    return obj
+
+
+def _json_dumps_strict(obj) -> bytes:
+    try:
+        return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    except ValueError:
+        return json.dumps(_sanitize_json_value(obj), ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
 def parse_float_field(value, name: str) -> float:
     if isinstance(value, bool):
         raise HTTPException(422, f"Invalid float field: {name}")
     try:
-        return float(value)
+        out = float(value)
     except (TypeError, ValueError):
         raise HTTPException(422, f"Invalid float field: {name}")
+    if not math.isfinite(out):
+        raise HTTPException(422, f"Invalid float field: {name}")
+    return out
 
 
 def parse_int_field(value, name: str) -> int:
@@ -363,10 +385,10 @@ class Router:
             if isinstance(result, (Response, FileResponse)):
                 return result.status_code, result
 
-            body = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            body = _json_dumps_strict(result)
             return default_status, Response(body, status_code=default_status, media_type="application/json")
         except HTTPException as exc:
-            body = json.dumps({"detail": exc.detail}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            body = _json_dumps_strict({"detail": exc.detail})
             return exc.status_code, Response(body, status_code=exc.status_code, media_type="application/json")
         except Exception:
             logger.exception("未捕获的 HTTP 请求异常 (%s %s)", request.method, request.path)

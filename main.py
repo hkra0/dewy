@@ -5,6 +5,7 @@ from core.logging_setup import setup_logging
 setup_logging()
 
 import logging  # noqa: E402
+import os  # noqa: E402
 import signal  # noqa: E402
 import sys  # noqa: E402
 import threading  # noqa: E402
@@ -40,11 +41,25 @@ from api.routers import router  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
-HTTP_HOST = "127.0.0.1"
-HTTP_PORT = 8000
-HTTP_MAX_WORKERS = 6
-MQTT_HOST = "127.0.0.1"
-MQTT_PORT = 1883
+def _env_int(name, default, minimum=1, maximum=65535):
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        val = int(raw.strip())
+        if not (minimum <= val <= maximum):
+            raise ValueError(f"must be in [{minimum}, {maximum}]")
+        return val
+    except ValueError as e:
+        logger.error("环境变量 %s=%r 非法 (%s)，退回默认 %d", name, raw, e, default)
+        return default
+
+
+HTTP_HOST = os.environ.get("DEWY_HTTP_HOST", "").strip() or "127.0.0.1"
+HTTP_PORT = _env_int("DEWY_HTTP_PORT", 8000, 1, 65535)
+HTTP_MAX_WORKERS = _env_int("DEWY_HTTP_MAX_WORKERS", 6, 1, 64)
+MQTT_HOST = os.environ.get("DEWY_MQTT_HOST", "").strip() or "127.0.0.1"
+MQTT_PORT = _env_int("DEWY_MQTT_PORT", 1883, 1, 65535)
 MQTT_KEEPALIVE = 60
 MQTT_RECONNECT_MIN_DELAY = 1
 MQTT_RECONNECT_MAX_DELAY = 30

@@ -6,11 +6,17 @@
 """
 
 import json
+import logging
+
+logger = logging.getLogger(__name__)
 
 
 class MQTT_Relay:
     def __init__(self, **kwargs):
-        self.topic = kwargs.get("topic")
+        topic = kwargs.get("topic")
+        if not isinstance(topic, str) or not topic.strip():
+            raise ValueError("MQTT_Relay 需要在配置里指定非空的 topic")
+        self.topic = topic.strip()
 
         # 下发指令
         self.on_command = kwargs.get("on_command", "a1")
@@ -41,7 +47,7 @@ class MQTT_Relay:
         except Exception:
             return False
 
-    def trigger(self, mqtt_client, state=None, command=None, duration=None, retain=False):
+    def trigger(self, mqtt_client=None, state=None, command=None, duration=None, retain=False, **kwargs):
         """驱动继电器。
 
         三种用法，优先级从高到低：
@@ -55,7 +61,12 @@ class MQTT_Relay:
         if state is not None:
             return self._publish(mqtt_client, self.on_command if state else self.off_command, retain)
         if duration is not None:
-            return self._publish(mqtt_client, self.pulse_command.format(duration=duration))
+            try:
+                cmd = self.pulse_command.format(duration=duration)
+            except (KeyError, ValueError, IndexError) as e:
+                logger.error("MQTT_Relay pulse_command 模板非法 (%r): %s", self.pulse_command, e)
+                return False
+            return self._publish(mqtt_client, cmd)
         if command is not None:
             return self._publish(mqtt_client, command, retain)
         return False
@@ -66,6 +77,8 @@ class MQTT_Relay:
 
     def parse_feedback(self, information):
         """把固件回报解析成 "ON"/"OFF"，认不出返回 None。"""
+        if not isinstance(information, str):
+            return None
         if self.on_feedback and self.on_feedback in information:
             return "ON"
         if self.off_feedback and self.off_feedback in information:

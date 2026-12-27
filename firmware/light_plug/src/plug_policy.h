@@ -71,11 +71,12 @@ inline PortalLang detect_portal_lang(const char* accept_lang) {
     return PortalLang::En;
 }
 
-// 安全的毫秒时间差：既兼容 49 天 uint32_t 回绕，又防止同帧内回调推进
-// millis() 导致 now_ms < since_ms 时无符号减法下溢成 ~49 天。
+// 安全的毫秒时间差：既兼容 49.7 天 uint32_t 回绕（不因 24.85 天 int32 符号翻转归零），
+// 又防止同帧内回调推进 millis() 导致 now_ms < since_ms（回退 <= 60s）时无符号减法下溢。
 inline uint32_t elapsed_since(uint32_t now_ms, uint32_t since_ms) {
-    int32_t diff = static_cast<int32_t>(now_ms - since_ms);
-    return diff > 0 ? static_cast<uint32_t>(diff) : 0u;
+    uint32_t back = since_ms - now_ms;
+    if (back != 0u && back <= 60000u) return 0u;
+    return now_ms - since_ms;
 }
 
 struct PinConfig {
@@ -89,10 +90,23 @@ struct PinConfig {
     bool button_active_low = true;
 
     bool valid() const {
-        return is_valid_optional_pin(relay_pin) &&
-               is_valid_optional_pin(blue_led_pin) &&
-               is_valid_optional_pin(red_led_pin) &&
-               is_valid_optional_pin(button_pin);
+        if (!is_valid_optional_pin(relay_pin) ||
+            !is_valid_optional_pin(blue_led_pin) ||
+            !is_valid_optional_pin(red_led_pin) ||
+            !is_valid_optional_pin(button_pin)) {
+            return false;
+        }
+        // 允许 red_led_pin 与 relay_pin 共用（部分插座硬件将红灯并联在继电器脚上），
+        // 但禁止其它任何两个已启用引脚冲突，避免把输出脚配置成按键输入或短路。
+        auto conflict = [](int8_t a, int8_t b) { return a >= 0 && a == b; };
+        if (conflict(relay_pin, blue_led_pin) ||
+            conflict(relay_pin, button_pin) ||
+            conflict(blue_led_pin, red_led_pin) ||
+            conflict(blue_led_pin, button_pin) ||
+            conflict(red_led_pin, button_pin)) {
+            return false;
+        }
+        return true;
     }
 };
 
@@ -448,6 +462,7 @@ public:
 
         if (mqtt_connected) {
             disconnected_tracked_ = false;
+            offline_takeover_reached_ = false;
             autonomous_mode_ = false;
             reconnect_guard_active(now_ms);
             return changed;
@@ -455,11 +470,18 @@ public:
 
         if (!disconnected_tracked_) {
             disconnected_tracked_ = true;
+            offline_takeover_reached_ = false;
             disconnected_since_ms_ = now_ms;
         }
 
-        uint32_t offline_ms = elapsed_since(now_ms, disconnected_since_ms_);
-        if (offline_ms < kOfflineTakeoverMs || pulse_active_) {
+        if (!offline_takeover_reached_) {
+            uint32_t offline_ms = elapsed_since(now_ms, disconnected_since_ms_);
+            if (offline_ms < kOfflineTakeoverMs) {
+                return changed;
+            }
+            offline_takeover_reached_ = true;
+        }
+        if (pulse_active_) {
             return changed;
         }
 
@@ -518,6 +540,7 @@ private:
     bool pulse_restore_on_ = false;
     uint32_t pulse_end_ms_ = 0;
     bool disconnected_tracked_ = false;
+    bool offline_takeover_reached_ = false;
     uint32_t disconnected_since_ms_ = 0;
     bool wifi_connecting_fast_ = true;
     bool button_override_unsynced_ = false;
@@ -531,6 +554,7 @@ public:
     uint32_t current_mqtt_backoff_ms() const { return mqtt_backoff_ms_; }
 
     void on_mqtt_connected(uint32_t now_ms) {
+        attempted_once_ = false;
         mqtt_backoff_ms_ = kMinBackoffMs;
         mqtt_down_tracked_ = false;
         wifi_down_tracked_ = false;
@@ -550,6 +574,10 @@ public:
     }
 
     void observe_links(uint32_t now_ms, bool wifi_ok, bool mqtt_ok) {
+        if (wifi_reset_cooldown_active_ &&
+            elapsed_since(now_ms, last_wifi_reset_ms_) >= kWifiResetCooldownMs) {
+            wifi_reset_cooldown_active_ = false;
+        }
         if (wifi_ok) {
             wifi_down_tracked_ = false;
         } else if (!wifi_down_tracked_) {
@@ -567,9 +595,11 @@ public:
 
     bool should_reset_wifi(uint32_t now_ms, bool wifi_ok, bool mqtt_ok) {
         if (mqtt_ok) return false;
-        if (wifi_reset_cooldown_active_ &&
-            elapsed_since(now_ms, last_wifi_reset_ms_) < kWifiResetCooldownMs) {
-            return false;
+        if (wifi_reset_cooldown_active_) {
+            if (elapsed_since(now_ms, last_wifi_reset_ms_) < kWifiResetCooldownMs) {
+                return false;
+            }
+            wifi_reset_cooldown_active_ = false;
         }
         bool trigger = false;
         if (!wifi_ok && wifi_down_tracked_ &&

@@ -50,27 +50,34 @@ export function refreshMaintenance() {
 async function poll(gen, node) {
     // 定时器排好之后卡片才被折叠（或切了设备）：不要再多发这一次
     if (gen !== generation) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        setTimeout(() => poll(gen, node), 5000);
+        return;
+    }
     try {
         const res = await apiWater(`/api/maintenance/${encodeURIComponent(node)}?after=${cursor}`);
         if (gen !== generation) return;
         if (res.status === 404) return;
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.detail || data.error || `HTTP ${res.status}`);
         if (gen !== generation) return;
-        online = data.online;
+        const dev = data.device || {};
+        online = !!data.online;
         busy = uploadNode === node || ['sending', 'rebooting', 'verifying'].includes(data.job?.status);
         const job = data.job;
         document.getElementById('maintenance-status').textContent =
-            `${t(online ? 'maint_online' : 'maint_offline')} · ${data.device.board || '—'} · ${data.device.build || '—'}` +
+            `${t(online ? 'maint_online' : 'maint_offline')} · ${dev.board || '—'} · ${dev.build || '—'}` +
             (job ? `\n${t('maint_' + job.status)} (${job.sent}/${job.size})${job.error ? ': ' + job.error : ''}` : '');
         document.getElementById('maintenance-progress').value = job?.size ? Math.round(job.sent / job.size * 100) : 0;
         document.getElementById('maintenance-upload').disabled = busy || !online;
-        renderFeedback(data, node);
+        renderFeedback({ ...data, device: dev }, node);
         const log = document.getElementById('maintenance-log');
         // Server restart resets the cursor; next poll starts from zero.
-        if (data.cursor < cursor) { cursor = 0; log.textContent = ''; }
-        else cursor = data.cursor;
-        if (data.logs.length) {
+        if (typeof data.cursor === 'number') {
+            if (data.cursor < cursor) { cursor = 0; log.textContent = ''; }
+            else cursor = data.cursor;
+        }
+        if (Array.isArray(data.logs) && data.logs.length) {
             const atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 30;
             log.textContent = (log.textContent + data.logs.map(line =>
                 `[${new Date(line.time * 1000).toLocaleTimeString()}] ${line.text}\n`).join(''))
@@ -103,8 +110,8 @@ export async function uploadFirmware() {
         const res = await apiWater(`/api/maintenance/${encodeURIComponent(node)}/firmware`, {
             method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: file,
         });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.detail || data.error || `HTTP ${res.status}`);
         if (gen === generation) label.textContent = t('maint_sending');
     } catch (error) {
         if (gen === generation) {

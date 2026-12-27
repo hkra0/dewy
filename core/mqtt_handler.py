@@ -83,18 +83,49 @@ def on_mqtt_connect(client, userdata, flags, reason_code, properties):
             level=logging.ERROR,
         )
 
+# 明确属于数值测量量的键：即便在 metrics 白名单内也拒收字符串或非有限浮点，
+# 防止伪造 MQTT 报文向前端注入恶意 HTML 字符串或 NaN/Inf 破坏 JSON 序列化。
+_NUMERIC_ONLY_METRICS = frozenset({
+    "temperature", "humidity", "soil_moisture", "soil_adc_raw",
+    "pressure", "voltage", "current", "water_temp",
+    "feeding_score", "fed", "skipped",
+})
+
+
 def _extract_readings(node_id, payload):
     """从节点上报的 JSON 里取出测量值。
 
-    默认收下所有数值字段——ESP32 上换个传感器、多报一个量，不该还要改这里。
-    节点配置里写了 metrics 时以它为准，用来挡掉 rssi、uptime 之类的自身状态量。
+    默认收下所有有限数值字段——ESP32 上换个传感器、多报一个量，不该还要改这里。
+    节点配置里写了 metrics 时以它为准，用来挡掉 rssi、uptime 之类的自身状态量，
+    同时校验值类型与有限性，拒绝非有限浮点、嵌套对象以及数值字段里的字符串载荷。
     """
     declared = state.hardware_manager.mqtt_nodes.get(node_id, {}).get("metrics")
     if declared:
-        return {k: payload[k] for k in declared if k in payload}
+        out = {}
+        for k in declared:
+            if k not in payload:
+                continue
+            v = payload[k]
+            if v is None:
+                out[k] = None
+            elif isinstance(v, bool):
+                if k not in _NUMERIC_ONLY_METRICS:
+                    out[k] = v
+            elif isinstance(v, (int, float)):
+                if math.isfinite(v):
+                    out[k] = v
+            elif isinstance(v, str):
+                if k not in _NUMERIC_ONLY_METRICS:
+                    out[k] = v[:128]
+        return out
 
-    return {k: v for k, v in payload.items()
-            if k not in SNAPSHOT_METADATA and isinstance(v, (int, float)) and not isinstance(v, bool)}
+    return {
+        k: v for k, v in payload.items()
+        if k not in SNAPSHOT_METADATA
+        and isinstance(v, (int, float))
+        and not isinstance(v, bool)
+        and math.isfinite(v)
+    }
 
 
 def update_node_snapshot(node_id, data, received_at=None):

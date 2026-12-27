@@ -6,14 +6,27 @@
 // 业务模块一律走 apiGet / apiWater，不要再自己拼 headers。
 import { getViewerKey, getWaterKey } from './state.js';
 
-// 合并调用方自带的 header，鉴权头优先，不允许被覆盖。
-function withAuth(init, name, value) {
-    return { ...init, headers: { ...(init.headers || {}), [name]: value } };
+// 合并调用方自带的 header，鉴权头优先，不允许被覆盖；并补充默认超时信号防止隧道卡死。
+function isSlowPath(path) {
+    return typeof path === 'string' && (
+        path.includes('/firmware')
+        || path.startsWith('/api/photo/retake')
+        || path.startsWith('/api/photos/export')
+        || (path.startsWith('/api/image') && path.includes('live=true'))
+    );
+}
+
+function withAuth(path, init, name, value) {
+    const opts = { ...init, headers: { ...(init.headers || {}), [name]: value } };
+    if (!opts.signal && typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+        opts.signal = AbortSignal.timeout(isSlowPath(path) ? 90000 : 25000);
+    }
+    return opts;
 }
 
 /** 只读端点。返回原始 Response，由调用方决定 json() / blob()。 */
 export function apiGet(path, init = {}) {
-    return fetch(path, withAuth(init, 'X-Viewer-Key', getViewerKey()));
+    return fetch(path, withAuth(path, init, 'X-Viewer-Key', getViewerKey()));
 }
 
 /** 只读/Viewer 权限端点的 JSON POST（如 /api/photos/export）。 */
@@ -28,7 +41,7 @@ export function apiViewerPost(path, body) {
 
 /** 高危端点（浇水 / 切灯 / 配置读写）。 */
 export function apiWater(path, init = {}) {
-    return fetch(path, withAuth(init, 'x-water-key', getWaterKey() || ''));
+    return fetch(path, withAuth(path, init, 'x-water-key', getWaterKey() || ''));
 }
 
 /** 高危端点的 JSON POST。 */

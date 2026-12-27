@@ -2,10 +2,14 @@ import copy
 import json
 import logging
 import os
+import shutil
+import tempfile
+import threading
 
 import core.state as state
 
 logger = logging.getLogger(__name__)
+_config_lock = threading.RLock()
 
 DEFAULT_CONFIG = {
     # 自动浇水按节点分段：{node_id: {...WATER_DEFAULTS}}。每盆植物的触发线、
@@ -80,7 +84,10 @@ def _merge_water_defaults(cfg):
         hour = flat.pop("hour")
         flat.setdefault("start_hour", hour)
     if flat:
-        waters.setdefault(flat.pop("node_id", "main"), {}).update(flat)
+        node_key = flat.pop("node_id", "main")
+        if not isinstance(node_key, str) or not node_key.strip():
+            node_key = "main"
+        waters.setdefault(node_key, {}).update(flat)
 
     hm = getattr(state, "hardware_manager", None)
     actuators = getattr(hm, "actuators", None)
@@ -92,8 +99,9 @@ def _merge_water_defaults(cfg):
                 waters.setdefault(node_id, {} if node_id == "main" else {"enabled": False})
 
     for node_cfg in waters.values():
-        for k, v in WATER_DEFAULTS.items():
-            node_cfg.setdefault(k, v)
+        if isinstance(node_cfg, dict):
+            for k, v in WATER_DEFAULTS.items():
+                node_cfg.setdefault(k, v)
     cfg["auto_water"] = waters
 
 
@@ -113,7 +121,10 @@ def _merge_light_defaults(cfg):
     # 的配置套进 main 名下。
     flat = {k: lights.pop(k) for k in list(lights) if not isinstance(lights[k], dict)}
     if flat:
-        lights.setdefault(flat.pop("node_id", "main"), {}).update(flat)
+        node_key = flat.pop("node_id", "main")
+        if not isinstance(node_key, str) or not node_key.strip():
+            node_key = "main"
+        lights.setdefault(node_key, {}).update(flat)
 
     hm = getattr(state, "hardware_manager", None)
     actuators = getattr(hm, "actuators", None)
@@ -134,31 +145,41 @@ def _merge_light_defaults(cfg):
 global_config = copy.deepcopy(DEFAULT_CONFIG)
 
 def merge_defaults(cfg):
-    """把 DEFAULT_CONFIG 里缺失的键补进 cfg（就地修改并返回）。
+    """把 DEFAULT_CONFIG 里缺失或类型损坏的键补进 cfg（就地修改并返回）。
 
     读盘与写入都要走一遍：**前端只提交它自己渲染的那几段**，
     没有 UI 的段（以及新版本刚加的字段）不会出现在请求体里。
     不补的话一次保存就能让 global_config 少掉整个 daily_photo 段，
     后台循环下一轮直接 KeyError——而且要重启才能恢复。
     """
+    if not isinstance(cfg, dict):
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+
     for k, v in DEFAULT_CONFIG.items():
-        if k not in cfg:
+        if k not in cfg or (isinstance(v, dict) and not isinstance(cfg[k], dict)):
             cfg[k] = copy.deepcopy(v)
-        elif isinstance(v, dict) and isinstance(cfg[k], dict):
+        elif isinstance(v, dict):
             for subk, subv in v.items():
-                if subk not in cfg[k]: cfg[k][subk] = subv
+                if subk not in cfg[k] or cfg[k][subk] is None:
+                    cfg[k][subk] = copy.deepcopy(subv)
 
     _merge_water_defaults(cfg)
     _merge_light_defaults(cfg)
 
     # ---- 远程节点设置默认值填充 ----
     if hasattr(state, "hardware_manager") and getattr(state.hardware_manager, "mqtt_nodes", None):
-        ns = cfg.setdefault("node_settings", {})
+        ns = cfg.get("node_settings")
+        if not isinstance(ns, dict):
+            ns = {}
+            cfg["node_settings"] = ns
         for node_id, node_info in state.hardware_manager.mqtt_nodes.items():
             schema = node_info.get("settings_schema", {})
-            if not schema:
+            if not isinstance(schema, dict) or not schema:
                 continue
-            node_cfg = ns.setdefault(node_id, {})
+            node_cfg = ns.get(node_id)
+            if not isinstance(node_cfg, dict):
+                node_cfg = {}
+                ns[node_id] = node_cfg
             # Existing nodes stay daily. Only a newly configured node receives its
             # schema's explicit policy; defaults must not silently change a deployment.
             if node_cfg and "feeding_mode" in schema and "feeding_mode" not in node_cfg:
@@ -176,23 +197,78 @@ def merge_defaults(cfg):
     return cfg
 
 
+def _read_config_dict(path):
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        raise ValueError(f"配置文件顶层必须是 JSON 对象，实际为 {type(data).__name__}")
+    return data
+
+
 def load_config():
     global global_config
-    if os.path.exists(state.CONFIG_FILE):
-        try:
-            with open(state.CONFIG_FILE, "r") as f:
-                global_config = merge_defaults(json.load(f))
-        except (OSError, ValueError) as e:
-            # 配置文件损坏或不可读：保留内存里的默认值继续跑，不要让服务起不来
-            logger.error("配置文件 %s 读取失败，沿用默认配置: %s", state.CONFIG_FILE, e)
-    else:
-        save_config(global_config)
+    with _config_lock:
+        cfg_file = state.CONFIG_FILE
+        bak_file = cfg_file + ".bak"
+        if os.path.exists(cfg_file):
+            try:
+                global_config = merge_defaults(_read_config_dict(cfg_file))
+                return
+            except (OSError, ValueError) as e:
+                logger.error("配置文件 %s 读取失败: %s", cfg_file, e)
+                if os.path.exists(bak_file):
+                    try:
+                        global_config = merge_defaults(_read_config_dict(bak_file))
+                        logger.warning("已从备份配置 %s 恢复配置", bak_file)
+                        return
+                    except (OSError, ValueError) as be:
+                        logger.error("备份配置 %s 同样无法读取: %s", bak_file, be)
+                logger.error("沿用默认配置继续运行（请检查 %s）", cfg_file)
+                global_config = merge_defaults(copy.deepcopy(DEFAULT_CONFIG))
+        elif os.path.exists(bak_file):
+            try:
+                global_config = merge_defaults(_read_config_dict(bak_file))
+                logger.warning("主配置文件缺失，已从备份 %s 恢复", bak_file)
+                save_config(global_config)
+                return
+            except (OSError, ValueError) as be:
+                logger.error("备份配置 %s 读取失败，改用默认配置: %s", bak_file, be)
+                save_config(global_config)
+        else:
+            save_config(global_config)
+
 
 def save_config(cfg):
     global global_config
-    global_config = merge_defaults(cfg)
-    try:
-        with open(state.CONFIG_FILE, "w") as f: json.dump(cfg, f, indent=4)
-    except (OSError, TypeError) as e:
-        # 落盘失败不影响本次运行（内存里已生效），但重启会丢，必须让用户看见
-        logger.error("配置写入 %s 失败，重启后将丢失: %s", state.CONFIG_FILE, e)
+    with _config_lock:
+        merged = merge_defaults(cfg)
+        global_config = merged
+        cfg_file = state.CONFIG_FILE
+        bak_file = cfg_file + ".bak"
+        parent = os.path.dirname(cfg_file) or "."
+        try:
+            os.makedirs(parent, exist_ok=True)
+            serialized = json.dumps(merged, indent=4, ensure_ascii=False)
+            # 先验证旧主文件完好再备份，防止把已损坏的 config.json 覆盖进 .bak
+            if os.path.exists(cfg_file) and os.path.getsize(cfg_file) > 0:
+                try:
+                    _read_config_dict(cfg_file)
+                    shutil.copy2(cfg_file, bak_file)
+                except (OSError, ValueError):
+                    pass
+            fd, tmp_path = tempfile.mkstemp(dir=parent, prefix=".config-", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(serialized)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_path, cfg_file)
+            except OSError:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+                raise
+        except (OSError, TypeError, ValueError) as e:
+            # 落盘失败不影响本次运行（内存里已生效），但重启会丢，必须让用户看见
+            logger.error("配置写入 %s 失败，重启后将丢失: %s", cfg_file, e)

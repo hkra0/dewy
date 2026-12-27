@@ -34,6 +34,9 @@ static RuntimeConfig* g_cfg = nullptr;
 static PlugMqttPublishFn g_pub = nullptr;
 static PlugSaveRebootFn g_reboot = nullptr;
 static PlugPinsUpdatedFn g_pins_cb = nullptr;
+static PlugTelemetryFn g_tel_fn = nullptr;
+// 放静态存储而非 4KB ESP8266 cont 栈上，避免 OTA 写片 + BearSSL + JSON 叠加爆栈
+static uint8_t g_ota_chunk_buf[800]{};
 
 static char g_boot_id[17]{};
 static uint32_t g_last_heartbeat_ms = 0;
@@ -273,11 +276,13 @@ bool plug_maint_ota_active() {
 void plug_maint_init(RuntimeConfig& cfg,
                      PlugMqttPublishFn pub_fn,
                      PlugSaveRebootFn reboot_fn,
-                     PlugPinsUpdatedFn pins_cb) {
+                     PlugPinsUpdatedFn pins_cb,
+                     PlugTelemetryFn tel_fn) {
     g_cfg = &cfg;
     g_pub = pub_fn;
     g_reboot = reboot_fn;
     g_pins_cb = pins_cb;
+    g_tel_fn = tel_fn;
 
     // 运行时读取 Flash 标记首字节，强制链接器将完整身份标记保留进最终 .bin
     volatile uint8_t keep = pgm_read_byte(kDewyPlugMarkers);
@@ -290,8 +295,7 @@ void plug_maint_init(RuntimeConfig& cfg,
     bytes_to_hex(raw, sizeof(raw), g_boot_id);
 }
 
-void plug_maint_on_connected(const PlugTelemetry& tel) {
-    (void)tel;
+void plug_maint_on_connected() {
     if (!plug_maint_enabled()) return;
     // 连上后按 400ms 错峰发三个单 MSS 小包（身份 → 配置 → 遥测），全程不触发多段大包
     uint32_t now = millis();
@@ -306,8 +310,8 @@ void plug_maint_notify_schedule_changed() {
     g_pending_config_sync = true;
 }
 
-void plug_maint_handle_message(const uint8_t* payload, size_t length, const PlugTelemetry& tel) {
-    if (!plug_maint_enabled() || !payload || length == 0 || length > 2000) return;
+void plug_maint_handle_message(const uint8_t* payload, size_t length) {
+    if (!plug_maint_enabled() || !payload || length == 0 || length > 2000 || !g_tel_fn) return;
 
     JsonDocument env;
     if (deserializeJson(env, payload, length)) return;
@@ -329,14 +333,14 @@ void plug_maint_handle_message(const uint8_t* payload, size_t length, const Plug
     const char* session = cmd["session"] | "";
 
     if (strcmp(op, "ping") == 0) {
-        publish_identity_report(tel, "ping", session);
+        publish_identity_report(g_tel_fn(millis()), "ping", session);
         g_sync_stage = 2;
         g_sync_next_ms = millis() + 300u;
         return;
     }
 
-    // 写操作与 OTA 必须绑定当前 boot_id，防止旧指令重放
-    if (boot[0] && strcmp(boot, g_boot_id) != 0) {
+    // 所有写操作与 OTA 必须携带非空且匹配的当前 boot_id，防止旧指令或空 boot 重放
+    if (!boot[0] || strcmp(boot, g_boot_id) != 0) {
         publish_ota_ack(op, session, -1, "boot_id_mismatch");
         return;
     }
@@ -382,7 +386,7 @@ void plug_maint_handle_message(const uint8_t* payload, size_t length, const Plug
         if (g_pins_cb) g_pins_cb();
         plug_log.logf("Saved pins R=%d B=%d D=%d K=%d",
                       next.relay_pin, next.blue_led_pin, next.red_led_pin, next.button_pin);
-        PlugTelemetry updated = tel;
+        PlugTelemetry updated = g_tel_fn(millis());
         updated.pins = next;
         publish_config_report(updated, false, "set_pins", session);
         return;
@@ -398,16 +402,16 @@ void plug_maint_handle_message(const uint8_t* payload, size_t length, const Plug
     }
 
     if (strcmp(op, "abort") == 0) {
+        if (g_ota_active && session[0] && g_ota_session != session) {
+            publish_ota_ack("abort", session, -1, "session_mismatch");
+            return;
+        }
         abort_ota_local("remote_abort");
         publish_ota_ack("abort", session, 0);
         return;
     }
 
     if (strcmp(op, "begin") == 0) {
-        if (strcmp(boot, g_boot_id) != 0) {
-            publish_ota_ack("begin", session, 0, "boot_id_mismatch");
-            return;
-        }
         const char* target = cmd["target"] | "";
         const char* board = cmd["board"] | "";
         const char* md5 = cmd["md5"] | "";
@@ -428,8 +432,13 @@ void plug_maint_handle_message(const uint8_t* payload, size_t length, const Plug
         }
         if (g_ota_active) abort_ota_local("superseded");
 
-        if (!Update.begin(size, U_FLASH) || !Update.setMD5(md5)) {
+        if (!Update.begin(size, U_FLASH)) {
             publish_ota_ack("begin", session, 0, "update_begin_failed");
+            return;
+        }
+        if (!Update.setMD5(md5)) {
+            Update.end();
+            publish_ota_ack("begin", session, 0, "update_md5_failed");
             return;
         }
         br_sha256_init(&g_ota_sha_ctx);
@@ -445,14 +454,17 @@ void plug_maint_handle_message(const uint8_t* payload, size_t length, const Plug
     }
 
     if (strcmp(op, "chunk") == 0) {
-        if (!g_ota_active || g_ota_session != session || strcmp(boot, g_boot_id) != 0) {
+        if (!g_ota_active || g_ota_session != session) {
             publish_ota_ack("chunk", session, -1, "no_active_session");
             return;
         }
-        uint32_t offset = cmd["offset"] | 0u;
+        if (!cmd["offset"].is<uint32_t>()) {
+            publish_ota_ack("chunk", session, static_cast<int32_t>(g_ota_offset), "missing_offset");
+            return;
+        }
+        uint32_t offset = cmd["offset"].as<uint32_t>();
         const char* b64 = cmd["data"] | "";
-        uint8_t buf[800];
-        int decoded = base64_decode(b64, strlen(b64), buf, sizeof(buf));
+        int decoded = base64_decode(b64, strlen(b64), g_ota_chunk_buf, sizeof(g_ota_chunk_buf));
         if (decoded <= 0) {
             publish_ota_ack("chunk", session, static_cast<int32_t>(g_ota_offset), "bad_base64");
             return;
@@ -468,19 +480,19 @@ void plug_maint_handle_message(const uint8_t* payload, size_t length, const Plug
             publish_ota_ack("chunk", session, static_cast<int32_t>(g_ota_offset), "offset_mismatch");
             return;
         }
-        if (Update.write(buf, static_cast<size_t>(decoded)) != static_cast<size_t>(decoded)) {
+        if (Update.write(g_ota_chunk_buf, static_cast<size_t>(decoded)) != static_cast<size_t>(decoded)) {
             abort_ota_local("flash_write_failed");
             publish_ota_ack("chunk", session, -1, "flash_write_failed");
             return;
         }
-        br_sha256_update(&g_ota_sha_ctx, buf, static_cast<size_t>(decoded));
+        br_sha256_update(&g_ota_sha_ctx, g_ota_chunk_buf, static_cast<size_t>(decoded));
         g_ota_offset += static_cast<uint32_t>(decoded);
         publish_ota_ack("chunk", session, static_cast<int32_t>(g_ota_offset));
         return;
     }
 
     if (strcmp(op, "end") == 0) {
-        if (!g_ota_active || g_ota_session != session || strcmp(boot, g_boot_id) != 0) {
+        if (!g_ota_active || g_ota_session != session) {
             publish_ota_ack("end", session, -1, "no_active_session");
             return;
         }
@@ -514,7 +526,7 @@ void plug_maint_handle_message(const uint8_t* payload, size_t length, const Plug
     }
 }
 
-void plug_maint_tick(uint32_t now_ms, bool mqtt_connected, const PlugTelemetry& tel) {
+void plug_maint_tick(uint32_t now_ms, bool mqtt_connected) {
     // 总是取最新 millis()，防止同轮内前面回调耗时推进了时间戳导致下溢
     now_ms = millis();
     if (g_pending_reboot && static_cast<int32_t>(now_ms - g_reboot_at_ms) >= 0) {
@@ -528,7 +540,7 @@ void plug_maint_tick(uint32_t now_ms, bool mqtt_connected, const PlugTelemetry& 
         abort_ota_local("idle_timeout");
     }
 
-    if (!plug_maint_enabled() || !mqtt_connected) return;
+    if (!plug_maint_enabled() || !mqtt_connected || !g_tel_fn) return;
     if (hardware_button_busy(now_ms)) return;
 
     // OTA 期间不额外发送同步、日志与心跳，把全部空口留给分片与 185B 精简 ACK
@@ -540,6 +552,7 @@ void plug_maint_tick(uint32_t now_ms, bool mqtt_connected, const PlugTelemetry& 
             uint8_t stage = g_sync_stage;
             g_last_heartbeat_ms = millis();
             g_last_log_pop_ms = g_last_heartbeat_ms;
+            PlugTelemetry tel = g_tel_fn(g_last_heartbeat_ms);
             if (stage == 1) {
                 g_sync_stage = 2;
                 g_sync_next_ms = g_last_heartbeat_ms + 400u;
@@ -560,7 +573,7 @@ void plug_maint_tick(uint32_t now_ms, bool mqtt_connected, const PlugTelemetry& 
     if (g_pending_config_sync) {
         g_pending_config_sync = false;
         g_last_heartbeat_ms = millis();
-        publish_config_report(tel);
+        publish_config_report(g_tel_fn(g_last_heartbeat_ms));
         return;
     }
 
@@ -570,7 +583,7 @@ void plug_maint_tick(uint32_t now_ms, bool mqtt_connected, const PlugTelemetry& 
         if (plug_log.pop(line, sizeof(line))) {
             g_last_log_pop_ms = millis();
             g_last_heartbeat_ms = g_last_log_pop_ms;
-            publish_compact_report(tel, line);
+            publish_compact_report(g_tel_fn(g_last_log_pop_ms), line);
             return;
         }
     }
@@ -578,6 +591,7 @@ void plug_maint_tick(uint32_t now_ms, bool mqtt_connected, const PlugTelemetry& 
     // 每 10 秒发一次单 MSS 精简心跳；每 60 秒轮流补发身份/配置单 MSS 包，供服务端重启后自愈
     if (plug::elapsed_since(now_ms, g_last_heartbeat_ms) >= 10000u) {
         g_last_heartbeat_ms = millis();
+        PlugTelemetry tel = g_tel_fn(g_last_heartbeat_ms);
         if (plug::elapsed_since(now_ms, g_last_meta_sync_ms) >= 60000u) {
             g_last_meta_sync_ms = g_last_heartbeat_ms;
             if (g_meta_sync_config_next) {

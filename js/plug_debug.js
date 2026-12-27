@@ -37,13 +37,14 @@ function setFeedback(msg) {
 function renderGpioGrid(safePins, gpio) {
     const grid = document.getElementById('plug-gpio-grid');
     if (!grid) return;
-    const pins = Array.isArray(safePins) && safePins.length ? safePins : [0, 2, 4, 5, 12, 13, 14, 15, 16];
+    const rawPins = Array.isArray(safePins) && safePins.length ? safePins : [0, 2, 4, 5, 12, 13, 14, 15, 16];
+    const pins = rawPins.map(p => Number(p)).filter(p => Number.isInteger(p) && p >= 0 && p <= 39);
     const snap = gpio || {};
     grid.innerHTML = pins.map(pin => {
         const lvl = snap[String(pin)];
         const badge = lvl === 1 ? 'HIGH' : (lvl === 0 ? 'LOW' : '--');
         return `<div class="plug-gpio-item">` +
-            `<span class="plug-gpio-label">GPIO${pin} <b>${badge}</b></span>` +
+            `<span class="plug-gpio-label">GPIO${escapeHtml(pin)} <b>${badge}</b></span>` +
             `<span class="plug-gpio-btns">` +
             `<button type="button" class="plug-mini-btn" onclick="plugPulseGpio(${pin}, true)" ${online ? '' : 'disabled'}>H 2s</button>` +
             `<button type="button" class="plug-mini-btn" onclick="plugPulseGpio(${pin}, false)" ${online ? '' : 'disabled'}>L 2s</button>` +
@@ -157,20 +158,26 @@ export function refreshPlugDebug() {
 
 async function poll(gen, node) {
     if (gen !== generation) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        setTimeout(() => poll(gen, node), 5000);
+        return;
+    }
     try {
         const res = await apiWater(`/api/light-plug/${encodeURIComponent(node)}?after=${cursor}`);
         if (gen !== generation) return;
         if (res.status === 404) return;
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.detail || data.error || `HTTP ${res.status}`);
         if (gen !== generation) return;
 
         renderStatus(data, node);
         const log = document.getElementById('plug-debug-log');
         if (log) {
-            if (data.cursor < cursor) { cursor = 0; log.textContent = ''; }
-            else cursor = data.cursor;
-            if (data.logs && data.logs.length) {
+            if (typeof data.cursor === 'number') {
+                if (data.cursor < cursor) { cursor = 0; log.textContent = ''; }
+                else cursor = data.cursor;
+            }
+            if (Array.isArray(data.logs) && data.logs.length) {
                 const atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 30;
                 log.textContent = (log.textContent + data.logs.map(line =>
                     `[${new Date(line.time * 1000).toLocaleTimeString()}] ${line.text}\n`).join(''))
@@ -180,8 +187,14 @@ async function poll(gen, node) {
         }
     } catch (err) {
         if (gen !== generation) return;
+        online = false;
         const statusEl = document.getElementById('plug-debug-status');
         if (statusEl) statusEl.textContent = err.message;
+        const uploadBtn = document.getElementById('plug-firmware-upload');
+        if (uploadBtn) uploadBtn.disabled = true;
+        document.querySelectorAll('#cfg-plug-debug-card [data-plug-online-only]').forEach(btn => {
+            btn.disabled = true;
+        });
     }
     if (gen === generation) {
         setTimeout(() => poll(gen, node), 2000);
@@ -243,9 +256,10 @@ export async function plugAction(op) {
 }
 
 export async function uploadPlugFirmware() {
+    if (busy || !online || !getWaterKey()) return;
     const node = state.currentDevice;
     const file = document.getElementById('plug-firmware-file')?.files?.[0];
-    if (!file || file.size < 256 || file.size > 1024 * 1024) {
+    if (!file || !file.name.toLowerCase().endsWith('.bin') || file.size < 256 || file.size > 1024 * 1024) {
         showToast(t('plug_ota_select'), 'error');
         return;
     }

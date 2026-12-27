@@ -12,9 +12,10 @@
             连续几个脉冲湿度不动则判为水泵空转，提前停泵并提醒
 """
 
+from contextlib import nullcontext
 import logging
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import core.state as state
 import core.config as config
@@ -36,9 +37,27 @@ SUPPLY_RESPONSIVE_RISE = 10.0   # 该节点历史瞬时上升达到此值，才�
 SUPPLY_SETTLE_HOURS = 3.0       # 探头滞后的节点，要等水渗到探头之后才能下结论
 SUPPLY_LOOKBACK = 10
 
-# "几天后浇水"要翻几十天的历史，而前端 30 秒轮询一次、归档 10 分钟才一条。
+# "几天后浇水"与"水泵空转"要翻历史表，而前端 30 秒轮询一次、归档 10 分钟才一条。
 FORECAST_CACHE_SEC = 600
+ALERTS_CACHE_SEC = 120
 _forecast_cache = {}
+_alerts_cache = {}
+
+
+def _db_scope():
+    """在真实 DAL 下复用单连接，兼容单测里的桩模块。"""
+    get_conn = getattr(db, "get_conn", None)
+    return get_conn() if callable(get_conn) else nullcontext()
+
+
+def _pump_trigger_kwargs(node_id, pump_id):
+    """若该节点水泵是 MQTT 执行器（带字符串 topic），附带 mqtt_client；本地继电器不传。"""
+    hm = getattr(state, "hardware_manager", None)
+    get_act = getattr(hm, "get_actuator", None)
+    act = get_act(node_id, pump_id) if callable(get_act) else None
+    if isinstance(getattr(act, "topic", None), str):
+        return {"mqtt_client": state.global_mqtt_client}
+    return {}
 
 
 def water_config(node_id):
@@ -72,7 +91,7 @@ def season_status(node_id):
     那是用户为生长期设定的值，休眠期实际用的更低。
     查库失败时退回用户设定的原值：季节调节是锦上添花，不能因此浇不了水。
     """
-    cfg = water_config(node_id)
+    cfg = water_config(node_id) or config.WATER_DEFAULTS
     mean = None
     try:
         mean = season.mean_temperature(db.query_daily_temperature(node_id, season.WINDOW_DAYS))
@@ -91,7 +110,7 @@ def lowest_recent_target(node_id, days):
 
     只看今天不够：开春刚恢复生长期时，统计窗口里仍全是冬天控水的读数。
     """
-    cfg = water_config(node_id)
+    cfg = water_config(node_id) or config.WATER_DEFAULTS
     if cfg.get("season_mode", "grow") != "auto":
         return season.lines(cfg, season.current_activity(cfg, None))[1]
     daily = db.query_daily_temperature(node_id, days + season.WINDOW_DAYS)
@@ -102,18 +121,26 @@ def lowest_recent_target(node_id, days):
 def watering_forecast(node_id):
     """预计还有几天自动浇水；不会自动浇或没有先例可循时返回 None。"""
     cfg = water_config(node_id)
+    if cfg is None or not cfg.get("enabled", False):
+        return None
     soil = (state.local_latest_data.get(node_id) or {}).get("soil_moisture")
-    if not cfg["enabled"] or soil is None or watering_block_reason(node_id):
+    if soil is None:
         return None
     now = time.monotonic()
     cached = _forecast_cache.get(node_id)
     if cached is None or now >= cached[0]:
-        # 最后一段是还没走完的这次：不能当先例，只取它的近期气温
-        *past, ongoing = db.query_dry_downs(node_id) or [[]]
-        cached = (now + FORECAST_CACHE_SEC, season_status(node_id)["threshold"],
-                  past, drying.recent_temperature(ongoing))
-        _forecast_cache[node_id] = cached
-    _, line, past, temp_now = cached
+        with _db_scope():
+            if watering_block_reason(node_id):
+                return None
+            # 最后一段是还没走完的这次：不能当先例，只取它的近期气温
+            *past, ongoing = db.query_dry_downs(node_id) or [[]]
+            cached = (now + FORECAST_CACHE_SEC, season_status(node_id)["threshold"],
+                      past, drying.recent_temperature(ongoing), False)
+            _forecast_cache[node_id] = cached
+    else:
+        if cached[4]:
+            return None
+    _, line, past, temp_now, _ = cached
     days = drying.days_until(past, soil, line, temp_now)
     return None if days is None else _wait_for_window(cfg, days, datetime.now())
 
@@ -153,8 +180,13 @@ def watering_forecasts():
 
 
 def clear_forecast_cache():
-    """配置变了（触发线、季节模式），下次轮询重新估算。"""
+    """配置、安全锁或浇水状态变化时清空下次浇水估算缓存。"""
     _forecast_cache.clear()
+
+
+def clear_alerts_cache():
+    """浇水、归档或配置变化时清空水泵空转告警缓存。"""
+    _alerts_cache.clear()
 
 
 def watering_safety_status(node_id):
@@ -192,10 +224,12 @@ def set_manual_emergency_stop(node_id, active):
         status = db.set_manual_watering_stop(node_id, active)
         pump_off_sent = None
         if active:
+            pump_id = pump_actuator_id(node_id)
             pump_off_sent = state.hardware_manager.trigger_actuator(
-                node_id, pump_actuator_id(node_id), state=False)
+                node_id, pump_id, state=False, **_pump_trigger_kwargs(node_id, pump_id))
             if not pump_off_sent:
                 logger.critical("人工急停已落库，但水泵 OFF 命令下发失败 (Node: %s)", node_id)
+        clear_forecast_cache()
         logger.warning("水泵人工急停 %s (Node: %s)", "已启用" if active else "已解除", node_id)
     return {**status, "pump_off_sent": pump_off_sent}
 
@@ -234,6 +268,7 @@ def evaluate_soil_sensor_safety(node_id, soil_pct, previous_soil=None):
         count += 1
         if count >= recovery_samples:
             status = db.clear_soil_sensor_interlock(node_id)
+            clear_forecast_cache()
             logger.warning(
                 "土壤传感器连续 %d 轮恢复（当前 %.1f%%），已解除自动联锁 (Node: %s)",
                 recovery_samples, soil_pct, node_id)
@@ -250,10 +285,12 @@ def evaluate_soil_sensor_safety(node_id, soil_pct, previous_soil=None):
         reason = (f"soil_drop:{previous_soil:.1f}->{soil_pct:.1f};"
                   f"air_threshold={air_threshold:.1f}")
         status = db.latch_soil_sensor_interlock(node_id, reason)
+        clear_forecast_cache()
         # 与人工急停相同，联锁先落库再尝试 OFF；失败也不能放行后续脉冲。
+        pump_id = pump_actuator_id(node_id)
         with state.watering_lock:
             pump_off_sent = state.hardware_manager.trigger_actuator(
-                node_id, pump_actuator_id(node_id), state=False)
+                node_id, pump_id, state=False, **_pump_trigger_kwargs(node_id, pump_id))
         if not pump_off_sent:
             logger.critical("传感器联锁已落库，但水泵 OFF 命令下发失败 (Node: %s)", node_id)
         logger.error(
@@ -283,9 +320,11 @@ def can_water_now(node_id, min_interval_hours=12):
     """距上次浇水是否已超过最小间隔。读库失败时返回 False（宁可不浇）。"""
     try:
         last_ts = db.query_last_watering_time(node_id)
-        if not last_ts: return True
+        if not last_ts:
+            return True
         last_utc = datetime.strptime(last_ts, "%Y-%m-%d %H:%M:%S")
-        diff_hours = (datetime.utcnow() - last_utc).total_seconds() / 3600
+        now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+        diff_hours = (now_utc - last_utc).total_seconds() / 3600
         return diff_hours > min_interval_hours
     except Exception:
         logger.exception("浇水间隔判定失败，本次不浇水")
@@ -309,11 +348,14 @@ def trigger_watering(node_id, soil_before, duration=None,
             logger.warning("水泵处于安全锁定状态（%s），拒绝浇水 (Node: %s)", reason, node_id)
             return False
         logger.info("💦 开启水泵 (Node: %s), 时长: %ss", node_id, duration)
-        success = state.hardware_manager.trigger_actuator(node_id, pump_id, duration=duration)
+        success = state.hardware_manager.trigger_actuator(
+            node_id, pump_id, duration=duration, **_pump_trigger_kwargs(node_id, pump_id))
 
     if success:
         db.insert_watering(node_id, duration, soil_before,
                            pulse_count=pulse_count, soil_after=soil_after)
+        clear_alerts_cache()
+        clear_forecast_cache()
         return True
     else:
         logger.error("❌ 浇水失败：节点 %s 未配置 %s 继电器或硬件异常", node_id, pump_id)
@@ -362,36 +404,45 @@ def watering_supply_status(node_id, model=None):
     """
     failed = []
     until = None
-    for session in db.query_recent_auto_waterings(node_id, limit=SUPPLY_LOOKBACK):
-        peak = db.query_peak_soil(node_id, session["timestamp"], until)
-        highest = session["after"] if peak is None else max(session["after"], peak)
-        if highest - session["before"] >= SUPPLY_MIN_RISE:
-            break
-        failed.append(session)
-        until = session["timestamp"]
+    with _db_scope():
+        for session in db.query_recent_auto_waterings(node_id, limit=SUPPLY_LOOKBACK):
+            peak = db.query_peak_soil(node_id, session["timestamp"], until)
+            highest = session["after"] if peak is None else max(session["after"], peak)
+            if highest - session["before"] >= SUPPLY_MIN_RISE:
+                break
+            failed.append(session)
+            until = session["timestamp"]
 
-    ok = {"suspected": False, "since": None, "sessions": 0}
-    if not failed:
-        return ok
-    if len(failed) == 1 and failed[0]["age_hours"] < SUPPLY_SETTLE_HOURS:
-        # 刚浇完就没动静：探头跟得上的节点可以直接下结论，滞后的还要再等等
-        if model is None:
-            model = _response_model(node_id, water_config(node_id) or {})
-        if not _is_responsive(model):
+        ok = {"suspected": False, "since": None, "sessions": 0}
+        if not failed:
             return ok
+        if len(failed) == 1 and failed[0]["age_hours"] < SUPPLY_SETTLE_HOURS:
+            # 刚浇完就没动静：探头跟得上的节点可以直接下结论，滞后的还要再等等
+            if model is None:
+                model = _response_model(node_id, water_config(node_id) or {})
+            if not _is_responsive(model):
+                return ok
     return {"suspected": True, "since": failed[-1]["epoch"], "sessions": len(failed)}
 
 
 def watering_alerts():
     """所有疑似空转的节点，供前端提醒。单个节点查询失败不影响其它。"""
     alerts = {}
+    now = time.monotonic()
+    db_sig = (getattr(state, "DB_FILE", None), id(db.query_recent_auto_waterings), id(db.query_peak_soil))
     for node_id in water_nodes():
-        try:
-            status = watering_supply_status(node_id)
-        except Exception as e:
-            log_failure(logger, f"water:supply:{node_id}",
-                        "水泵空转状态查询失败 (Node: %s): %s", node_id, e)
-            continue
+        cache_key = (node_id, db_sig)
+        cached = _alerts_cache.get(cache_key)
+        if cached is not None and now < cached[0]:
+            status = cached[1]
+        else:
+            try:
+                status = watering_supply_status(node_id)
+            except Exception as e:
+                log_failure(logger, f"water:supply:{node_id}",
+                            "水泵空转状态查询失败 (Node: %s): %s", node_id, e)
+                continue
+            _alerts_cache[cache_key] = (now + ALERTS_CACHE_SEC, status)
         if status["suspected"]:
             alerts[node_id] = {"since": status["since"], "sessions": status["sessions"]}
     return alerts
@@ -448,7 +499,7 @@ def pulse_watering(node_id, soil_before):
             logger.info("💦 脉冲 %d/%d (Node: %s), 时长: %.1fs",
                         i + 1, max_pulses, node_id, duration)
             success = state.hardware_manager.trigger_actuator(
-                node_id, pump_id, duration=duration)
+                node_id, pump_id, duration=duration, **_pump_trigger_kwargs(node_id, pump_id))
         if not success:
             logger.error("❌ 脉冲 %d 泵启动失败，终止浇水", i + 1)
             break
@@ -504,6 +555,8 @@ def pulse_watering(node_id, soil_before):
     total_duration = round(pulse_count * duration, 2)
     db.insert_watering(node_id, total_duration, soil_before,
                        pulse_count=pulse_count, soil_after=soil_current)
+    clear_alerts_cache()
+    clear_forecast_cache()
 
     logger.info("📝 浇水完成 (Node: %s): %d 脉冲, 总时长 %.1fs, "
                 "湿度 %.1f%% → %s%%",

@@ -712,7 +712,7 @@ body {
 .form-action-btn.confirming {
     background: var(--danger);
     border-color: var(--danger);
-    color: var(--toast-text);
+    color: var(--on-danger);
 }
 
 /* 水泵急停按钮：现代扁平几何线框，高度与旁边滑动开关（24px/28px）紧凑统一 */
@@ -893,8 +893,11 @@ body {
     font-size: 11px;
     font-weight: 600;
     cursor: pointer;
-    outline: none;
     text-align: center;
+}
+
+.device-select:focus:not(:focus-visible) {
+    outline: none;
 }
 
 .device-select-caret {
@@ -917,8 +920,11 @@ body {
 .water-block summary {
     font-weight: 600;
     color: var(--text-muted);
-    outline: none;
     user-select: none;
+}
+
+.water-block summary:focus:not(:focus-visible) {
+    outline: none;
 }
 
 .water-row {
@@ -1129,14 +1135,14 @@ button.action-btn:active {
     justify-content: center;
 }
 
-.camera-container::before {
-    content: "Loading camera...";
+.camera-placeholder {
     position: absolute;
     color: var(--text-muted);
     font-size: 14px;
     font-weight: 500;
     z-index: 0;
     animation: pulse 1.5s infinite ease-in-out;
+    pointer-events: none;
 }
 
 @keyframes pulse {
@@ -1209,10 +1215,17 @@ button.action-btn:active {
 
 .toast.success {
     background: var(--accent);
+    color: var(--on-accent);
 }
 
 .toast.error {
     background: var(--danger);
+    color: var(--on-danger);
+}
+
+.toast.warning {
+    background: var(--metric-temp);
+    color: #ffffff;
 }
 
 @keyframes toastEnter {
@@ -1286,6 +1299,11 @@ input:checked+.slider:before {
     transform: translateX(20px);
 }
 
+.switch input:focus-visible + .slider {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+}
+
 /* Modal */
 #hd-modal {
     display: none;
@@ -1313,14 +1331,14 @@ input:checked+.slider:before {
 }
 
 #hd-status {
-    color: var(--text-main);
+    color: #ffffff;
     margin-bottom: 15px;
     font-size: 14px;
     font-weight: 500;
 }
 
 #hd-timestamp {
-    color: var(--text-muted);
+    color: rgba(255, 255, 255, 0.78);
     font-size: 12px;
     margin-top: 15px;
     font-weight: 500;
@@ -1569,7 +1587,7 @@ input:checked+.slider:before {
     letter-spacing: 0.2px;
 }
 
-.form-select {
+.modal-card .form-select {
     width: 100%;
     height: 36px;
     box-sizing: border-box;
@@ -1579,12 +1597,12 @@ input:checked+.slider:before {
     border-radius: var(--radius-sm);
     padding: 6px 10px;
     font-size: 13px;
-    outline: none;
     cursor: pointer;
     transition: border-color 0.2s;
 }
 
-.form-select:focus {
+.modal-card .form-select:focus:not(:focus-visible) {
+    outline: none;
     border-color: var(--accent);
 }
 
@@ -1703,6 +1721,9 @@ input:checked+.slider:before {
     cursor: pointer;
     transition: all 0.18s ease;
     border: 1px solid transparent;
+}
+
+.btn:focus:not(:focus-visible) {
     outline: none;
 }
 
@@ -1820,6 +1841,9 @@ input:checked+.slider:before {
     appearance: none;
     background: var(--border);
     border-radius: 2px;
+}
+
+.tl-slider:focus:not(:focus-visible) {
     outline: none;
 }
 
@@ -1848,6 +1872,9 @@ input:checked+.slider:before {
     padding: 4px 6px;
     font-size: 12px;
     cursor: pointer;
+}
+
+.tl-speed:focus:not(:focus-visible) {
     outline: none;
 }
 
@@ -1862,6 +1889,9 @@ input:checked+.slider:before {
     cursor: pointer;
     transition: all 0.2s;
     white-space: nowrap;
+}
+
+.tl-action-btn:focus:not(:focus-visible) {
     outline: none;
 }
 
@@ -2165,7 +2195,7 @@ input:checked+.slider:before {
     margin-top: 0;
 }
 .plug-sub-collapsible {
-    border: 1px solid var(--border-color);
+    border: 1px solid var(--border);
     border-radius: var(--radius-sm);
     padding: 10px 12px;
     margin: 10px 0;
@@ -2187,7 +2217,7 @@ input:checked+.slider:before {
     align-items: center;
     justify-content: space-between;
     padding: 6px 8px;
-    border: 1px solid var(--border-color);
+    border: 1px solid var(--border);
     border-radius: var(--radius-sm);
     font-size: 0.82rem;
 }
@@ -2195,12 +2225,31 @@ input:checked+.slider:before {
 .plug-mini-btn {
     padding: 2px 7px;
     font-size: 0.75rem;
-    border: 1px solid var(--border-color);
+    border: 1px solid var(--border);
     border-radius: 6px;
-    background: var(--card-bg);
-    color: var(--text-color);
+    background: var(--surface-color);
+    color: var(--text-main);
     cursor: pointer;
 }
 .plug-mini-btn:disabled { opacity: 0.45; cursor: not-allowed; }
 .plug-pin-ctrl { display: inline-flex; align-items: center; gap: 8px; }
 .plug-inv { font-size: 0.8rem; color: var(--text-muted); display: inline-flex; align-items: center; gap: 4px; }
+
+@media (prefers-reduced-motion: reduce) {
+    .view-section,
+    .loader,
+    .camera-placeholder,
+    .toast,
+    .modal-backdrop,
+    .modal-card {
+        animation: none !important;
+    }
+    .flip-card-inner,
+    .nav-btn,
+    .card,
+    .card-interactive,
+    .slider,
+    .slider:before {
+        transition: none !important;
+    }
+}

@@ -12,6 +12,10 @@
 # Global configuration (optional)
 # [global]
 # timezone = "Asia/Shanghai"
+# tz = "CST-8"                          # POSIX TZ string for ESP32 firmware
+# ntp_server_1 = "pool.ntp.org"         # Primary NTP server for firmware builds
+# ntp_server_2 = "time.cloudflare.com"  # Fallback NTP server for firmware builds
+# mqtt_port = 1883                      # Default MQTT broker port for firmware builds
 
 # ==============================================================================
 # Node Definitions
@@ -83,9 +87,13 @@ address = "0x43"
 # driver = "dummy_sensor"
 # base_temp = 25.0
 # base_hum = 50.0
+# base_soil = 65.0
+# base_voltage = 4.1
+# base_current = 0.0
+# fail_rate = 0.0                    # Set >0 (e.g. 0.2) to simulate read faults
 
 # ---- Actuators ----
-# The ids used by the app: auto_water.actuator_id (default "pump") and
+# The ids used by the app: auto_water.<node_id>.actuator_id (default "pump") and
 # auto_light.<node_id>.actuator_id (default "light"), both in data/config.json.
 # Every node can have its own light — including mqtt_node nodes, whose light is
 # typically a standalone MQTT plug the Pi commands directly (see the aqua example).
@@ -98,7 +106,7 @@ active_low = true        # If true, LOW triggers the relay
 driver = "MQTT_Relay"
 topic = "YOUR_MQTT_RELAY_TOPIC"
 # Command/feedback strings are firmware-specific. The defaults below match this
-# project's ESP32 firmware — change them to match a different relay, no code edit.
+# project's light plug firmware — change them to match a different relay, no code edit.
 # on_command = "a1"
 # off_command = "b1"
 # query_command = "q1"

@@ -33,8 +33,8 @@ LIGHT_RECONNECT_SETTLE_SEC = 3      # 离线恢复/重启后的短暂稳定窗�
 
 # 拍照补光。灯总是拍完就主动关掉；两个 FAILSAFE 只是交给插座自己计时的兜底——
 # 关灯指令丢包、或本进程中途退出时灯不会一直亮着。
-# 闪拍：相机盯着画面，灯一亮就拍，正常只亮不到 1 秒（重新测光时约 1–2 秒）。
-FLASH_FAILSAFE_SEC = 8
+# 闪拍：相机盯着画面，灯一亮就拍，正常只亮不到 1 秒（冷启动双流重测光最慢约 6–10 秒）。
+FLASH_FAILSAFE_SEC = 15
 # 普通拍法：必须盖住"等回报 + 相机超时(rpicam 默认 20 秒)"，且不超过插座固件的 30 秒上限。
 FILL_LIGHT_FAILSAFE_SEC = 28
 # 弱 WiFi 下插座的回报会晚几秒才到。关灯后仍要忽略这么久，否则迟到的那条"已亮"
@@ -78,8 +78,8 @@ def fetch_ip_location():
     import urllib.error
     import urllib.request
     try:
-        req = urllib.request.urlopen("http://ip-api.com/json", timeout=3)
-        data = json.loads(req.read())
+        with urllib.request.urlopen("http://ip-api.com/json", timeout=3) as req:
+            data = json.loads(req.read())
         return data.get("lat"), data.get("lon")
     except (urllib.error.URLError, OSError, ValueError) as e:
         logger.warning("IP 定位失败，无法推算日出日落: %s", e)
@@ -90,6 +90,22 @@ def light_config(node_id):
     """该节点的补光灯配置；节点没配灯时返回 None。"""
     cfg = config.global_config.get("auto_light", {}).get(node_id)
     return cfg if isinstance(cfg, dict) else None
+
+
+def light_uses_mqtt(node_id):
+    """该节点配置的灯是否通过 MQTT 继电器控制（纯本地 GPIO_Relay 返回 False）。"""
+    cfg = light_config(node_id)
+    if cfg is None:
+        return True
+    act_id = cfg.get("actuator_id", "light")
+    actuator = state.hardware_manager.actuators.get(node_id, {}).get(act_id)
+    if actuator is None:
+        return True
+    if isinstance(getattr(actuator, "topic", None), str):
+        return True
+    if callable(getattr(actuator, "trigger", None)) and not hasattr(actuator, "topic"):
+        return False
+    return True
 
 
 def light_nodes():
@@ -233,10 +249,13 @@ def set_manual_light(node_id, on, now=None):
     cur = datetime.now() if now is None else now
     with _light_lock:
         ls = light_state(node_id)
+        prev_status = ls.get("status")
+        prev_override = ls.get("manual_override")
+        prev_override_until = ls.get("manual_override_until")
         prev_target = ls.get("command_target")
         prev_sent_at = ls.get("command_sent_at")
         _apply_manual_override(node_id, desired, now=cur, origin="手动切灯")
-        if ls.get("reported") != desired:
+        if light_uses_mqtt(node_id) and ls.get("reported") != desired:
             ls["command_target"] = desired
             ls["command_sent_at"] = time.time()
     success = set_light(node_id, on, retain=True)
@@ -245,6 +264,9 @@ def set_manual_light(node_id, on, now=None):
         return True
     with _light_lock:
         ls = light_state(node_id)
+        ls["status"] = prev_status
+        ls["manual_override"] = prev_override
+        ls["manual_override_until"] = prev_override_until
         if ls.get("command_target") == desired:
             ls["command_target"] = prev_target
             ls["command_sent_at"] = prev_sent_at
@@ -620,6 +642,7 @@ def set_light(node_id, on, retain=True, expect_ack=True):
     cfg = light_config(node_id)
     if cfg is None:
         return False
+    uses_mqtt = light_uses_mqtt(node_id)
     desired = "ON" if on else "OFF"
     sent_at = time.time()
     with _light_lock:
@@ -627,7 +650,7 @@ def set_light(node_id, on, retain=True, expect_ack=True):
         prev_seq = ls.get("_feedback_seq", 0)
         prev_target = ls.get("command_target")
         prev_sent_at = ls.get("command_sent_at")
-        if ls.get("reported") != desired:
+        if uses_mqtt and ls.get("reported") != desired:
             ls["command_target"] = desired
             ls["command_sent_at"] = sent_at
     ok = state.hardware_manager.trigger_actuator(
@@ -637,7 +660,12 @@ def set_light(node_id, on, retain=True, expect_ack=True):
     with _light_lock:
         ls = light_state(node_id)
         if ok:
-            if expect_ack and ls.get("_feedback_seq", 0) == prev_seq:
+            if not uses_mqtt:
+                ls["last_feedback_at"] = sent_at
+                ls["pending_since"] = None
+                ls["command_target"] = None
+                ls["command_sent_at"] = None
+            elif expect_ack and ls.get("_feedback_seq", 0) == prev_seq:
                 mark_light_command_sent(node_id, now_ts=sent_at)
         elif ls.get("command_sent_at") == sent_at:
             ls["command_target"] = prev_target
@@ -653,10 +681,14 @@ class _FillLight:
         self._actuator_id = actuator_id
         self._state = light_state(node_id)
         self._sent_at = None
+        self._uses_mqtt = light_uses_mqtt(node_id)
+        self.lit_confirmed = False
 
     @property
     def offline(self):
         """已知插座离线：指令仍可照发（万一刚恢复），但不值得等它亮。"""
+        if not self._uses_mqtt:
+            return False
         return light_health(self.node_id)["online"] is False
 
     def _trigger(self, **kwargs):
@@ -672,8 +704,12 @@ class _FillLight:
         now = time.time()
         # 灯拍完就灭，期间插座回报的 "ON" 不代表用户开了灯
         self._state["ignore_feedback_until"] = now + failsafe + FILL_LIGHT_ECHO_SEC
-        if self._trigger(duration=failsafe):
+        # 本地非 MQTT 继电器用 state=True 常开并在 off() 中关闭，避免 duration 阻塞拍照线程
+        trigger_kwargs = {"duration": failsafe} if self._uses_mqtt else {"state": True}
+        if self._trigger(**trigger_kwargs):
             self._sent_at = self._sent_at or now
+            if not self._uses_mqtt:
+                self.lit_confirmed = True
             return True
         if self._sent_at is None:
             self._state["ignore_feedback_until"] = 0
@@ -685,19 +721,26 @@ class _FillLight:
             return
         self._sent_at = None
         # 只在确知灯原本是关着的时候主动关。拍摄期间定时器把灯切成常亮（status
-        # 变 ON）就留着；状态未知（"--"）时交给插座到时自行恢复原状。
-        if self._state["status"] == "OFF" and self._trigger(state=False):
+        # 变 ON）就留着；状态未知（"--"）时交给插座到时自行恢复原状（本地继电器直接关断）。
+        should_turn_off = (self._state["status"] == "OFF") or (not self._uses_mqtt and self._state["status"] != "ON")
+        if should_turn_off and self._trigger(state=False):
             self._state["ignore_feedback_until"] = time.time() + FILL_LIGHT_ECHO_SEC
 
     def on_and_wait(self):
         """点亮并等插座回报"已亮"，给不会自己看画面的相机用。"""
+        self.lit_confirmed = False
         if not self.on(FILL_LIGHT_FAILSAFE_SEC):
+            return
+        if not self._uses_mqtt:
+            self.lit_confirmed = True
+            time.sleep(FILL_LIGHT_SETTLE_SEC)
             return
         sent_at, ls = self._sent_at, self._state
         if self.offline:
             return
         if ls.get("last_feedback_at") is None:
             time.sleep(FILL_LIGHT_BLIND_WAIT_SEC)
+            self.lit_confirmed = True
             return
 
         def lit():
@@ -709,11 +752,33 @@ class _FillLight:
             with _reported_cond:
                 if _reported_cond.wait_for(lit, timeout=FILL_LIGHT_ACK_TIMEOUT_SEC):
                     time.sleep(FILL_LIGHT_SETTLE_SEC)
+                    self.lit_confirmed = True
                     log_recovery(logger, f"light:fill:{self.node_id}",
                                  "✅ 节点 %s 拍照补光已恢复", self.node_id)
                     return
         log_failure(logger, f"light:fill:{self.node_id}",
                     "⚠️ 节点 %s 补光灯没有回报已点亮，照片可能偏暗", self.node_id)
+
+
+def fill_light_ready():
+    """判断当前是否具备补光拍摄条件（供每日照片补拍重试门控使用）。
+
+    返回 True 表示：无需补光、灯已常亮、或补光灯当前在线且链路就绪。
+    返回 False 表示：需要补光但 MQTT 断开或插座已知离线。
+    """
+    node_id = capture_light_node()
+    cfg = light_config(node_id)
+    enabled = config.global_config.get("camera", {}).get("fill_light", True)
+    if not enabled or cfg is None:
+        return True
+    if light_state(node_id)["status"] == "ON":
+        return True
+    if light_uses_mqtt(node_id):
+        if not is_mqtt_connected():
+            return False
+        if light_health(node_id)["online"] is False:
+            return False
+    return True
 
 
 @contextmanager
@@ -733,7 +798,10 @@ def fill_light_for_capture():
     node_id = capture_light_node()
     cfg = light_config(node_id)
     enabled = config.global_config.get("camera", {}).get("fill_light", True)
-    if not enabled or cfg is None or light_state(node_id)["status"] == "ON" or not is_mqtt_connected():
+    if not enabled or cfg is None or light_state(node_id)["status"] == "ON":
+        yield None
+        return
+    if light_uses_mqtt(node_id) and not is_mqtt_connected():
         yield None
         return
     lamp = _FillLight(node_id, cfg.get("actuator_id", "light"))
@@ -749,11 +817,12 @@ def apply_light_schedule(now, force_republish=True):
     由 light_scheduler 每分钟调用：状态切换或手动覆盖到期时立刻下发，
     并按固定周期（force_republish=True，默认每 10 分钟）重发一次 MQTT 指令，
     确保继电器掉电重启后能自动恢复到正确状态。
-    节点之间互相隔离：一盏灯的配置出错不该让另一盏停摆。
+    节点之间互相隔离：一盏灯的配置出错不该让另一盏停摆；本地 GPIO 灯不依赖 MQTT。
     """
-    if not is_mqtt_connected():
-        return
+    mqtt_up = is_mqtt_connected()
     for node_id in light_nodes():
+        if light_uses_mqtt(node_id) and not mqtt_up:
+            continue
         try:
             _apply_node_schedule(node_id, now, force_republish=force_republish)
         except Exception:

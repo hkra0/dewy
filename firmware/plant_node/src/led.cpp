@@ -38,6 +38,15 @@ void led_update(bool prompting, float water_temp, bool water_temp_ok, const LedT
     in.water_temp_ok = water_temp_ok;
 
     auto out = engine.render(in, rtConfig);
-    leds[0] = CRGB(out.r, out.g, out.b);
-    FastLED.show();
+    static uint8_t lastR = 255, lastG = 255, lastB = 255;
+    static uint32_t lastShowMs = 0;
+    // Skip redundant WS2812B RMT/interrupt-disabled refreshes when color is unchanged (e.g. steady black).
+    if (out.r != lastR || out.g != lastG || out.b != lastB || uint32_t(in.now_ms - lastShowMs) >= 1000UL) {
+        leds[0] = CRGB(out.r, out.g, out.b);
+        FastLED.show();
+        lastR = out.r;
+        lastG = out.g;
+        lastB = out.b;
+        lastShowMs = in.now_ms;
+    }
 }

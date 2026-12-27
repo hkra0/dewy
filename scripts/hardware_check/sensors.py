@@ -45,7 +45,7 @@ def read_sht30():
                 # 遇到错误尝试软复位
                 try:
                     global_bus.write_i2c_block_data(0x44, 0x30, [0xA2])
-                except:
+                except Exception:
                     pass
                 if attempt < 2:
                     time.sleep(0.2)
@@ -105,7 +105,8 @@ def read_ups():
     try:
         global_bus.write_i2c_block_data(0x43, 0x00, [0x39, 0x9F])
         global_bus.write_i2c_block_data(0x43, 0x05, [0x1A, 0x00])
-    except: pass
+    except Exception:
+        pass
     
     v_raw_data = global_bus.read_i2c_block_data(0x43, 0x02, 2)
     v_raw = ((v_raw_data[0] << 8) | v_raw_data[1]) >> 3

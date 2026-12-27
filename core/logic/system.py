@@ -3,13 +3,41 @@
 import glob
 import logging
 import os
+import platform
 import socket
+
+from core.paths import DATA_DIR
 
 logger = logging.getLogger(__name__)
 
 # 网卡名不是到处都叫 wlan0：桌面 Linux 上是 wlp2s0 之类，有线接入则是 eth0。
 # 留一个环境变量给能确定的人，其余情况自动挑一张已连接的物理网卡。
 NET_INTERFACE = os.environ.get("DEWY_NET_INTERFACE", "").strip()
+
+_DEFAULT_CHECK_HOSTS = ("223.5.5.5", "8.8.8.8", "1.1.1.1")
+_raw_hosts = os.environ.get("DEWY_CHECK_HOSTS", "").strip()
+CHECK_HOSTS = tuple(h.strip() for h in _raw_hosts.split(",") if h.strip()) if _raw_hosts else _DEFAULT_CHECK_HOSTS
+_device_model_cache = None
+
+
+def get_device_model():
+    """读取本机设备型号（树莓派 /proc/device-tree/model），跨平台自动回退。"""
+    global _device_model_cache
+    if _device_model_cache is not None:
+        return _device_model_cache
+    for model_path in ("/proc/device-tree/model", "/sys/firmware/devicetree/base/model"):
+        try:
+            with open(model_path, "r", encoding="utf-8", errors="ignore") as f:
+                text = f.read().replace("\x00", "").strip()
+            if text:
+                _device_model_cache = text
+                return _device_model_cache
+        except OSError:
+            continue
+    sys_name = platform.system() or "Unknown"
+    machine = platform.machine() or ""
+    _device_model_cache = f"{sys_name} ({machine})".strip() if machine else sys_name
+    return _device_model_cache
 
 
 def _carrier_is_up():
@@ -34,16 +62,13 @@ def is_wifi_connected():
     """有网可用即为真。链路层查不出结果时退回实际拨测。"""
     if _carrier_is_up():
         return True
-    try:
-        socket.create_connection(("223.5.5.5", 53), timeout=2)
-        return True
-    except OSError:
-        pass
-    try:
-        socket.create_connection(("8.8.8.8", 53), timeout=2)
-        return True
-    except OSError:
-        return False
+    for host in CHECK_HOSTS:
+        try:
+            with socket.create_connection((host, 53), timeout=2):
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def _read_cpu_temp():
@@ -92,15 +117,22 @@ def _read_ram_used_pct():
         return 0.0
 
 
+def _disk_stat_path():
+    """优先统计 DATA_DIR 所在挂载点（支持 DEWY_DATA_DIR 指向外置 U 盘），不可访问时回退 /。"""
+    if DATA_DIR and os.path.exists(DATA_DIR):
+        return DATA_DIR
+    return "/"
+
+
 def get_system_stats():
     """读不到的项返回 0.0——前端显示 0 即代表该项不可用。
 
-    每 5 秒被 /api/monitor 调用一次，故失败只记 debug，避免刷屏。
+    每 30 秒被 /api/monitor 调用一次，故失败只记 debug，避免刷屏。
     """
     cpu_temp = _read_cpu_temp()
     ram_used_pct = _read_ram_used_pct()
     try:
-        stat = os.statvfs('/')
+        stat = os.statvfs(_disk_stat_path())
         disk_used_pct = round((((stat.f_blocks - stat.f_bavail) * stat.f_frsize) / (stat.f_blocks * stat.f_frsize)) * 100, 1)
     except (OSError, ZeroDivisionError) as e:
         logger.debug("读取磁盘占用失败: %s", e)
@@ -109,9 +141,9 @@ def get_system_stats():
 
 
 def get_free_disk_gb():
-    """返回根分区剩余可用空间（GB）。"""
+    """返回数据目录所在分区的剩余可用空间（GB）。"""
     try:
-        stat = os.statvfs('/')
+        stat = os.statvfs(_disk_stat_path())
         return (stat.f_bavail * stat.f_frsize) / (1024 ** 3)
     except OSError as e:
         # 返回极大值，宁可不清理也不要误删照片

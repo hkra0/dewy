@@ -44,7 +44,9 @@ def setup_logging():
     log_file = os.environ.get("DEWY_LOG_FILE")
     if log_file:
         try:
-            os.makedirs(os.path.dirname(log_file), exist_ok=True)
+            log_dir = os.path.dirname(log_file)
+            if log_dir:
+                os.makedirs(log_dir, exist_ok=True)
             file_handler = logging.handlers.RotatingFileHandler(
                 log_file, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8"
             )

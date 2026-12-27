@@ -11,6 +11,12 @@
 #ifndef DEWY_FW_VERSION
 #define DEWY_FW_VERSION "dewy-plug-1.0.7"
 #endif
+#ifndef DEWY_NTP_SERVER_1
+#define DEWY_NTP_SERVER_1 "pool.ntp.org"
+#endif
+#ifndef DEWY_NTP_SERVER_2
+#define DEWY_NTP_SERVER_2 "time.cloudflare.com"
+#endif
 
 static RuntimeConfig* g_cfg = nullptr;
 static plug::PlugController* g_ctrl = nullptr;
@@ -24,6 +30,7 @@ static uint8_t g_crash_streak = 0;
 static bool g_was_wifi = false;
 static uint32_t g_last_status_pub_ms = 0;
 static uint32_t g_last_ntp_check_ms = 0;
+static uint32_t g_last_rtc_save_ms = 0;
 static bool g_ntp_configured = false;
 
 // PubSubClient 收发共用内部缓冲区：禁止在 on_mqtt_callback 内同步调用 publish()，
@@ -100,6 +107,13 @@ bool network_report_relay_state(const char* source) {
     }
     publish_lwt_status(millis());
     return true;
+}
+
+void network_save_rtc_snapshot(uint32_t now_ms) {
+    if (!g_ctrl) return;
+    plug::RtcSnapshot snap = g_ctrl->capture_rtc(now_ms, g_crash_streak, g_watchdog_reboots);
+    storage_write_rtc(snap);
+    g_last_rtc_save_ms = now_ms;
 }
 
 void network_save_rtc_and_reboot(const char* reason) {
@@ -185,6 +199,7 @@ static void on_mqtt_callback(char* topic, byte* payload, unsigned int length) {
         auto res = g_ctrl->handle_command(cmd, now_ms);
         if (res.relay_changed) {
             hardware_set_relay(g_ctrl->relay_on());
+            network_save_rtc_snapshot(now_ms);
             plug_log.logf("Cmd %s -> relay %s", cmd, g_ctrl->relay_on() ? "ON" : "OFF");
         }
         if (res.should_report) {
@@ -215,14 +230,15 @@ void network_init(RuntimeConfig& cfg,
     g_watchdog_reboots = watchdog_reboots;
     g_crash_streak = crash_streak;
 
-    g_wifi_client.setTimeout(8000);
+    // ESP8266 软件看门狗超时约 3.2s，socket 超时必须低于此阈值以防弱网阻塞触发软复位
+    g_wifi_client.setTimeout(2500);
     g_wifi_client.setNoDelay(true);
     g_mqtt.setBufferSize(2048);
     g_mqtt.setKeepAlive(45);
-    g_mqtt.setSocketTimeout(8);
+    g_mqtt.setSocketTimeout(2);
     g_mqtt.setCallback(on_mqtt_callback);
 
-    plug_maint_init(cfg, mqtt_publish_raw, network_save_rtc_and_reboot, on_pins_updated);
+    plug_maint_init(cfg, mqtt_publish_raw, network_save_rtc_and_reboot, on_pins_updated, build_telemetry);
 
     if (cfg.wifi_ssid.isEmpty()) {
         plug_log.logf("No WiFi SSID configured, entering AP portal");
@@ -260,7 +276,7 @@ void network_loop(uint32_t now_ms) {
             g_was_wifi = true;
             plug_log.logf("WiFi connected ip=%s rssi=%d", WiFi.localIP().toString().c_str(), WiFi.RSSI());
             if (!g_ntp_configured) {
-                configTime(0, 0, "ntp.aliyun.com", "pool.ntp.org");
+                configTime(0, 0, DEWY_NTP_SERVER_1, DEWY_NTP_SERVER_2);
                 g_ntp_configured = true;
             }
         }
@@ -274,7 +290,6 @@ void network_loop(uint32_t now_ms) {
             bool ok = g_mqtt.connect(g_cfg->client_id.c_str(),
                                      nullptr, nullptr,
                                      lwt_topic.c_str(), 1, true, lwt_msg, true);
-            g_wifi_client.setTimeout(8000);
             if (ok) {
                 g_reconnect.on_mqtt_connected(now_ms);
                 g_watchdog_reboots = 0;
@@ -288,16 +303,23 @@ void network_loop(uint32_t now_ms) {
                     link_ok = network_report_relay_state("button");
                 }
                 if (link_ok) {
-                    g_mqtt.subscribe(g_cfg->topic.c_str());
-                    g_mqtt.subscribe((g_cfg->topic + "/schedule").c_str());
-                    if (plug_maint_enabled()) {
-                        g_mqtt.subscribe((g_cfg->topic + "/plug/set").c_str(), 0);
+                    bool sub_ok = g_mqtt.subscribe(g_cfg->topic.c_str()) &&
+                                  g_mqtt.subscribe((g_cfg->topic + "/schedule").c_str());
+                    if (sub_ok && plug_maint_enabled()) {
+                        sub_ok = g_mqtt.subscribe((g_cfg->topic + "/plug/set").c_str(), 0);
                     }
-                    if (!unsynced_btn) {
-                        network_report_relay_state("connect");
+                    if (!sub_ok) {
+                        plug_log.logf("MQTT subscribe failed, resetting session");
+                        g_wifi_client.stop();
+                        g_reconnect.on_mqtt_attempt_failed(now_ms);
+                        mqtt_ok = false;
+                    } else {
+                        if (!unsynced_btn) {
+                            network_report_relay_state("connect");
+                        }
+                        plug_maint_on_connected();
+                        mqtt_ok = g_mqtt.connected();
                     }
-                    plug_maint_on_connected(build_telemetry(now_ms));
-                    mqtt_ok = g_mqtt.connected();
                 } else {
                     mqtt_ok = false;
                 }
@@ -316,7 +338,7 @@ void network_loop(uint32_t now_ms) {
             }
             if (g_pending_maint) {
                 g_pending_maint = false;
-                plug_maint_handle_message(g_pending_maint_buf, g_pending_maint_len, build_telemetry(now_ms));
+                plug_maint_handle_message(g_pending_maint_buf, g_pending_maint_len);
             }
             if (!btn_busy && !plug_maint_ota_active() && plug::elapsed_since(millis(), g_last_status_pub_ms) >= 60000u) {
                 publish_lwt_status(millis());
@@ -324,6 +346,11 @@ void network_loop(uint32_t now_ms) {
         }
     } else {
         g_was_wifi = false;
+    }
+
+    // 每 60s 刷新一次 RTC 内存快照（零 Flash 磨损），异常复位后也能恢复最新继电器状态与时钟
+    if (plug::elapsed_since(now_ms, g_last_rtc_save_ms) >= 60000u) {
+        network_save_rtc_snapshot(now_ms);
     }
 
     if (g_reconnect.should_reset_wifi(now_ms, wifi_ok, mqtt_ok)) {
@@ -340,7 +367,7 @@ void network_loop(uint32_t now_ms) {
         return;
     }
 
-    plug_maint_tick(now_ms, mqtt_ok, build_telemetry(now_ms));
+    plug_maint_tick(now_ms, mqtt_ok);
 }
 
 bool network_wifi_connected() {

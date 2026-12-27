@@ -13,18 +13,27 @@
 import logging
 import os
 
+import core.config as config
 import core.state as state
-from core.logic.light import fill_light_for_capture
+from core.logic.light import (
+    capture_light_node,
+    fill_light_for_capture,
+    light_config,
+    light_state,
+)
 
 logger = logging.getLogger(__name__)
 
 
-def capture_photo(path, hq=False, requested_at=None):
+def capture_photo(path, hq=False, requested_at=None, status_out=None):
     """拍一张存到 path，返回是否得到了照片。
 
     requested_at：请求到达的时刻（time.time()）。排队等相机期间若已有别的请求
     拍好了同一张，就直接复用——页面冷启动时两个客户端同时要预览图很常见，
     没必要让灯连闪两次。每日照片这类必须亲自拍的场景不要传。
+
+    status_out：可选 dict，若传入则写入 {"lit": bool} 表示本次拍摄是否满足补光预期
+    （无需补光或灯已常亮时为 True；需补光但 MQTT 断开/插座离线/未观察到点亮时为 False）。
     """
     camera = state.hardware_manager.get_camera()
     if camera is None:
@@ -34,16 +43,34 @@ def capture_photo(path, hq=False, requested_at=None):
     with state.camera_lock:
         if (requested_at is not None and os.path.exists(path)
                 and os.path.getmtime(path) >= requested_at):
+            if isinstance(status_out, dict):
+                status_out["lit"] = True
             return True
         # 拍摄期间 /api/light 会挡掉对这盏灯的手动切换
         state.camera_in_progress = True
         try:
+            node_id = capture_light_node()
+            fill_enabled = bool(config.global_config.get("camera", {}).get("fill_light", True))
+            has_light = light_config(node_id) is not None
+            already_on = has_light and light_state(node_id)["status"] == "ON"
+            needs_fill = fill_enabled and has_light and not already_on
+
             with fill_light_for_capture() as lamp:
                 if lamp:
                     flash = getattr(camera, "capture_with_flash", None)
                     if flash and not lamp.offline and flash(path, lamp.on, lamp.off, hq=hq):
+                        if isinstance(status_out, dict):
+                            status_out["lit"] = bool(getattr(camera, "last_flash_lit", True))
                         return True
                     lamp.on_and_wait()
-                return bool(camera.capture(path, hq=hq))
+                    ok = bool(camera.capture(path, hq=hq))
+                    if isinstance(status_out, dict):
+                        status_out["lit"] = bool(getattr(lamp, "lit_confirmed", True))
+                    return ok
+                ok = bool(camera.capture(path, hq=hq))
+                if isinstance(status_out, dict):
+                    # 需要补光但 fill_light_for_capture() 返回 None（例如 MQTT 断开）→ 标记未补光
+                    status_out["lit"] = not needs_fill
+                return ok
         finally:
             state.camera_in_progress = False

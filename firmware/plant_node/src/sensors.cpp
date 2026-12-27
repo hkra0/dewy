@@ -15,10 +15,21 @@ static DallasTemperature ds18b20(&oneWire);
 
 static bool aht_online = false;
 static bool bmp_online = false;
+static uint32_t last_aht_probe_ms = 0;
+static uint32_t last_bmp_probe_ms = 0;
+static constexpr uint32_t I2C_REPROBE_INTERVAL_MS = 30000UL;
 static aqua::Sample water;
 static aqua::ProbeQuality probe;
 static bool converting = true;
 static uint32_t conversion_started = 0;
+
+static void configure_bmp() {
+    bmp.setSampling(Adafruit_BMP280::MODE_NORMAL,
+                    Adafruit_BMP280::SAMPLING_X2,
+                    Adafruit_BMP280::SAMPLING_X16,
+                    Adafruit_BMP280::FILTER_X16,
+                    Adafruit_BMP280::STANDBY_MS_500);
+}
 
 // Non-blocking environment sampling state machine (keeps LED & touch loop at ~200 Hz).
 enum class EnvPhase { Idle, AhtTrigger, AhtWait, AhtGap, BmpSample };
@@ -69,6 +80,11 @@ void sensors_init() {
         // 若未找到，尝试引脚对调 SDA=13, SCL=12 (防线序反接容错)
         if (scan_i2c_bus(SCL_PIN, SDA_PIN)) {
             RemoteSerial.println("💡 提示: 检测到 I2C 引脚反接，已自动纠正并接管总线");
+        } else {
+            // 两次都未找到设备时恢复默认引脚顺序，避免总线停留在反接引脚上影响后续恢复
+            Wire.end();
+            Wire.begin(SDA_PIN, SCL_PIN);
+            Wire.setClock(100000);
         }
     }
 
@@ -78,20 +94,18 @@ void sensors_init() {
         RemoteSerial.println("✅ AHT20 初始化成功!");
     } else {
         aht_online = false;
+        last_aht_probe_ms = millis();
         RemoteSerial.println("⚠️ 未找到 AHT20 传感器 (检查是否接线或地址)");
     }
 
     // 2. 初始化 BMP280 (尝试 0x77 与 0x76)
     if (bmp.begin(0x77) || bmp.begin(0x76)) {
         bmp_online = true;
-        bmp.setSampling(Adafruit_BMP280::MODE_NORMAL,
-                        Adafruit_BMP280::SAMPLING_X2,
-                        Adafruit_BMP280::SAMPLING_X16,
-                        Adafruit_BMP280::FILTER_X16,
-                        Adafruit_BMP280::STANDBY_MS_500);
+        configure_bmp();
         RemoteSerial.println("✅ BMP280 初始化成功!");
     } else {
         bmp_online = false;
+        last_bmp_probe_ms = millis();
         RemoteSerial.println("⚠️ 未找到 BMP280 传感器 (检查是否接线或地址)");
     }
 
@@ -106,8 +120,8 @@ void sensors_init() {
 aqua::Sample sensors_water() {
     const uint32_t now = millis();
     water = probe.snapshot(now);
-    if (converting && uint32_t(now - conversion_started) >= 750) {
-        // Completed 12-bit conversion (750 ms); 85 C indicates a possible reset.
+    if (converting && uint32_t(now - conversion_started) >= 800) {
+        // Completed 12-bit conversion (750 ms spec + 50 ms margin); 85 C indicates a possible reset.
         water = probe.converted(ds18b20.getTempCByIndex(0), now);
         converting = false;
     }
@@ -190,8 +204,15 @@ void sensors_tick() {
         env_started = true;
         env_cycle_start = now;
         staging = {};
-        if (!aht_online) aht_online = aht.begin();
-        if (!bmp_online) bmp_online = (bmp.begin(0x77) || bmp.begin(0x76));
+        if (!aht_online && uint32_t(now - last_aht_probe_ms) >= I2C_REPROBE_INTERVAL_MS) {
+            last_aht_probe_ms = now;
+            aht_online = aht.begin();
+        }
+        if (!bmp_online && uint32_t(now - last_bmp_probe_ms) >= I2C_REPROBE_INTERVAL_MS) {
+            last_bmp_probe_ms = now;
+            bmp_online = (bmp.begin(0x77) || bmp.begin(0x76));
+            if (bmp_online) configure_bmp();
+        }
         if (aht_online) {
             aht_idx = 0;
             aht_valid = 0;

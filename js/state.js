@@ -18,8 +18,12 @@ export const state = {
     soilShowRaw: false,
 };
 
-export const getViewerKey = () => localStorage.getItem(STORAGE_KEY) || '';
-export const getWaterKey = () => localStorage.getItem(WATER_KEY);
+export const getViewerKey = () => {
+    try { return localStorage.getItem(STORAGE_KEY) || ''; } catch { return ''; }
+};
+export const getWaterKey = () => {
+    try { return localStorage.getItem(WATER_KEY); } catch { return null; }
+};
 
 /** 某个节点的硬件能力。由服务端 /api/nodes 算好，前端不再翻原始配置。
  *
@@ -33,5 +37,15 @@ export const getWaterKey = () => localStorage.getItem(WATER_KEY);
  */
 export function nodeCaps(dev = state.currentDevice) {
     const info = state.availableNodes[dev];
-    return (info && info.capabilities) || { camera: false, daily_photo: false, pump: false, light: false, soil_calibration: false, node_settings: false };
+    return (info && info.capabilities) || {
+        camera: false,
+        daily_photo: false,
+        pump: false,
+        light: false,
+        soil_calibration: false,
+        node_settings: false,
+        feeding: false,
+        maintenance: false,
+        plug_maintenance: false,
+    };
 }

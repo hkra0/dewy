@@ -35,6 +35,12 @@ Frame = namedtuple("Frame", "jpeg meta")
 Exposure = namedtuple("Exposure", "shutter gain awb_gains lux ambient")
 
 
+def _temp_photo_path(path):
+    """生成保留扩展名的同目录临时文件路径（rpicam / ffmpeg 按扩展名识别格式）。"""
+    root, ext = os.path.splitext(path)
+    return f"{root}.part{os.getpid()}{ext}"
+
+
 class _FrameStream:
     """rpicam-vid 的 MJPEG 流：每帧一张完整 JPEG，外加这一帧的照度、曝光等元数据。
 
@@ -43,8 +49,8 @@ class _FrameStream:
 
     def __init__(self, args, deadline):
         self._deadline = deadline
-        self._jpegs, self._metas = deque(), deque()
-        self._video, self._text = b"", ""
+        self._jpegs, self._metas = deque(maxlen=16), deque(maxlen=16)
+        self._video, self._text = bytearray(), ""
         self._decoder = json.JSONDecoder()
         self._meta_fd, write_fd = os.pipe()
         try:
@@ -64,19 +70,43 @@ class _FrameStream:
         return self
 
     def __exit__(self, *_):
-        self._proc.terminate()
         try:
-            self._proc.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            self._proc.kill()
-            self._proc.wait()
-        self._proc.stdout.close()
-        os.close(self._meta_fd)
+            if self._proc.poll() is None:
+                self._proc.terminate()
+                try:
+                    self._proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    self._proc.kill()
+                    try:
+                        self._proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        pass
+        except OSError:
+            pass
+        finally:
+            try:
+                self._proc.stdout.close()
+            except OSError:
+                pass
+            try:
+                os.close(self._meta_fd)
+            except OSError:
+                pass
 
     def _parse(self):
-        while (end := self._video.find(b"\xff\xd9")) >= 0:
-            self._jpegs.append(self._video[:end + 2])
-            self._video = self._video[end + 2:]
+        while True:
+            soi = self._video.find(b"\xff\xd8")
+            if soi < 0:
+                if len(self._video) > 2:
+                    del self._video[:-1]
+                break
+            if soi > 0:
+                del self._video[:soi]
+            end = self._video.find(b"\xff\xd9", 2)
+            if end < 0:
+                break
+            self._jpegs.append(bytes(self._video[:end + 2]))
+            del self._video[:end + 2]
         while True:
             self._text = self._text.lstrip(" \r\n\t[,]")
             try:
@@ -98,7 +128,7 @@ class _FrameStream:
                 if not chunk:
                     self._open.discard(fd)
                 elif fd == self._video_fd:
-                    self._video += chunk
+                    self._video.extend(chunk)
                 else:
                     self._text += chunk.decode("utf-8", "replace")
             self._parse()
@@ -108,9 +138,14 @@ class _FrameStream:
 class Driver:
     def __init__(self, **kwargs):
         self.command = kwargs.get("command", "rpicam-jpeg")
-        # 闪拍用同一套工具里的 vid 命令；设成空字符串即关闭闪拍，退回普通拍法
-        self.flash_command = kwargs.get(
-            "flash_command", self.command.replace("-jpeg", "-vid").replace("-still", "-vid"))
+        # 闪拍用同一套工具里的 vid 命令；设成空字符串即关闭闪拍，退回普通拍法。
+        # 自定义命令名里不含 -jpeg / -still 时不盲目复用同一二进制。
+        if "flash_command" in kwargs:
+            self.flash_command = kwargs["flash_command"]
+        elif "-jpeg" in self.command or "-still" in self.command:
+            self.flash_command = self.command.replace("-jpeg", "-vid").replace("-still", "-vid")
+        else:
+            self.flash_command = ""
         self.vflip = kwargs.get("vflip", True)
         self.hflip = kwargs.get("hflip", True)
         self.timeout = kwargs.get("timeout", 20)   # 秒，防止拍照进程挂死拖住整轮
@@ -131,6 +166,8 @@ class Driver:
         self.extra_args = list(kwargs.get("extra_args", []))
         # 灯亮时的曝光，两档共用。只放内存：重启后第一张重新测光即可
         self._exposure = None
+        # 最近一次 capture_with_flash 是否观测到补光灯点亮，供每日照片判断是否需要补拍
+        self.last_flash_lit = False
 
     def _build_args(self, path, profile):
         args = [
@@ -148,19 +185,44 @@ class Driver:
         return args + self.extra_args
 
     def capture(self, path, hq=False):
-        """拍一张存到 path，返回是否成功。"""
-        args = self._build_args(path, self.hq if hq else self.preview)
+        """拍一张存到 path，返回是否成功（原子写入，失败绝不把旧图当成成功）。"""
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        partial = _temp_photo_path(path)
+        if os.path.exists(partial):
+            try:
+                os.unlink(partial)
+            except OSError:
+                pass
+        args = self._build_args(partial, self.hq if hq else self.preview)
         try:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                           timeout=self.timeout)
+            res = subprocess.run(
+                args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                timeout=self.timeout,
+            )
+            if res.returncode != 0:
+                err = (res.stderr or b"").decode("utf-8", errors="replace").strip().splitlines()
+                msg = err[-1] if err else f"exit {res.returncode}"
+                logger.error("拍照失败 (%s): %s", self.command, msg)
+                return False
+            if not os.path.exists(partial) or os.path.getsize(partial) <= 0:
+                logger.error("拍照失败 (%s): 未生成有效图片", self.command)
+                return False
+            os.replace(partial, path)
+            return True
         except FileNotFoundError:
             logger.error("找不到拍照命令 %s，请确认已安装或在配置里改 command", self.command)
             return False
         except (OSError, subprocess.TimeoutExpired) as e:
             logger.error("拍照失败 (%s): %s", self.command, e)
             return False
-        return os.path.exists(path)
+        finally:
+            if os.path.exists(partial):
+                try:
+                    os.unlink(partial)
+                except OSError:
+                    pass
 
     # ---- 闪拍 ----
 
@@ -195,57 +257,85 @@ class Driver:
         return None
 
     @staticmethod
-    def _settled(stream):
-        """等自动曝光稳定，返回稳定后的第一帧。"""
-        while (frame := stream.next()) and frame.meta.get("AeState") != AE_CONVERGED:
-            pass
-        return frame
+    def _settled(stream, max_wait=3.0):
+        """等自动曝光稳定，返回稳定后的第一帧；若始终未收敛则退回最后一帧。"""
+        settle_until = time.monotonic() + max_wait
+        last = None
+        while (frame := stream.next(until=settle_until)) is not None:
+            last = frame
+            if frame.meta.get("AeState") == AE_CONVERGED:
+                return frame
+        return last
 
     def _flash(self, hq, light_on, light_off):
+        self.last_flash_lit = False
         deadline = time.monotonic() + self.timeout
         known = self._exposure
-        with self._open_stream(hq, deadline, known) as stream:
-            for _ in range(FLASH_AMBIENT_FRAMES):
-                frame = stream.next()
-            if not known:
+        lamp_requested = False
+
+        def _turn_on():
+            nonlocal lamp_requested
+            lamp_requested = True
+            light_on()
+
+        def _turn_off():
+            nonlocal lamp_requested
+            if lamp_requested:
+                lamp_requested = False
+                light_off()
+
+        try:
+            with self._open_stream(hq, deadline, known) as stream:
+                frame = None
+                for _ in range(FLASH_AMBIENT_FRAMES):
+                    frame = stream.next()
+                if not known:
+                    frame = self._settled(stream)
+                if frame is None:
+                    return None
+                ambient = frame.meta["Lux"]
+                if known and abs(ambient - known.ambient) > FLASH_AMBIENT_DRIFT * known.lux:
+                    known = None
+                if known:
+                    # 看比环境亮了多少，不看总照度：白天环境本身就可能超过总照度的七成，
+                    # 那样灯还没亮（或只照亮半张）就会被当成亮了
+                    level = ambient + (known.lux - known.ambient) * FLASH_LIT_RATIO
+                elif ambient >= FLASH_BRIGHT_LUX:
+                    level = 0
+                else:
+                    level = ambient * FLASH_RISE_RATIO + 10
+                frame = self._wait_lit(stream, _turn_on, level)
+                if known and frame:
+                    _turn_off()
+                    self.last_flash_lit = True
+                    if abs(frame.meta["Lux"] - known.lux) > FLASH_LUX_DRIFT * known.lux:
+                        self._exposure = None
+                    return frame.jpeg
+            lit = frame is not None
+
+            # 没有可用的曝光记录（或灯没亮）：趁灯亮着重开一次自动曝光。刚启动的
+            # 前几帧收敛最快，比在原来的流里等曝光和白平衡慢慢爬过来更快也更准。
+            with self._open_stream(hq, deadline) as stream:
                 frame = self._settled(stream)
+            _turn_off()
             if frame is None:
                 return None
-            ambient = frame.meta["Lux"]
-            if known and abs(ambient - known.ambient) > FLASH_AMBIENT_DRIFT * known.lux:
-                known = None
-            if known:
-                # 看比环境亮了多少，不看总照度：白天环境本身就可能超过总照度的七成，
-                # 那样灯还没亮（或只照亮半张）就会被当成亮了
-                level = ambient + (known.lux - known.ambient) * FLASH_LIT_RATIO
-            elif ambient >= FLASH_BRIGHT_LUX:
-                level = 0
-            else:
-                level = ambient * FLASH_RISE_RATIO + 10
-            frame = self._wait_lit(stream, light_on, level)
-            if known and frame:
-                light_off()
-                if abs(frame.meta["Lux"] - known.lux) > FLASH_LUX_DRIFT * known.lux:
-                    self._exposure = None
-                return frame.jpeg
-        lit = frame is not None
-
-        # 没有可用的曝光记录（或灯没亮）：趁灯亮着重开一次自动曝光。刚启动的
-        # 前几帧收敛最快，比在原来的流里等曝光和白平衡慢慢爬过来更快也更准。
-        with self._open_stream(hq, deadline) as stream:
-            frame = self._settled(stream)
-        light_off()
-        if frame is None:
-            return None
-        if lit:
-            meta = frame.meta
-            self._exposure = Exposure(
-                meta["ExposureTime"], meta["AnalogueGain"] * meta.get("DigitalGain", 1.0),
-                tuple(meta["ColourGains"]), meta["Lux"], ambient)
-            log_recovery(logger, "camera:flash", "✅ 拍照补光已恢复")
-        else:
-            log_failure(logger, "camera:flash", "⚠️ 开灯后画面没有变亮，照片可能偏暗")
-        return frame.jpeg
+            # 明亮环境下 level=0 会立刻取帧，此时只有实际观察到明显增亮才记为 lit，
+            # 避免灯损坏时把环境光曝光错记成补光曝光。
+            bright_skip = (not known) and ambient >= FLASH_BRIGHT_LUX
+            observed_lit = lit and (not bright_skip or frame.meta["Lux"] > ambient + 10)
+            self.last_flash_lit = observed_lit
+            if observed_lit:
+                meta = frame.meta
+                self._exposure = Exposure(
+                    meta["ExposureTime"], meta["AnalogueGain"] * meta.get("DigitalGain", 1.0),
+                    tuple(meta["ColourGains"]), meta["Lux"], ambient)
+                log_recovery(logger, "camera:flash", "✅ 拍照补光已恢复")
+            elif not lit:
+                log_failure(logger, "camera:flash", "⚠️ 开灯后画面没有变亮，照片可能偏暗")
+            return frame.jpeg
+        finally:
+            _turn_off()
 
     def capture_with_flash(self, path, light_on, light_off, hq=False):
         """灯只闪一下拍一张，返回是否成功；失败时调用方应退回 capture()。
@@ -255,6 +345,7 @@ class Driver:
         1.5 秒以上才传回来，等它等于让灯白亮着。灯与植物距离固定，所以记住上次的
         曝光参数直接用，省掉约 1 秒的自动测光；环境光变了会自动重测。
         """
+        self.last_flash_lit = False
         if not self.flash_command:
             return False
         try:
@@ -265,9 +356,20 @@ class Driver:
         if not jpeg:
             logger.warning("闪拍没有取到画面，改用普通拍法")
             return False
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        partial = path + ".part"
-        with open(partial, "wb") as f:
-            f.write(jpeg)
-        os.replace(partial, path)
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        partial = _temp_photo_path(path)
+        try:
+            with open(partial, "wb") as f:
+                f.write(jpeg)
+            os.replace(partial, path)
+        except OSError as e:
+            logger.error("闪拍写入图片失败 (%s): %s", path, e)
+            try:
+                if os.path.exists(partial):
+                    os.unlink(partial)
+            except OSError:
+                pass
+            return False
         return True

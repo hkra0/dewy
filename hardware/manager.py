@@ -18,45 +18,92 @@ _LEGACY_DRIVER_ALIASES = {
 }
 
 _DRIVER_PACKAGE = "hardware.drivers"
+_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_INJECTED_META_KEYS = frozenset({"_data_dir", "_node_id", "_sensor_id"})
+
 
 def load_config_file(data_dir):
     # Support multiple config formats, fallback to empty if none found.
-    # Note: Search first in project root, then in data_dir
-    search_dirs = ['.', data_dir]
+    # Always search PROJECT_ROOT first (independent of cwd), then data_dir, then cwd if different.
+    search_dirs = []
+    for candidate in (_PROJECT_ROOT, data_dir, "."):
+        if not candidate:
+            continue
+        norm = os.path.abspath(candidate)
+        if norm not in search_dirs:
+            search_dirs.append(norm)
+
+    missing_parser_paths = []
     for d in search_dirs:
-        for ext in ['toml', 'yaml', 'json']:
+        for ext in ('toml', 'yaml', 'json'):
             path = os.path.join(d, f"hardware_config.{ext}")
-            if os.path.exists(path):
-                logger.info("从 %s 加载硬件配置", path)
+            if not os.path.exists(path):
+                continue
+            logger.info("从 %s 加载硬件配置", path)
+            try:
                 if ext == 'json':
-                    with open(path, 'r') as f:
-                        return json.load(f)
+                    with open(path, 'r', encoding='utf-8') as f:
+                        loaded = json.load(f)
                 elif ext == 'toml':
                     try:
                         try:
                             import tomllib as toml
                         except ImportError:
                             import tomli as toml
-                        with open(path, 'rb') as f:
-                            return toml.load(f)
                     except ImportError:
-                        logger.error("缺少 TOML 解析器（需 Python 3.11+ 或 pip install tomli），改用 JSON 格式")
+                        logger.error(
+                            "检测到 %s，但缺少 TOML 解析器（需 Python 3.11+ 或 pip install tomli）",
+                            path,
+                        )
+                        missing_parser_paths.append(path)
+                        continue
+                    with open(path, 'rb') as f:
+                        loaded = toml.load(f)
                 elif ext == 'yaml':
                     try:
                         import yaml
-                        with open(path, 'r') as f:
-                            return yaml.safe_load(f)
                     except ImportError:
-                        logger.error("未安装 PyYAML（pip install PyYAML），改用 JSON 格式")
-    
-    logger.warning("未找到 hardware_config.[toml|yaml|json]，将以空配置启动（无任何传感器）")
+                        logger.error(
+                            "检测到 %s，但未安装 PyYAML（pip install PyYAML）",
+                            path,
+                        )
+                        missing_parser_paths.append(path)
+                        continue
+                    with open(path, 'r', encoding='utf-8') as f:
+                        loaded = yaml.safe_load(f)
+            except Exception as e:
+                logger.error(
+                    "硬件配置文件 %s 解析失败（请检查语法与格式），将以空配置降级启动: %s",
+                    path, e,
+                )
+                return {}
+
+            if loaded is None:
+                logger.warning("硬件配置文件 %s 为空，将以空配置启动", path)
+                return {}
+            if not isinstance(loaded, dict):
+                logger.error(
+                    "硬件配置文件 %s 顶层结构必须是映射对象（实际为 %s），将以空配置降级启动",
+                    path, type(loaded).__name__,
+                )
+                return {}
+            return loaded
+
+    if missing_parser_paths:
+        logger.error("存在硬件配置文件 %s 但缺少对应解析器，将以空配置启动", ", ".join(missing_parser_paths))
+    else:
+        logger.warning("未找到 hardware_config.[toml|yaml|json]，将以空配置启动（无任何传感器）")
     return {}
 
 class HardwareManager:
     def __init__(self, data_dir):
         self.data_dir = data_dir
         self.config = load_config_file(data_dir)
-        self.nodes = self.config.get("nodes", {})
+        raw_nodes = self.config.get("nodes", {})
+        if not isinstance(raw_nodes, dict):
+            logger.error("hardware_config 的 [nodes] 必须是表/映射对象，已忽略")
+            raw_nodes = {}
+        self.nodes = raw_nodes
         
         self.local_sensors = {}
         self.actuators = {}
@@ -64,9 +111,11 @@ class HardwareManager:
         self.mqtt_nodes = {}
 
         self.sensor_lock = threading.Lock()
+        self._camera_lock = threading.Lock()
         self._driver_class_cache = {}
         self._default_camera = None
         self._legacy_camera_nodes = set()
+        self._explicit_camera_failed = set()
         # (node_id, sensor_id) -> 该传感器最近一次成功读取返回的字段名集合。
         # 供调用方按字段挑选要读的传感器（见 sensors_for_field）。
         # 读失败时不清空，保留上次已知的字段。
@@ -76,11 +125,20 @@ class HardwareManager:
         
     def _init_hardware(self):
         for node_id, node_info in self.nodes.items():
+            if not isinstance(node_info, dict):
+                logger.error("节点 %s 配置必须是表/映射对象，已跳过", node_id)
+                continue
             node_type = node_info.get("type", "local")
             if node_type == "local":
                 self.local_sensors[node_id] = {}
                 
-                for s_id, s_conf in node_info.get("sensors", {}).items():
+                sensors_cfg = node_info.get("sensors")
+                if sensors_cfg is None:
+                    sensors_cfg = {}
+                elif not isinstance(sensors_cfg, dict):
+                    logger.error("节点 %s 的 sensors 配置必须是表/映射对象，已跳过", node_id)
+                    sensors_cfg = {}
+                for s_id, s_conf in sensors_cfg.items():
                     # 老配置用 [nodes.x.sensors.camera] 作为"这个节点有相机"的标记，
                     # 它从来不是真传感器（没有驱动会返回相机读数），早期实现里
                     # 也只是加载失败后被静默跳过。现在驱动能解析到了，若真把它
@@ -94,18 +152,34 @@ class HardwareManager:
 
                 # 相机一个节点至多一个，故是单个表而非字典
                 cam_conf = node_info.get("camera")
-                if cam_conf:
+                if cam_conf is not None:
                     obj = self._build_device(node_id, "相机", "camera", cam_conf)
                     if obj is not None:
                         self.cameras[node_id] = obj
+                    else:
+                        if not hasattr(self, "_explicit_camera_failed"):
+                            self._explicit_camera_failed = set()
+                        self._explicit_camera_failed.add(node_id)
             elif node_type == "mqtt_node":
                 self.mqtt_nodes[node_id] = node_info
+            else:
+                logger.warning(
+                    "节点 %s 声明了未知的 type=%r（应为 'local' 或 'mqtt_node'），已跳过",
+                    node_id, node_type,
+                )
+                continue
 
             # 执行器不分节点类型：MQTT_Relay 这类执行器本来就不经过节点自己的
             # 芯片（aqua 的灯是一个独立的 MQTT 插座，逻辑上属于 aqua 节点，
             # 指令由树莓派直接发给插座），所以 mqtt_node 也可以声明执行器。
             self.actuators[node_id] = {}
-            for a_id, a_conf in node_info.get("actuators", {}).items():
+            acts_cfg = node_info.get("actuators")
+            if acts_cfg is None:
+                acts_cfg = {}
+            elif not isinstance(acts_cfg, dict):
+                logger.error("节点 %s 的 actuators 配置必须是表/映射对象，已跳过", node_id)
+                acts_cfg = {}
+            for a_id, a_conf in acts_cfg.items():
                 obj = self._build_device(node_id, "执行器", a_id, a_conf)
                 if obj is not None:
                     self.actuators[node_id][a_id] = obj
@@ -121,10 +195,14 @@ class HardwareManager:
         ``_node_id`` / ``_sensor_id``），供需要校准或持久化的驱动使用。
         它们用下划线前缀以区别于硬件配置项，驱动可选择忽略。
         """
+        if not isinstance(conf, dict):
+            logger.error("%s %s (节点 %s) 配置必须是表/映射对象，已跳过", kind, dev_id, node_id)
+            return None
         driver_name = conf.get("driver")
-        if not driver_name:
+        if not isinstance(driver_name, str) or not driver_name.strip():
             logger.error("%s %s (节点 %s) 未指定 driver，已跳过", kind, dev_id, node_id)
             return None
+        driver_name = driver_name.strip()
 
         driver_class = self._load_driver_class(driver_name)
         if driver_class is None:
@@ -168,9 +246,13 @@ class HardwareManager:
         errors = []
 
         for module_name in self._module_candidates(driver_name):
+            full_name = f"{_DRIVER_PACKAGE}.{module_name}"
             try:
-                module = importlib.import_module(f"{_DRIVER_PACKAGE}.{module_name}")
-            except ModuleNotFoundError:
+                module = importlib.import_module(full_name)
+            except ModuleNotFoundError as e:
+                if e.name == full_name or (e.name and full_name.startswith(e.name + ".")):
+                    continue
+                errors.append(f"{module_name} 缺少依赖模块: {e.name}")
                 continue
             except Exception as e:
                 # 模块存在但导入就炸（多半是缺第三方依赖），这是最该说清楚的一类失败
@@ -188,7 +270,9 @@ class HardwareManager:
             except Exception:
                 continue  # 上面已经记过的失败不重复累积
             cls = getattr(module, driver_name, None)
-            if inspect.isclass(cls):
+            if (inspect.isclass(cls)
+                    and cls.__module__ == module.__name__
+                    and any(hasattr(cls, m) for m in ("read", "trigger", "set", "capture"))):
                 return cls, None
 
         if errors:
@@ -229,7 +313,7 @@ class HardwareManager:
         found = [
             obj for _, obj in inspect.getmembers(module, inspect.isclass)
             if obj.__module__ == module.__name__
-            and any(hasattr(obj, m) for m in ("read", "trigger", "set"))
+            and any(hasattr(obj, m) for m in ("read", "trigger", "set", "capture"))
         ]
         return found[0] if len(found) == 1 else None
 
@@ -259,7 +343,10 @@ class HardwareManager:
                                      inspect.Parameter.POSITIONAL_OR_KEYWORD)]
         if len(positional) == 1 and positional[0].name in ("config", "conf", "cfg"):
             return driver_class(params)
-        return driver_class(**params)
+        # 显式形参驱动：只保留驱动声明接受的元信息键，避免注入的 _data_dir 等触发 TypeError
+        accepted_names = set(sig.parameters.keys()) - {"self"}
+        filtered = {k: v for k, v in params.items() if k not in _INJECTED_META_KEYS or k in accepted_names}
+        return driver_class(**filtered)
 
     def read_local_node(self, node_id, sensor_ids=None):
         """读取节点上的传感器并合并结果。
@@ -281,10 +368,16 @@ class HardwareManager:
                     key = f"sensor:{node_id}:{s_id}"
                     try:
                         res = sensor.read()
-                        if res:
-                            data.update(res)
-                            self._sensor_fields[(node_id, s_id)] = set(res.keys())
-                        log_recovery(logger, key, "传感器 %s (节点 %s) 已恢复", s_id, node_id)
+                        valid = (
+                            {k: v for k, v in res.items() if v is not None}
+                            if isinstance(res, dict) else {}
+                        )
+                        if valid:
+                            data.update(valid)
+                            self._sensor_fields[(node_id, s_id)] = set(valid.keys())
+                            log_recovery(logger, key, "传感器 %s (节点 %s) 已恢复", s_id, node_id)
+                        else:
+                            log_failure(logger, key, "传感器 %s (节点 %s) 未返回有效读数", s_id, node_id)
                     except Exception as e:
                         log_failure(logger, key, "传感器 %s (节点 %s) 读取失败: %s", s_id, node_id, e)
         return data
@@ -351,6 +444,10 @@ class HardwareManager:
         """
         return node_id in self.cameras or node_id in self._legacy_camera_nodes
 
+    def has_any_camera(self):
+        """是否存在任意显式（或旧式标记）声明了相机的节点。"""
+        return bool(self.cameras or self._legacy_camera_nodes)
+
     def camera_node_id(self):
         """get_camera() 不带参数时选中的那个相机挂在哪个节点上。
 
@@ -370,30 +467,44 @@ class HardwareManager:
         拍照相关的端点与每日照片都只认一个相机，没有节点维度。
         配置里没写 camera 段时退回默认的树莓派 CSI 相机，
         这样老的 hardware_config.toml 不用改也照常拍照。
+        若用户显式配置了 camera 段但加载失败，则不再静默回退 rpicam。
         """
         if node_id is not None:
             return self.cameras.get(node_id)
         if self.cameras:
             return next(iter(self.cameras.values()))
+        if getattr(self, "_explicit_camera_failed", None):
+            return None
 
-        if self._default_camera is None:
-            driver_class = self._load_driver_class("rpicam")
-            if driver_class is None:
-                return None
-            self._default_camera = driver_class()
-        return self._default_camera
+        lock = getattr(self, "_camera_lock", None)
+        if lock is not None:
+            lock.acquire()
+        try:
+            if self._default_camera is None:
+                driver_class = self._load_driver_class("rpicam")
+                if driver_class is None:
+                    return None
+                self._default_camera = driver_class()
+            return self._default_camera
+        finally:
+            if lock is not None:
+                lock.release()
 
     def get_mqtt_topics(self):
         topics = []
         for node_info in self.mqtt_nodes.values():
-            if "topic" in node_info:
-                topics.append(node_info["topic"])
-            if "config_topic" in node_info:
-                topics.append(f"{node_info['config_topic']}/state")
+            t = node_info.get("topic")
+            if isinstance(t, str) and t.strip():
+                topics.append(t.strip())
+            ct = node_info.get("config_topic")
+            if isinstance(ct, str) and ct.strip():
+                topics.append(f"{ct.strip()}/state")
         # Add topics from MQTT actuators (including optional LWT/status subtopic)
         for node_id in self.actuators:
             for actuator in self.actuators[node_id].values():
-                if hasattr(actuator, "topic") and actuator.topic:
-                    topics.append(actuator.topic)
-                    topics.append(f"{actuator.topic}/status")
+                act_topic = getattr(actuator, "topic", None)
+                if isinstance(act_topic, str) and act_topic.strip():
+                    act_topic = act_topic.strip()
+                    topics.append(act_topic)
+                    topics.append(f"{act_topic}/status")
         return list(set(topics))

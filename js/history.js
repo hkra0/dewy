@@ -1,11 +1,11 @@
 // 历史视图：Chart.js 曲线与浇水日志表格。
 import { t } from './i18n.js';
-import { state } from './state.js';
+import { state, getViewerKey } from './state.js';
 import { apiGet } from './api.js';
 import { ensureChart } from './cdn.js';
 import { loadPhotoTimeline } from './timeline.js';
 import { metricLabel, metricUnit, metricColor } from './metrics.js';
-import { fmtNum } from './ui.js';
+import { fmtNum, escapeHtml } from './ui.js';
 
 let myChart = null;
 const historyCache = {};
@@ -14,6 +14,7 @@ let historyFetchTime = {};
 /** 切换设备时清空缓存，避免串数据。 */
 export function clearHistoryCache() {
     for (const k in historyCache) delete historyCache[k];
+    for (const k in historyFetchTime) delete historyFetchTime[k];
 }
 
 /** 历史数据取不到时的提示。
@@ -66,7 +67,7 @@ export async function renderHistoryUI(data, type, animate = false) {
         data.forEach(item => {
             const pulses = item.pulses != null ? item.pulses : 1;
             const soilAfter = item.soil_after != null ? item.soil_after : '--';
-            html += `<tr><td>${item.duration}</td><td>${item.soil}</td><td>${pulses}</td><td>${soilAfter}</td><td class="log-time" style="color: var(--text-muted); font-size: 12px;">${item.time}</td></tr>`;
+            html += `<tr><td>${escapeHtml(item.duration ?? '--')}</td><td>${escapeHtml(item.soil ?? '--')}</td><td>${escapeHtml(pulses)}</td><td>${escapeHtml(soilAfter)}</td><td class="log-time" style="color: var(--text-muted); font-size: 12px;">${escapeHtml(item.time ?? '')}</td></tr>`;
         });
         wrapper.innerHTML = html + '</tbody></table></div>';
         return;
@@ -313,12 +314,15 @@ export async function renderHistoryUI(data, type, animate = false) {
 
     // Chart.js 改为按需加载：只看环境页的访客不必下载这 200KB。
     // 数据集已经算好，这里才是第一次真正用到 Chart。
+    const renderDev = state.currentDevice;
     if (!await ensureChart()) {
+        if (state.currentDevice !== renderDev || state.currentHistType !== type) return;
         const loadingEl = document.getElementById('chart-loading');
         loadingEl.innerText = t('chart_lib_missing');
         loadingEl.classList.remove('hidden');
         return;
     }
+    if (state.currentDevice !== renderDev || state.currentHistType !== type) return;
 
     const computedStyle = getComputedStyle(document.documentElement);
     const textColor = computedStyle.getPropertyValue('--text-muted').trim() || '#666';
@@ -362,7 +366,7 @@ export async function renderHistoryUI(data, type, animate = false) {
             if (dist && dist.min !== undefined && dist.max !== undefined) {
                 const val = context.parsed.y !== null ? fmtNum(context.parsed.y) : '--';
                 return [
-                    `${context.dataset.label}: ${val}℃`,
+                    `${context.dataset.label}: ${val}`,
                     `  ${t('temp_core')}: ${dist.p25} ~ ${dist.p75}℃`,
                     `  ${t('temp_range')}: ${dist.min} ~ ${dist.max}℃`
                 ];
@@ -461,12 +465,15 @@ export async function renderHistoryUI(data, type, animate = false) {
 }
 
 export async function loadHistoryData(forceFetch = false) {
+    // 无密钥为访客静默路径，不发注定 404 的请求
+    if (!getViewerKey()) return;
     if (state.currentHistType === 'photos') {
         loadPhotoTimeline(forceFetch);
         return;
     }
+    const reqDev = state.currentDevice;
     const reqType = state.currentHistType;
-    const cacheKey = state.currentDevice + '_' + reqType;
+    const cacheKey = reqDev + '_' + reqType;
 
     let animateUpdate = false;
 
@@ -488,7 +495,8 @@ export async function loadHistoryData(forceFetch = false) {
     const hasData = !!historyCache[cacheKey];
 
     try {
-        const res = await apiGet(`/api/history?hist_type=${reqType}&node_id=${state.currentDevice}`);
+        const res = await apiGet(`/api/history?hist_type=${encodeURIComponent(reqType)}&node_id=${encodeURIComponent(reqDev)}`);
+        if (state.currentDevice !== reqDev) return;
 
         // 404 = 密钥不对/端点不存在，属访客路径，必须静默（见 AGENTS.md「七、鉴权」）。
         // 其余失败是真的连不上，必须报出来——一起吞掉的话界面就永远停在
@@ -497,14 +505,19 @@ export async function loadHistoryData(forceFetch = false) {
         if (!res.ok) { showHistoryError(reqType, hasData); return; }
 
         const data = await res.json();
+        if (state.currentDevice !== reqDev) return;
         if (data.error) { showHistoryError(reqType, hasData); return; }
 
         historyCache[cacheKey] = data;
         historyFetchTime[cacheKey] = Date.now();
-        if (state.currentHistType === reqType) await renderHistoryUI(data, reqType, animateUpdate);
+        if (state.currentHistType === reqType && state.currentDevice === reqDev) {
+            await renderHistoryUI(data, reqType, animateUpdate);
+        }
     } catch (e) {
         // fetch 抛异常或响应不是 JSON —— 网络层就没通
         console.error('history load failed', e);
-        showHistoryError(reqType, hasData);
+        if (state.currentDevice === reqDev && state.currentHistType === reqType) {
+            showHistoryError(reqType, hasData);
+        }
     }
 }

@@ -42,6 +42,7 @@ from core.paths import DB_FILE  # noqa: E402
 def parse_args():
     p = argparse.ArgumentParser(description="重校准土壤湿度历史数据")
     p.add_argument("--db-path", default=DB_FILE, help=f"数据库路径（默认 {DB_FILE}）")
+    p.add_argument("--node-id", default="main", help="待重校准的节点 ID（默认 main）")
     p.add_argument("--val-air", type=float, default=17545, help="干燥空气 ADC 基准值（默认 17545）")
     p.add_argument("--old-val-water", type=float, default=6883, help="旧的 100% 湿度 ADC 基准（默认 6883）")
     p.add_argument("--new-val-water", type=float, default=7491, help="新的 100% 湿度 ADC 基准（默认 7491）")
@@ -54,11 +55,14 @@ def check_column_exists(conn, table, column):
     return column in cols
 
 
-def show_stats(conn, val_air, old_vw, new_vw):
+def show_stats(conn, node_id, val_air, old_vw, new_vw):
     """显示当前数据分布与重校准预览。"""
+    if val_air == new_vw or val_air == old_vw:
+        raise ValueError("val_air 不能等于 old_val_water 或 new_val_water")
     ratio = (val_air - old_vw) / (val_air - new_vw)
 
     print(f"\n{'='*60}")
+    print(f"  node_id       = {node_id}")
     print(f"  VAL_AIR       = {val_air}")
     print(f"  old VAL_WATER = {old_vw}")
     print(f"  new VAL_WATER = {new_vw}")
@@ -72,11 +76,11 @@ def show_stats(conn, val_air, old_vw, new_vw):
           SUM(CASE WHEN soil_moisture >= 100 THEN 1 ELSE 0 END),
           SUM(CASE WHEN soil_moisture > 0 AND soil_moisture < 100 THEN 1 ELSE 0 END),
           SUM(CASE WHEN soil_moisture = 0 OR soil_moisture IS NULL THEN 1 ELSE 0 END)
-        FROM node_data WHERE soil_moisture IS NOT NULL
-    """).fetchone()
-    total, capped, recoverable, dry = row
+        FROM node_data WHERE node_id = ? AND soil_moisture IS NOT NULL
+    """, (node_id,)).fetchone()
+    total, capped, recoverable, dry = (x or 0 for x in row)
 
-    print(f"  node_data (soil_moisture 非空):")
+    print(f"  node_data (node_id={node_id}, soil_moisture 非空):")
     print(f"    总行数              {total}")
     print(f"    100% 钳制（不可恢复） {capped}  ({capped*100//max(total,1)}%)")
     print(f"    0-100%（可完全恢复） {recoverable}  ({recoverable*100//max(total,1)}%)")
@@ -101,19 +105,21 @@ def show_stats(conn, val_air, old_vw, new_vw):
         SELECT COUNT(*),
           SUM(CASE WHEN soil_before >= 100 THEN 1 ELSE 0 END),
           SUM(CASE WHEN soil_before > 0 AND soil_before < 100 THEN 1 ELSE 0 END)
-        FROM watering_log WHERE soil_before IS NOT NULL
-    """).fetchone()
+        FROM watering_log WHERE node_id = ? AND soil_before IS NOT NULL
+    """, (node_id,)).fetchone()
     if wl and wl[0] > 0:
-        print(f"\n  watering_log (soil_before 非空):")
+        print(f"\n  watering_log (node_id={node_id}, soil_before 非空):")
         print(f"    总行数              {wl[0]}")
-        print(f"    100% 钳制            {wl[1]}")
-        print(f"    可恢复               {wl[2]}")
+        print(f"    100% 钳制            {wl[1] or 0}")
+        print(f"    可恢复               {wl[2] or 0}")
 
     print()
 
 
-def run_migration(conn, val_air, old_vw, new_vw, apply_changes):
-    """执行重校准。返回 (node_data 更新行数, watering_log 更新行数)。"""
+def run_migration(conn, node_id, val_air, old_vw, new_vw, apply_changes):
+    """执行重校准。返回实际可恢复并更新的 node_data 行数。"""
+    if val_air == new_vw or val_air == old_vw:
+        raise ValueError("val_air 不能等于 old_val_water 或 new_val_water")
     ratio = (val_air - old_vw) / (val_air - new_vw)
 
     # 1. 确保 soil_adc_raw 列存在
@@ -124,100 +130,82 @@ def run_migration(conn, val_air, old_vw, new_vw, apply_changes):
         else:
             print("  [预览] 将添加 soil_adc_raw 列")
 
-    # 2. node_data: 反推 raw + 重算百分比
-    #
-    # 只处理 soil_adc_raw IS NULL 的行（幂等：已处理的行不会重复计算）。
-    # 对 0 < soil_moisture < 100 的行：
-    #   raw = VAL_AIR - (pct/100) * (VAL_AIR - old_VAL_WATER)
-    #   new_pct = min(100, pct * ratio)
-    # 对 soil_moisture >= 100 的行：raw 丢失，维持 100.0。
-    nd_count = conn.execute("""
+    # 2. node_data: 仅以 0 < soil_moisture < 100 且 soil_adc_raw IS NULL 作为待迁移判据，
+    #    防止 100% 钳制行（raw 永久为 NULL）导致重复运行 --apply 时二次乘算 watering_log。
+    recoverable = conn.execute("""
         SELECT COUNT(*) FROM node_data
-        WHERE soil_adc_raw IS NULL AND soil_moisture IS NOT NULL
-    """).fetchone()[0]
+        WHERE node_id = ? AND soil_adc_raw IS NULL
+          AND soil_moisture > 0 AND soil_moisture < 100.0
+    """, (node_id,)).fetchone()[0]
+    capped = conn.execute("""
+        SELECT COUNT(*) FROM node_data
+        WHERE node_id = ? AND soil_adc_raw IS NULL
+          AND soil_moisture >= 100.0
+    """, (node_id,)).fetchone()[0]
 
-    if nd_count > 0:
+    if recoverable > 0:
         if apply_changes:
-            # 可恢复的行：反推 raw + 重算 pct
-            conn.execute("""
+            cur = conn.execute("""
                 UPDATE node_data SET
                     soil_adc_raw = ROUND(:val_air - (soil_moisture / 100.0) * (:val_air - :old_vw), 1),
                     soil_moisture = ROUND(MIN(100.0, soil_moisture * :ratio), 1)
-                WHERE soil_adc_raw IS NULL
+                WHERE node_id = :node_id
+                  AND soil_adc_raw IS NULL
                   AND soil_moisture > 0 AND soil_moisture < 100.0
-            """, {"val_air": val_air, "old_vw": old_vw, "ratio": ratio})
-
-            # 100% 钳制的行：raw 丢失，pct 维持 100.0（无需 UPDATE）
-            # 但标记一下已处理（soil_adc_raw 仍为 NULL，是"已处理但不可恢复"的语义）
-            # 这里不加标记——soil_adc_raw IS NULL 对 100% 行天然表示"不可恢复"
-
-            nd_updated = conn.execute("""
-                SELECT COUNT(*) FROM node_data
-                WHERE soil_adc_raw IS NOT NULL
-            """).fetchone()[0]
-            print(f"  ✅ node_data: 反推 raw ADC + 重算百分比 ({nd_updated} 行)")
-            print(f"     (另有 {nd_count - nd_updated} 行为 100% 钳制，raw 不可恢复，维持 100.0)")
+            """, {"node_id": node_id, "val_air": val_air, "old_vw": old_vw, "ratio": ratio})
+            print(f"  ✅ node_data: 反推 raw ADC + 重算百分比 ({cur.rowcount} 行)")
+            if capped:
+                print(f"     (另有 {capped} 行为 100% 钳制，raw 不可恢复，维持 100.0)")
         else:
-            recoverable = conn.execute("""
-                SELECT COUNT(*) FROM node_data
-                WHERE soil_adc_raw IS NULL AND soil_moisture > 0 AND soil_moisture < 100.0
-            """).fetchone()[0]
-            capped = conn.execute("""
-                SELECT COUNT(*) FROM node_data
-                WHERE soil_adc_raw IS NULL AND soil_moisture >= 100.0
-            """).fetchone()[0]
             print(f"  [预览] node_data: 将恢复 {recoverable} 行的 raw ADC + 重算百分比")
-            print(f"  [预览] node_data: {capped} 行为 100% 钳制，维持 100.0（raw 丢失）")
+            if capped:
+                print(f"  [预览] node_data: {capped} 行为 100% 钳制，维持 100.0（raw 丢失）")
     else:
-        print("  ℹ️  node_data: 无需迁移（soil_adc_raw 已全部填充或无数据）")
+        print("  ℹ️  node_data: 无需迁移（可恢复行的 soil_adc_raw 已全部填充或无数据）")
 
-    # 3. watering_log: 重算 soil_before
-    #
-    # 注意：watering_log 没有 soil_adc_raw 列，无法用同样的幂等检查。
-    # 这里用 node_data 的迁移状态作为代理：如果 node_data 没有需要迁移的行，
-    # 说明已经迁移过，watering_log 也跳过。
-    if nd_count > 0:
+    # 3. watering_log: 仅在确实存在未迁移的可恢复 node_data 行时执行一次，确保幂等
+    if recoverable > 0:
         wl_recoverable = conn.execute("""
             SELECT COUNT(*) FROM watering_log
-            WHERE soil_before > 0 AND soil_before < 100.0
-        """).fetchone()[0]
+            WHERE node_id = ? AND soil_before > 0 AND soil_before < 100.0
+        """, (node_id,)).fetchone()[0]
 
         if wl_recoverable > 0:
             if apply_changes:
-                conn.execute("""
+                cur_wl = conn.execute("""
                     UPDATE watering_log SET
                         soil_before = ROUND(MIN(100.0, soil_before * :ratio), 1)
-                    WHERE soil_before > 0 AND soil_before < 100.0
-                """, {"ratio": ratio})
-                print(f"  ✅ watering_log: 重算 soil_before ({wl_recoverable} 行)")
+                    WHERE node_id = :node_id AND soil_before > 0 AND soil_before < 100.0
+                """, {"node_id": node_id, "ratio": ratio})
+                print(f"  ✅ watering_log: 重算 soil_before ({cur_wl.rowcount} 行)")
             else:
                 print(f"  [预览] watering_log: 将重算 {wl_recoverable} 行的 soil_before")
 
-    return nd_count
+    return recoverable
 
 
-def verify(conn, val_air, new_vw):
+def verify(conn, node_id, val_air, new_vw):
     """迁移后验证：抽样检查几个数据点。"""
-    print(f"\n  迁移后抽样验证:")
+    print(f"\n  迁移后抽样验证 (node_id={node_id}):")
     print(f"  {'时间':>20}  {'soil_moisture':>14}  {'soil_adc_raw':>14}")
     print(f"  {'-'*20}  {'-'*14}  {'-'*14}")
 
     rows = conn.execute("""
         SELECT datetime(timestamp, 'localtime'), soil_moisture, soil_adc_raw
         FROM node_data
-        WHERE soil_adc_raw IS NOT NULL
+        WHERE node_id = ? AND soil_adc_raw IS NOT NULL
         ORDER BY timestamp DESC LIMIT 5
-    """).fetchall()
+    """, (node_id,)).fetchall()
     for ts, pct, raw in rows:
         print(f"  {ts:>20}  {pct:>14.1f}  {raw:>14.1f}")
 
     # 验证反推一致性：raw -> pct 应与存储的 pct 一致
     mismatch = conn.execute("""
         SELECT COUNT(*) FROM node_data
-        WHERE soil_adc_raw IS NOT NULL
-          AND ABS(soil_moisture - ROUND(MIN(100.0, 
+        WHERE node_id = :node_id AND soil_adc_raw IS NOT NULL
+          AND ABS(soil_moisture - ROUND(MIN(100.0,
               (:val_air - soil_adc_raw) / (:val_air - :new_vw) * 100.0), 1)) > 0.2
-    """, {"val_air": val_air, "new_vw": new_vw}).fetchone()[0]
+    """, {"node_id": node_id, "val_air": val_air, "new_vw": new_vw}).fetchone()[0]
     if mismatch > 0:
         print(f"\n  ⚠️  {mismatch} 行的 soil_moisture 与 soil_adc_raw 不一致（可能因四舍五入）")
     else:
@@ -231,13 +219,13 @@ def main():
         print(f"错误：数据库文件 '{args.db_path}' 不存在", file=sys.stderr)
         sys.exit(1)
 
-    print(f"数据库: {args.db_path}")
+    print(f"数据库: {args.db_path} (节点: {args.node_id})")
     if not args.apply:
         print("⚠️  预览模式（加 --apply 实际执行）")
 
     conn = sqlite3.connect(args.db_path)
     try:
-        show_stats(conn, args.val_air, args.old_val_water, args.new_val_water)
+        show_stats(conn, args.node_id, args.val_air, args.old_val_water, args.new_val_water)
 
         if not args.apply:
             print(f"{'='*60}")
@@ -247,10 +235,10 @@ def main():
             print(f"{'='*60}")
             print("  执行重校准...")
             print(f"{'='*60}\n")
-            run_migration(conn, args.val_air, args.old_val_water, args.new_val_water, apply_changes=True)
+            run_migration(conn, args.node_id, args.val_air, args.old_val_water, args.new_val_water, apply_changes=True)
             conn.commit()
             print(f"\n  ✅ 重校准完成，已提交事务\n")
-            verify(conn, args.val_air, args.new_val_water)
+            verify(conn, args.node_id, args.val_air, args.new_val_water)
     except Exception as e:
         conn.rollback()
         print(f"\n❌ 错误: {e}", file=sys.stderr)

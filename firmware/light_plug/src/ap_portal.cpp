@@ -1,4 +1,5 @@
 #include "ap_portal.h"
+#include "network.h"
 #include "plug_log.h"
 #include "plug_policy.h"
 #include <DNSServer.h>
@@ -230,8 +231,13 @@ static void handle_ota_upload() {
             g_ota_busy = false;
         }
     } else if (upload.status == UPLOAD_FILE_WRITE && g_ota_busy) {
-        if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
+        if (upload.totalSize == 0 && upload.currentSize > 0 && upload.buf[0] != 0xE9) {
+            Update.end();
+            g_ota_err = F("invalid firmware magic (not ESP8266 .bin)");
+            g_ota_busy = false;
+        } else if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
             g_ota_err = Update.getErrorString();
+            Update.end();
             g_ota_busy = false;
         }
     } else if (upload.status == UPLOAD_FILE_END && g_ota_busy) {
@@ -274,7 +280,8 @@ void ap_portal_start(RuntimeConfig& cfg) {
     WiFi.setOutputPower(20.5f);
     char ap_name[32];
     snprintf(ap_name, sizeof(ap_name), "DewyPlug-%04X", static_cast<unsigned>(ESP.getChipId() & 0xFFFFu));
-    const char* pass = strlen(AP_PASSWORD) >= 8 ? AP_PASSWORD : nullptr;
+    // 永不静默启动无密码开放热点：若编译期密码不足 8 位则回退到默认 WPA2 密码
+    const char* pass = strlen(AP_PASSWORD) >= 8 ? AP_PASSWORD : "dewyplug";
     WiFi.softAP(ap_name, pass);
 
     g_dns = new DNSServer();
@@ -299,11 +306,12 @@ void ap_portal_loop(uint32_t now_ms) {
 
     now_ms = millis();
     if (g_pending_reboot && static_cast<int32_t>(now_ms - g_reboot_at_ms) >= 0) {
-        ESP.restart();
+        network_save_rtc_and_reboot("ap_portal");
+        return;
     }
     if (!g_ota_busy && plug::elapsed_since(now_ms, g_last_activity_ms) >= kApIdleTimeoutMs) {
         plug_log.logf("AP portal idle timeout, rebooting to STA");
-        ESP.restart();
+        network_save_rtc_and_reboot("ap_timeout");
     }
 }
 

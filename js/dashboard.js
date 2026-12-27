@@ -9,6 +9,7 @@ import { fetchAllData } from './refresh.js';
 
 let lightToggleInProgress = false;
 let feedingActionInProgress = false;
+let sensorReqGen = 0;
 
 // 最近一帧的节点读数，供 toggleSoilView 与喂食操作后就地刷新卡片而无需重新拉取。
 let _lastNodeData = null;
@@ -18,6 +19,11 @@ let _lastGlobalData = null;
 function formatVal(v, unit) {
     if (v === undefined || v === null) return '--';
     return `${fmtNum(v)}${unit ? ' ' + unit : ''}`;
+}
+
+/** 拼进 innerHTML 的数值一律经 escapeHtml，阻断任意远端字段向 DOM 注入标记。 */
+function formatValHtml(v, unit) {
+    return escapeHtml(formatVal(v, unit));
 }
 
 // 水温样本在这个秒数以内都算新鲜（与固件的 MAX_SAMPLE_GAP 15s 一致），
@@ -94,7 +100,8 @@ function waterStatus(data) {
     if (data.water_temp_valid === false) parts.push(t('feeding_probe_fault'));
     else if (data.water_temp_age > WATER_SAMPLE_FRESH_S) parts.push(t('sample_age', { seconds: data.water_temp_age }));
     if (data.time_valid === false) parts.push(t('feeding_time_pending'));
-    for (const alarm of data.alarms || []) {
+    for (const alarm of (Array.isArray(data.alarms) ? data.alarms : [])) {
+        if (!alarm || typeof alarm !== 'object') continue;
         let text = t('alarm_' + alarm.kind);
         if (alarm.kind === 'change') text += ' · ' + t(alarm.direction > 0 ? 'temp_rising' : 'temp_falling');
         if (alarm.acknowledged) text += ' · ' + t('alarm_ack');
@@ -137,27 +144,27 @@ export function renderDynamicCards(nodeData, globalData) {
         // 只有异常（离线、探头故障、报警…）才有副标题，正常时与其它卡片一样只有数值
         const status = waterStatus(nodeData);
         const subtitle = status ? `<div class="card-subtitle">${status}</div>` : '';
-        html += `<div class="card"><div class="card-title">${escapeHtml(metricLabel('water_temp'))}</div><div class="card-value" style="color: var(--metric-water-temp);">${formatVal(nodeData.water_temp, '℃')}</div>${subtitle}</div>`;
+        html += `<div class="card"><div class="card-title">${escapeHtml(metricLabel('water_temp'))}</div><div class="card-value" style="color: var(--metric-water-temp);">${formatValHtml(nodeData.water_temp, '℃')}</div>${subtitle}</div>`;
     }
 
     // 2. 气温
     if (nodeData.temperature !== undefined) {
-        html += `<div class="card"><div class="card-title">` + t('temp') + `</div><div class="card-value" style="color: var(--metric-temp);">${formatVal(nodeData.temperature, '℃')}</div></div>`;
+        html += `<div class="card"><div class="card-title">` + escapeHtml(t('temp')) + `</div><div class="card-value" style="color: var(--metric-temp);">${formatValHtml(nodeData.temperature, '℃')}</div></div>`;
     }
 
     // 3. 湿度
     if (nodeData.humidity !== undefined) {
-        html += `<div class="card"><div class="card-title">` + t('humidity') + `</div><div class="card-value" style="color: var(--metric-hum);">${formatVal(nodeData.humidity, '%')}</div></div>`;
+        html += `<div class="card"><div class="card-title">` + escapeHtml(t('humidity')) + `</div><div class="card-value" style="color: var(--metric-hum);">${formatValHtml(nodeData.humidity, '%')}</div></div>`;
     }
 
     // 4. 土壤湿度 (如果节点包含)
     if (nodeData.soil_moisture !== undefined) {
         const showRaw = state.soilShowRaw;
         const flippedClass = showRaw ? ' flipped' : '';
-        const moistureLabel = t('soil_moisture');
-        const moistureValue = formatVal(nodeData.soil_moisture, '%');
-        const rawLabel = t('soil_adc_raw');
-        const rawValue = formatVal(nodeData.soil_adc_raw, '');
+        const moistureLabel = escapeHtml(t('soil_moisture'));
+        const moistureValue = formatValHtml(nodeData.soil_moisture, '%');
+        const rawLabel = escapeHtml(t('soil_adc_raw'));
+        const rawValue = formatValHtml(nodeData.soil_adc_raw, '');
         // 浇了水湿度却没动：多半是水瓶空了。补水后湿度一上升，服务端会自动撤掉这条
         const supplyAlert = globalData.watering_alerts?.[state.currentDevice]
             ? `<div class="card-subtitle" style="color: var(--danger);">${escapeHtml(t('pump_supply_alert'))}</div>`
@@ -178,7 +185,7 @@ export function renderDynamicCards(nodeData, globalData) {
 
     // 5. 气压
     if (nodeData.pressure !== undefined) {
-        html += `<div class="card"><div class="card-title">` + t('pressure') + `</div><div class="card-value" style="color: var(--metric-pres);">${formatVal(nodeData.pressure, 'hPa')}</div></div>`;
+        html += `<div class="card"><div class="card-title">` + escapeHtml(t('pressure')) + `</div><div class="card-value" style="color: var(--metric-pres);">${formatValHtml(nodeData.pressure, 'hPa')}</div></div>`;
     }
 
     // 6. 其它额外指标 (除固定六项与专属卡片之外的量)
@@ -186,7 +193,7 @@ export function renderDynamicCards(nodeData, globalData) {
         const label = escapeHtml(metricLabel(key));
         const unit = metricUnit(key);
         html += `<div class="card"><div class="card-title">${label}</div>`
-             + `<div class="card-value" style="color: ${metricColor(key)};">${formatVal(value, unit)}</div></div>`;
+             + `<div class="card-value" style="color: ${metricColor(key)};">${formatValHtml(value, unit)}</div></div>`;
     }
 
     // 7. 喂食状态
@@ -284,9 +291,12 @@ export function renderDynamicCards(nodeData, globalData) {
                 color = status === 'ON' ? 'var(--metric-light-on)' : 'var(--text-muted)';
                 statusText = status === 'ON' ? t('state_on') : (status === 'OFF' ? t('state_off') : status);
             }
-            // role/tabindex 让这张卡片可以 Tab 到达；Enter/Space 由
-            // ui.js 的 initKeyboardActivation 统一处理
-            html += `<div class="card" id="light-card" role="button" tabindex="0" style="cursor: pointer;" onclick="toggleLight()"><div class="card-title">${t('light_title')}</div><div class="card-value" id="light-status" data-status="${escapeHtml(status || '')}" style="color: ${color};">${escapeHtml(statusText)}</div>${subtitle}</div>`;
+            // 仅持有 water key 时才把补光灯卡片标记为可交互按钮，避免访客看到空点无反应的可点击手势
+            const canToggleLight = !!getWaterKey();
+            const lightAttrs = canToggleLight
+                ? `class="card card-interactive" id="light-card" role="button" tabindex="0" onclick="toggleLight()"`
+                : `class="card" id="light-card"`;
+            html += `<div ${lightAttrs}><div class="card-title">${escapeHtml(t('light_title'))}</div><div class="card-value" id="light-status" data-status="${escapeHtml(status || '')}" style="color: ${color};">${escapeHtml(statusText)}</div>${subtitle}</div>`;
         }
     }
 
@@ -337,8 +347,11 @@ export async function fetchSensorData() {
     // 无密钥 = 访客路径，设计上什么都不发生：不请求、不提示
     if (!getViewerKey()) return;
 
+    const reqGen = ++sensorReqGen;
+    const reqDev = state.currentDevice;
     try {
         const res = await apiGet('/api/monitor');
+        if (reqGen !== sensorReqGen) return;
 
         // 404 是"密钥不对/端点不存在"的统一答复（worker.js 有意不区分），
         // 属于访客路径，必须保持静默；其余失败才是真的连不上。
@@ -346,6 +359,7 @@ export async function fetchSensorData() {
         if (!res.ok) { showConnectionLost(); return; }
 
         const data = await res.json();
+        if (reqGen !== sensorReqGen || state.currentDevice !== reqDev) return;
         if (data.error) { showConnectionLost(); return; }
 
         const nodeData = data.nodes ? data.nodes[state.currentDevice] : {};
@@ -417,7 +431,7 @@ export async function triggerWatering() {
     btn.disabled = true; btn.innerText = t('watering_ing');
     try {
         const res = await apiWaterPost('/api/water', { duration, node_id: state.currentDevice });
-        if (res.ok) { showToast(t('watering_cmd'), 'success'); setTimeout(() => { btn.innerText = t('water_btn'); btn.disabled = false; fetchAllData(true); }, 2000); }
+        if (res.ok) { showToast(t('watering_cmd'), 'success'); setTimeout(() => { btn.innerText = t('water_btn'); btn.disabled = false; fetchAllData(false); }, 2000); }
         else throw new Error('fail');
     } catch (e) { showToast(t('water_fail'), 'error'); setTimeout(() => { btn.innerText = t('water_btn'); btn.disabled = false; }, 2000); }
 }
@@ -478,6 +492,7 @@ let _feedHoldCard = null;
 let _feedStartX = 0;
 let _feedStartY = 0;
 let _feedSuppressClick = false;
+let _feedSuppressTimer = null;
 let _feedLastPointerType = 'mouse';
 let _feedControlsBound = false;
 
@@ -501,6 +516,8 @@ export function initFeedingCardControls() {
         if (!card || card.dataset?.feedingCanSkip !== '1') return;
 
         cancelFeedHold();
+        if (_feedSuppressTimer) { clearTimeout(_feedSuppressTimer); _feedSuppressTimer = null; }
+        _feedSuppressClick = false;
         _feedHoldCard = card;
         _feedStartX = e.clientX;
         _feedStartY = e.clientY;
@@ -512,7 +529,7 @@ export function initFeedingCardControls() {
             if (_feedHoldVisualTimer) { clearTimeout(_feedHoldVisualTimer); _feedHoldVisualTimer = null; }
             if (_feedHoldCard) { _feedHoldCard.classList.remove('is-holding'); _feedHoldCard = null; }
             _feedSuppressClick = true;
-            setTimeout(() => { _feedSuppressClick = false; }, 800);
+            _feedSuppressTimer = setTimeout(() => { _feedSuppressClick = false; _feedSuppressTimer = null; }, 800);
             if (typeof navigator !== 'undefined' && navigator.vibrate) navigator.vibrate(25);
             toggleFeeding('skip');
         }, FEEDING_LONG_PRESS_MS);
@@ -580,12 +597,14 @@ export async function toggleFeeding(explicitAction) {
                     : (prevStatus === 'skipped' ? 'feeding_skip_undone' : 'feeding_undone'));
             showToast(t(msgKey), 'success');
             if (body.snapshot && state.currentDevice === nodeId) {
+                // 递增请求代数，阻止在途的旧 /api/monitor 回包覆盖刚刚确认的喂食状态
+                sensorReqGen++;
                 const nextNode = { ...(_lastNodeData || {}), ...body.snapshot };
                 renderDynamicCards(nextNode, _lastGlobalData || {});
             }
         } else {
             showToast(t('feeding_sent'), 'info');
-            setTimeout(() => fetchAllData(true), 1500);
+            setTimeout(() => fetchAllData(false), 1500);
         }
     } catch (e) {
         showToast(e.message === 'offline' ? t('feeding_offline') : t('feeding_fail'), 'error');

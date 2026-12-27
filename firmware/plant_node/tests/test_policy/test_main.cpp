@@ -228,6 +228,11 @@ void ota_trial_requires_stability_and_live_main_loop() {
     TEST_ASSERT_EQUAL_STRING("main_loop_stalled",health.failure(120000));
     health.lastLoop=119999;
     TEST_ASSERT_EQUAL_STRING("confirmation_timeout",health.failure(120000));
+    // Evaluating failureAtDeadline at 115s with a live main loop records confirmation_timeout, not main_loop_stalled.
+    health.lastLoop=115000;
+    TEST_ASSERT_EQUAL_STRING("confirmation_timeout",health.failureAtDeadline(115001));
+    health.lastLoop=112000;
+    TEST_ASSERT_EQUAL_STRING("main_loop_stalled",health.failureAtDeadline(115001));
     health.started=0xfffffff0u; health.lastLoop=30000-16;
     TEST_ASSERT_TRUE(health.ready(30000-16));
 }
@@ -527,6 +532,27 @@ void correct_fed_backfills_past_feed_and_score() {
     Time unsynced=day1; unsynced.date=0;
     TEST_ASSERT_FALSE(f.correctFed(c,unsynced,day0.date,day0.utc,10.f));
 }
+void end_hour_24_auto_skips_on_midnight_rollover() {
+    Config c; c.low_alarm_enabled=false; c.accumulation=true; c.skip_cycle=true;
+    c.start_hour=7; c.end_hour=24;
+    TEST_ASSERT_TRUE(c.valid());
+    Feeding f; auto s=good(22);
+    f.state.score=110.f;
+    Time day0=at(0); // 20260101 07:00
+    f.tick(c,day0,s);
+    TEST_ASSERT_TRUE(f.state.due);
+    // 23:00 on day0 is still before 24:00, remains due.
+    Time late=day0; late.hour=23; late.ms+=16*3600*1000;
+    f.tick(c,late,s);
+    TEST_ASSERT_TRUE(f.state.due);
+    // Midnight rollover to day1 00:05: must auto-skip day0 and reset score because skip_cycle=true.
+    Time day1early=at(17*3600+300); // 20260102 00:05
+    f.tick(c,day1early,s);
+    TEST_ASSERT_FALSE(f.state.due);
+    TEST_ASSERT_EQUAL(int(Action::Skipped),int(f.state.action));
+    TEST_ASSERT_EQUAL(day0.date,f.state.action_date);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f,0.f,f.state.score);
+}
 int main() {
     UNITY_BEGIN();
     RUN_TEST(cool_third_morning); RUN_TEST(warm_next_morning); RUN_TEST(skip_dates_and_auto_skip);
@@ -539,5 +565,6 @@ int main() {
     RUN_TEST(hold_intent_resolution_and_multi_meal_priority);
     RUN_TEST(led_engine_oklab_temp_spectrum_and_motion);
     RUN_TEST(correct_fed_backfills_past_feed_and_score);
+    RUN_TEST(end_hour_24_auto_skips_on_midnight_rollover);
     return UNITY_END();
 }

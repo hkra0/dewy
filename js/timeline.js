@@ -1,4 +1,4 @@
-// 照片时间轴播放器与 GIF 导出。
+// 照片时间轴播放器与延时导出。
 import { t } from './i18n.js';
 import { showToast } from './ui.js';
 import { getViewerKey, nodeCaps } from './state.js';
@@ -12,6 +12,29 @@ let tlSpeed = 500;
 const tlThumbCache = new Map();
 const tlFetching = new Set();
 let tlLastFetchTime = 0;
+let fullPhotoBlobUrl = null;
+let tlVisBound = false;
+
+export function stopTimelinePlay() {
+    if (!tlPlaying) return;
+    clearInterval(tlInterval);
+    tlInterval = null;
+    tlPlaying = false;
+    const btn = document.getElementById('tl-play-btn');
+    if (btn) btn.innerHTML = "&#9654;";
+}
+
+export function invalidatePhotoTimeline() {
+    tlLastFetchTime = 0;
+}
+
+function bindTimelineVisibilityPause() {
+    if (tlVisBound || typeof document === 'undefined' || !document.addEventListener) return;
+    tlVisBound = true;
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'hidden') stopTimelinePlay();
+    });
+}
 
 export function getPhotoVersion(photo) {
     if (!photo) return '';
@@ -20,6 +43,7 @@ export function getPhotoVersion(photo) {
 
 export async function loadPhotoTimeline(forceFetch = false) {
     if (!getViewerKey() || !nodeCaps().daily_photo) return;
+    bindTimelineVisibilityPause();
 
     const loadingEl = document.getElementById('timeline-loading');
     const imgEl = document.getElementById('timeline-img');
@@ -36,12 +60,13 @@ export async function loadPhotoTimeline(forceFetch = false) {
         if (emptyEl) emptyEl.classList.add('hidden');
         if (loadingEl) loadingEl.classList.remove('hidden');
     }
+    let loadError = false;
     try {
         const res = await apiGet('/api/photos');
         if (res.ok) {
             const list = await res.json();
             // Reverse to chronological order (oldest -> newest for timeline play)
-            const newPhotos = list.reverse();
+            const newPhotos = Array.isArray(list) ? list.reverse() : [];
             newPhotos.forEach(p => {
                 const oldP = tlPhotos.find(old => old.date === p.date);
                 if (oldP && getPhotoVersion(oldP) !== getPhotoVersion(p) && tlThumbCache.has(p.date)) {
@@ -51,20 +76,26 @@ export async function loadPhotoTimeline(forceFetch = false) {
             });
             tlPhotos = newPhotos;
             tlLastFetchTime = Date.now();
+        } else if (res.status !== 404) {
+            loadError = true;
         }
     } catch (e) {
         console.error("Failed to load photo list", e);
+        loadError = true;
     }
 
     if (tlPhotos.length === 0) {
         if (loadingEl) loadingEl.classList.add('hidden');
         imgEl.src = "";
         dateEl.innerText = "";
-        if (emptyEl) emptyEl.classList.remove('hidden');
+        if (emptyEl) {
+            emptyEl.innerText = loadError ? t('load_failed') : t('no_photos');
+            emptyEl.classList.remove('hidden');
+        }
         slider.max = "0";
         slider.value = "0";
         counter.innerText = "0 / 0";
-        if (tlPlaying) toggleTimelinePlay();
+        stopTimelinePlay();
         return;
     }
 
@@ -88,13 +119,19 @@ async function fetchThumb(date) {
             const blob = await res.blob();
             const url = URL.createObjectURL(blob);
             tlThumbCache.set(date, url);
-            // Maintain max cache size of 20
-            if (tlThumbCache.size > 20) {
-                const oldestKey = tlThumbCache.keys().next().value;
-                if (oldestKey !== tlPhotos[tlCurrentIdx]?.date) {
-                    URL.revokeObjectURL(tlThumbCache.get(oldestKey));
-                    tlThumbCache.delete(oldestKey);
+            // 真正按 LRU 淘汰最久未用且非当前帧的缩略图，防止缓存无限增长
+            const currentDate = tlPhotos[tlCurrentIdx]?.date;
+            while (tlThumbCache.size > 20) {
+                let evicted = false;
+                for (const key of tlThumbCache.keys()) {
+                    if (key !== currentDate) {
+                        URL.revokeObjectURL(tlThumbCache.get(key));
+                        tlThumbCache.delete(key);
+                        evicted = true;
+                        break;
+                    }
                 }
+                if (!evicted) break;
             }
         }
     } catch (e) {
@@ -120,20 +157,29 @@ export async function renderTimelineFrame(idx) {
 
     const imgEl = document.getElementById('timeline-img');
     // alt 不能留空串：这张图是页面主内容，不是装饰
-    imgEl.alt = `plant photo ${photo.date}`;
+    imgEl.alt = `${t('photo_log')} ${photo.date}`;
     const loadingEl = document.getElementById('timeline-loading');
     const emptyEl = document.getElementById('timeline-empty');
     if (emptyEl) emptyEl.classList.add('hidden');
 
     if (tlThumbCache.has(photo.date)) {
+        const cached = tlThumbCache.get(photo.date);
+        // 刷新 LRU 顺序
+        tlThumbCache.delete(photo.date);
+        tlThumbCache.set(photo.date, cached);
         if (loadingEl) loadingEl.classList.add('hidden');
-        imgEl.src = tlThumbCache.get(photo.date);
+        imgEl.src = cached;
     } else {
         if (!imgEl.getAttribute('src') && loadingEl) loadingEl.classList.remove('hidden');
         await fetchThumb(photo.date);
-        if (tlThumbCache.has(photo.date) && tlCurrentIdx === idx) {
+        if (tlCurrentIdx === idx) {
             if (loadingEl) loadingEl.classList.add('hidden');
-            imgEl.src = tlThumbCache.get(photo.date);
+            if (tlThumbCache.has(photo.date)) {
+                imgEl.src = tlThumbCache.get(photo.date);
+            } else if (!imgEl.getAttribute('src') && emptyEl) {
+                emptyEl.innerText = t('load_failed');
+                emptyEl.classList.remove('hidden');
+            }
         }
     }
 
@@ -150,14 +196,11 @@ export async function renderTimelineFrame(idx) {
 export function toggleTimelinePlay() {
     const btn = document.getElementById('tl-play-btn');
     if (tlPlaying) {
-        clearInterval(tlInterval);
-        tlInterval = null;
-        tlPlaying = false;
-        btn.innerHTML = "&#9654;";
+        stopTimelinePlay();
     } else {
         if (tlPhotos.length <= 1) return;
         tlPlaying = true;
-        btn.innerHTML = "&#10074;&#10074;";
+        if (btn) btn.innerHTML = "&#10074;&#10074;";
         if (tlCurrentIdx === tlPhotos.length - 1) {
             tlCurrentIdx = 0;
             renderTimelineFrame(0);
@@ -166,7 +209,7 @@ export function toggleTimelinePlay() {
             if (tlCurrentIdx < tlPhotos.length - 1) {
                 renderTimelineFrame(tlCurrentIdx + 1);
             } else {
-                toggleTimelinePlay(); // Auto stop at end
+                stopTimelinePlay(); // Auto stop at end
             }
         }, tlSpeed);
     }
@@ -201,109 +244,11 @@ export function setTimelineSpeed(ms) {
     }
 }
 
-// GIF 导出的两道闸门。
-//
-// 每张照片都是一次 浏览器→Cloudflare→隧道→树莓派 的往返。不限帧数、不控并发
-// 的话，几百张就是几百次串行往返，而且几百个 data URL 会同时驻留内存喂给
-// gifshot——手机上基本等于卡死或标签页崩溃。
-//
-// 按项目自己的保留策略（近 7 天必留 + 对数稀疏化），照片总数只增不减，
-// 所以上限是必需的，不是保险。
 const GIF_MAX_FRAMES = 120;
-const GIF_FETCH_CONCURRENCY = 5;
-
-/** 超过上限时均匀抽样，并保证首尾两帧一定入选（延时动图的起止最有信息量）。 */
-export function selectGifFrames(photos, max = GIF_MAX_FRAMES) {
-    if (photos.length <= max) return photos;
-    const step = (photos.length - 1) / (max - 1);
-    const picked = [];
-    for (let i = 0; i < max; i++) picked.push(photos[Math.round(i * step)]);
-    return picked;
-}
-
-/** 并发拉取并水印化所有帧，返回值按原顺序排列（失败的帧被剔除）。 */
-async function buildGifFrames(photos, onProgress) {
-    const frames = new Array(photos.length).fill(null);
-    let nextIdx = 0;
-    let done = 0;
-
-    // 单线程 JS：nextIdx++ 与后面的 await 之间没有让出点，不会取到重复下标。
-    async function worker() {
-        for (let i = nextIdx++; i < photos.length; i = nextIdx++) {
-            const photo = photos[i];
-            let imgUrl = tlThumbCache.get(photo.date);
-            let tempBlobUrl = null;
-
-            if (!imgUrl) {
-                try {
-                    const ver = getPhotoVersion(photo);
-                    const res = await apiGet(`/api/photos/${photo.date}?thumb=1${ver ? '&v=' + ver : ''}`);
-                    if (res.ok) {
-                        tempBlobUrl = URL.createObjectURL(await res.blob());
-                        imgUrl = tempBlobUrl;
-                    }
-                } catch (err) {
-                    console.error(`Error fetching frame ${photo.date}`, err);
-                }
-            }
-
-            if (imgUrl) frames[i] = await createWatermarkedFrame(imgUrl, photo.date);
-            // 临时 blob 用完即释放，不进 tlThumbCache（那是播放器的 LRU，
-            // 导出一次就把它冲掉不划算）
-            if (tempBlobUrl) URL.revokeObjectURL(tempBlobUrl);
-
-            onProgress(++done);
-        }
-    }
-
-    const pool = Math.min(GIF_FETCH_CONCURRENCY, photos.length);
-    await Promise.all(Array.from({ length: pool }, worker));
-    return frames.filter(Boolean);
-}
-
-function createWatermarkedFrame(imgUrl, dateText) {
-    return new Promise((resolve) => {
-        const img = new Image();
-        img.onload = () => {
-            const canvas = document.createElement('canvas');
-            const targetWidth = 480;
-            const aspect = img.naturalHeight / (img.naturalWidth || 1) || (3 / 4);
-            const targetHeight = Math.round(targetWidth * aspect);
-            canvas.width = targetWidth;
-            canvas.height = targetHeight;
-            const ctx = canvas.getContext('2d');
-
-            ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
-
-            ctx.font = '600 13px Inter, -apple-system, sans-serif';
-            const text = dateText.split('T')[0];
-            const textWidth = ctx.measureText(text).width;
-            const padX = 8, padY = 5;
-            const boxX = 10, boxY = targetHeight - 30;
-            const boxW = textWidth + padX * 2;
-            const boxH = 22;
-
-            ctx.fillStyle = 'rgba(0, 0, 0, 0.65)';
-            if (ctx.roundRect) {
-                ctx.beginPath();
-                ctx.roundRect(boxX, boxY, boxW, boxH, 6);
-                ctx.fill();
-            } else {
-                ctx.fillRect(boxX, boxY, boxW, boxH);
-            }
-
-            ctx.fillStyle = '#ffffff';
-            ctx.textBaseline = 'middle';
-            ctx.fillText(text, boxX + padX, boxY + boxH / 2);
-
-            resolve({ dataUrl: canvas.toDataURL('image/jpeg', 0.85), width: targetWidth, height: targetHeight });
-        };
-        img.onerror = () => resolve(null);
-        img.src = imgUrl;
-    });
-}
 
 let exportPollTimer = null;
+let exportPollGen = 0;
+let exportPollErrors = 0;
 let currentExportStatus = null;
 
 function formatFileSize(bytes) {
@@ -376,6 +321,7 @@ export async function pollExportStatus() {
         if (!res.ok) return null;
         const data = await res.json();
         currentExportStatus = data;
+        exportPollErrors = 0;
 
         const modal = document.getElementById('export-modal');
         const isModalOpen = modal && !modal.classList.contains('hidden');
@@ -395,7 +341,6 @@ export async function pollExportStatus() {
                 if ('Notification' in window && Notification.permission === 'granted') {
                     new Notification(t('export_notif_title'), {
                         body: t('export_notif_body'),
-                        icon: '/favicon.ico'
                     });
                 }
             }
@@ -421,12 +366,36 @@ export async function pollExportStatus() {
 
 export function startExportPolling() {
     stopExportPolling();
-    exportPollTimer = setInterval(pollExportStatus, 1000);
+    const gen = ++exportPollGen;
+    exportPollErrors = 0;
+
+    const scheduleNext = (delayMs) => {
+        if (gen !== exportPollGen) return;
+        exportPollTimer = setTimeout(async () => {
+            if (gen !== exportPollGen) return;
+            const data = await pollExportStatus();
+            if (gen !== exportPollGen) return;
+            if (!data) {
+                exportPollErrors++;
+                if (exportPollErrors >= 5) {
+                    stopExportPolling();
+                    showToast(t('load_failed'), 'error');
+                    return;
+                }
+                scheduleNext(Math.min(10000, 1500 * exportPollErrors));
+            } else if (data.status === 'running') {
+                const hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+                scheduleNext(hidden ? 4000 : 1200);
+            }
+        }, delayMs);
+    };
+    scheduleNext(1000);
 }
 
 export function stopExportPolling() {
+    exportPollGen++;
     if (exportPollTimer) {
-        clearInterval(exportPollTimer);
+        clearTimeout(exportPollTimer);
         exportPollTimer = null;
     }
 }
@@ -625,7 +594,7 @@ export async function viewFullPhoto() {
     loader.style.display = 'block';
     statusText.innerText = t('chart_loading');
     statusText.style.display = 'block';
-    statusText.style.color = 'var(--text-main)';
+    statusText.style.color = '';
 
     try {
         const ver = getPhotoVersion(photo);
@@ -639,7 +608,15 @@ export async function viewFullPhoto() {
             hdTs.innerText = photo.date;
             hdTs.classList.remove('hidden');
         };
-        hdImg.src = URL.createObjectURL(blob);
+        hdImg.onerror = () => {
+            loader.style.display = 'none';
+            statusText.style.display = 'block';
+            statusText.innerText = t('fail_hd');
+            statusText.style.color = 'var(--danger)';
+        };
+        if (fullPhotoBlobUrl) URL.revokeObjectURL(fullPhotoBlobUrl);
+        fullPhotoBlobUrl = URL.createObjectURL(blob);
+        hdImg.src = fullPhotoBlobUrl;
     } catch (e) {
         loader.style.display = 'none';
         statusText.style.display = 'block';

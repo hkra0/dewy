@@ -7,11 +7,23 @@ try:
 except ImportError:  # 非树莓派环境下允许导入本模块，实例化时再报错
     smbus2 = None
 
+from core.logfold import log_failure, log_recovery
+
 logger = logging.getLogger(__name__)
 
 # VCC 比例补偿的基准值（A3 通道在标称供电下的读数）。
 # 独立为类常量，方便子类或测试覆盖。
 _VCC_BASE = 22581.0
+# ADS1115 单端输入通道控制字（OS=1, PGA=±4.096V, single-shot）
+_CHANNEL_MUX = {0: 0xC3, 1: 0xD3, 2: 0xE3, 3: 0xF3}
+
+
+def _parse_i2c_addr(addr, default):
+    if addr is None:
+        return default
+    if isinstance(addr, str):
+        return int(addr.strip(), 0)
+    return int(addr)
 
 
 class ADS1115_Soil:
@@ -28,17 +40,23 @@ class ADS1115_Soil:
     """
 
     def __init__(self, **kwargs):
-        self.bus_num = int(kwargs.get("bus", 1))
-        addr = kwargs.get("address", 0x48)
-        if isinstance(addr, str):
-            self.address = int(addr, 16)
-        else:
-            self.address = addr
+        self.bus_num = int(kwargs.get("bus", kwargs.get("i2c_port", 1)))
+        self.address = _parse_i2c_addr(kwargs.get("address"), 0x48)
 
-        self.VAL_AIR = int(kwargs.get("val_air", 17545))
-        self.VAL_WATER = int(kwargs.get("val_water", 6883))
+        self.VAL_AIR = float(kwargs.get("val_air", 17545))
+        self.VAL_WATER = float(kwargs.get("val_water", 6883))
+        if self.VAL_AIR == self.VAL_WATER:
+            raise ValueError("ADS1115 val_air 与 val_water 不能相等")
         # 出厂/配置值：ABC 门控用它做绝对夹紧，防止多次小步漂移累积成大偏移
         self._factory_val_water = self.VAL_WATER
+
+        soil_ch = int(kwargs.get("channel", 0))
+        vcc_ch = int(kwargs.get("vcc_channel", 3))
+        if soil_ch not in _CHANNEL_MUX or vcc_ch not in _CHANNEL_MUX:
+            raise ValueError("ADS1115 channel/vcc_channel 必须为 0..3")
+        self._soil_mux = _CHANNEL_MUX[soil_ch]
+        self._vcc_mux = _CHANNEL_MUX[vcc_ch]
+        self._vcc_base = float(kwargs.get("vcc_base", _VCC_BASE))
 
         # ---- 由 HardwareManager 注入的元信息（驱动本身无依赖 core） ----
         self._data_dir = kwargs.get("_data_dir")
@@ -50,18 +68,28 @@ class ADS1115_Soil:
         self._lock = threading.Lock()
 
         if smbus2 is None:
-            logger.error("未安装 smbus2，ADS1115 不可用（pip install smbus2）")
-            self.bus = None
-            return
+            raise ImportError("未安装 smbus2，ADS1115 不可用（pip install smbus2）")
 
-        try:
-            self.bus = smbus2.SMBus(self.bus_num)
-        except Exception as e:
-            logger.error("ADS1115 初始化失败 (bus=%s addr=0x%02X): %s", self.bus_num, self.address, e)
-            self.bus = None
+        self.bus = None
+        self._open_bus()
 
         # 启动时尝试加载之前持久化的校准基准
         self._load_persisted_calibration()
+
+    def _open_bus(self):
+        if smbus2 is None:
+            return False
+        try:
+            self.bus = smbus2.SMBus(self.bus_num)
+            return True
+        except Exception as e:
+            log_failure(
+                logger, f"ads1115:open:{self.bus_num}:{self.address}",
+                "ADS1115 打开 I2C 总线失败 (bus=%s addr=0x%02X): %s",
+                self.bus_num, self.address, e, level=logging.ERROR,
+            )
+            self.bus = None
+            return False
 
     # ==================== I2C 读取 ====================
 
@@ -70,13 +98,13 @@ class ADS1115_Soil:
 
         读取失败返回 None。
         """
-        if not self.bus:
-            return None
-
         with self._lock:
+            if not self.bus and not self._open_bus():
+                return None
+            key = f"ads1115:read:{self.bus_num}:{self.address}"
             try:
-                # 1. 先读取 A3 通道 (0xF3) 获取此刻真实的供电电压参考值
-                self.bus.write_i2c_block_data(self.address, 0x01, [0xF3, 0x83])
+                # 1. 先读取参考通道 (默认 A3 / 0xF3) 获取此刻真实的供电电压参考值
+                self.bus.write_i2c_block_data(self.address, 0x01, [self._vcc_mux, 0x83])
                 time.sleep(0.05)
                 data_vcc = self.bus.read_i2c_block_data(self.address, 0x00, 2)
                 vcc_raw = (data_vcc[0] << 8) | data_vcc[1]
@@ -85,10 +113,10 @@ class ADS1115_Soil:
                 if vcc_raw <= 0:
                     return None
 
-                # 2. 读取 A0 通道 (0xC3) 连续采样土壤数据
+                # 2. 读取土壤通道 (默认 A0 / 0xC3) 连续采样土壤数据
                 raw_values = []
                 for _ in range(11):
-                    self.bus.write_i2c_block_data(self.address, 0x01, [0xC3, 0x83])
+                    self.bus.write_i2c_block_data(self.address, 0x01, [self._soil_mux, 0x83])
                     time.sleep(0.05)
                     data = self.bus.read_i2c_block_data(self.address, 0x00, 2)
                     raw_val = (data[0] << 8) | data[1]
@@ -109,23 +137,26 @@ class ADS1115_Soil:
                     valid_raws = raw_values
 
                 avg_raw = sum(valid_raws) / len(valid_raws)
-                compensated_raw = avg_raw * (_VCC_BASE / vcc_raw)
+                compensated_raw = avg_raw * (self._vcc_base / vcc_raw)
+                log_recovery(logger, key, "ADS1115 土壤湿度读取已恢复 (bus=%s)", self.bus_num)
                 return compensated_raw
             except (OSError, ZeroDivisionError, ValueError) as e:
-                logger.warning("ADS1115 土壤湿度读取失败 (bus=%s): %s", self.bus_num, e)
+                log_failure(logger, key, "ADS1115 土壤湿度读取失败 (bus=%s): %s", self.bus_num, e)
                 return None
 
     def read(self):
         """读取土壤湿度，返回 ``{"soil_moisture": pct, "soil_adc_raw": raw}``。
 
-        读取失败返回 ``{"soil_moisture": None}``。``soil_adc_raw`` 是补偿后的
-        原始 ADC 值，供校准算法与历史记录使用。
+        读取失败返回 ``{}``（遵循 HAL 契约，避免以 None 冲毁聚合缓冲）。
         """
         compensated_raw = self._read_compensated_raw()
         if compensated_raw is None:
-            return {"soil_moisture": None}
+            return {}
 
-        percent = ((self.VAL_AIR - compensated_raw) / (self.VAL_AIR - self.VAL_WATER)) * 100.0
+        denom = self.VAL_AIR - self.VAL_WATER
+        if denom == 0:
+            return {}
+        percent = ((self.VAL_AIR - compensated_raw) / denom) * 100.0
         return {
             "soil_moisture": round(max(0.0, min(100.0, percent)), 1),
             "soil_adc_raw": round(compensated_raw, 1),
@@ -145,10 +176,12 @@ class ADS1115_Soil:
         try:
             from hardware import soil_calibration
             val = soil_calibration.load_calibration(self._data_dir, self._node_id, self._sensor_id)
-            if val is not None:
+            if val is not None and val < self.VAL_AIR:
                 self.VAL_WATER = val
                 logger.info("ADS1115 加载持久化校准基准 VAL_WATER=%.1f (节点 %s 传感器 %s)",
                             val, self._node_id, self._sensor_id)
+            elif val is not None:
+                logger.warning("忽略非法的持久化 VAL_WATER=%s（不小于 VAL_AIR=%s）", val, self.VAL_AIR)
         except Exception as e:
             logger.warning("加载校准基准失败，使用配置默认值: %s", e)
 
@@ -170,12 +203,18 @@ class ADS1115_Soil:
     def apply_calibration(self, val_water):
         """接受 ABC 任务算出的新基准：更新内存值并持久化。
 
+        若新值与当前值在 0.1 精度下无变化，跳过落盘以避免无意义的 SD 卡写入。
         返回 True 表示已接受（内存已更新；落盘失败只记日志，不影响本次生效，
         与 ``save_calibration`` 一贯的"内存优先"语义一致）。
         """
         from hardware import soil_calibration
 
+        if val_water >= self.VAL_AIR:
+            logger.warning("拒绝非法校准值 VAL_WATER=%.1f（不小于 VAL_AIR=%.1f）", val_water, self.VAL_AIR)
+            return False
         old_val = self.VAL_WATER
+        if round(float(old_val), 1) == round(float(val_water), 1):
+            return True
         self.VAL_WATER = val_water
         if self._data_dir:
             soil_calibration.save_calibration(

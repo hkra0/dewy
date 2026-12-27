@@ -94,24 +94,28 @@ static QueueHandle_t logs=nullptr;
 static portMUX_TYPE logLock=portMUX_INITIALIZER_UNLOCKED;
 static char line[193];
 static size_t used=0;
-static uint32_t dropped=0;
+static std::atomic<uint32_t> dropped{0};
 MaintenanceSerial RemoteSerial;
 
 size_t MaintenanceSerial::write(uint8_t value) {
     Serial.write(value);
+    LogLine item{};
+    bool emit=false;
     portENTER_CRITICAL(&logLock);
     if(value!='\r') {
         if(value!='\n') line[used++]=char(value);
         if(value=='\n' || used==sizeof(line)-1) {
             line[used]=0;
             if(logs && used) {
-                LogLine item{}; memcpy(item.text,line,used+1);
-                if(xQueueSend(logs,&item,0)!=pdPASS) ++dropped;
+                memcpy(item.text,line,used+1);
+                emit=true;
             }
             used=0;
         }
     }
     portEXIT_CRITICAL(&logLock);
+    // FreeRTOS queue APIs must never be called inside a spinlock critical section.
+    if(emit && xQueueSend(logs,&item,0)!=pdPASS) dropped.fetch_add(1);
     return 1;
 }
 static String signature(const String& body) {
@@ -122,8 +126,8 @@ static String signature(const String& body) {
     for(int i=0;i<32;i++) snprintf(hex+2*i,3,"%02x",digest[i]);
     return String(hex);
 }
-static void report(const char* log=nullptr) {
-    if(!transport || strlen(key)<32) return;
+static bool report(const char* log=nullptr) {
+    if(!transport || strlen(key)<32) return false;
     StaticJsonDocument<1536> doc;
     doc["boot"]=boot; doc["board"]=DEWY_BOARD;
     doc["target"]=DEWY_NODE_ID; doc["image_target"]=targetMarker; doc["build"]=buildMarker+11;
@@ -133,7 +137,7 @@ static void report(const char* log=nullptr) {
     const bool hasBackup=partition && running && partition->address!=running->address && esp_ota_get_app_partition_count()>=2;
     doc["ota_max"]=hasBackup ? partition->size : 0;
     doc["session"]=session; doc["offset"]=offset; doc["ack"]=ack;
-    doc["error"]=error; doc["dropped_logs"]=dropped;
+    doc["error"]=error; doc["dropped_logs"]=dropped.load();
     doc["rollback"]=prefsReady && hasBackup;
     doc["ota_protocol"]=otaMarker;
     doc["boot_state"]=trialState; doc["health_ready"]=trial && healthReady();
@@ -145,8 +149,9 @@ static void report(const char* log=nullptr) {
     StaticJsonDocument<2048> envelope;
     envelope["body"]=body; envelope["mac"]=signature(body);
     String json; serializeJson(envelope,json);
-    transport(MQTT_CONFIG_TOPIC "/maintenance/state",json.c_str(),false);
+    bool ok=transport(MQTT_CONFIG_TOPIC "/maintenance/state",json.c_str(),false);
     lastReport=millis();
+    return ok;
 }
 void maintenance_init() {
     for(int i=0;i<4;i++) snprintf(boot+8*i,9,"%08x",esp_random());
@@ -200,7 +205,11 @@ void maintenance_command(const byte* payload,unsigned length) {
             if(err==ESP_OK) {
                 trial=false; bootConfirmed=true; trialState="valid";
                 error="";
-                if(trialTimer) esp_timer_stop(trialTimer);
+                if(trialTimer) {
+                    esp_timer_stop(trialTimer);
+                    esp_timer_delete(trialTimer);
+                    trialTimer=nullptr;
+                }
                 saveResult(resultSession,resultBuild,"succeeded","");
             } else { error="Failed to mark firmware valid"; }
         }
@@ -237,12 +246,14 @@ void maintenance_command(const byte* payload,unsigned length) {
         unsigned char chunk[768];
         int result=mbedtls_base64_decode(chunk,sizeof(chunk),&size,
                          reinterpret_cast<const unsigned char*>(encoded.c_str()),encoded.length());
-        if(result || !size || at>offset || at+size>total || (at<offset && at+size!=offset)) {
+        if(result || !size || at>offset || at+size>total || (at<offset && at+size>offset)) {
             error="Invalid chunk or offset";
         } else if(at==offset) {
             if(Update.write(chunk,size)!=size) error=Update.errorString();
             else offset+=size;
         }
+        // Delayed QoS-1 duplicate chunks completely below current offset (at+size<=offset)
+        // are safely acknowledged without rewriting or aborting the transfer.
         if(error.isEmpty()) ack="chunk";
     } else if(op=="end") {
         if(offset!=total) error="Incomplete image";
@@ -264,7 +275,9 @@ void maintenance_command(const byte* payload,unsigned length) {
 }
 void maintenance_tick(bool connected) {
     if(trial && millis()>115000 && trialFailure.isEmpty()) {
-        trialFailure=healthSnapshot().failure(millis()+5000);
+        // Evaluate main-loop liveness against real millis() so a healthy loop records
+        // confirmation_timeout instead of falsely triggering main_loop_stalled.
+        trialFailure=healthSnapshot().failureAtDeadline(millis());
         saveResult(resultSession,resultBuild,"pending",trialFailure.c_str());
     }
     if(committed && uint32_t(millis()-rebootAt)>1500) ESP.restart();
@@ -277,7 +290,9 @@ void maintenance_tick(bool connected) {
     static uint32_t lastLog=0;
     if(uint32_t(millis()-lastLog)>=100) {
         LogLine item{};
-        if(logs && xQueueReceive(logs,&item,0)==pdPASS) report(item.text);
+        if(logs && xQueueReceive(logs,&item,0)==pdPASS) {
+            if(!report(item.text)) dropped.fetch_add(1);
+        }
         lastLog=millis();
     }
 }

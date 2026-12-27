@@ -192,16 +192,25 @@ void feeding_update(const aqua::Sample& s) {
     view.meals_fed=(n.date && policy.state.action_date==n.date) ? policy.state.meals_fed : 0;
     view.meals_skipped=(n.date && policy.state.action_date==n.date) ? policy.state.meals_skipped : 0;
     int nextMin=policy.nextMealMinute(rtConfig,n);
-    if(nextMin>=0) {
-        char buf[8]; snprintf(buf,sizeof(buf),"%02d:%02d",nextMin/60,nextMin%60);
-        view.next_meal_time=buf;
-    } else {
-        view.next_meal_time="";
+    static int cachedNextMin=-2;
+    if(nextMin!=cachedNextMin) {
+        cachedNextMin=nextMin;
+        if(nextMin>=0) {
+            char buf[8]; snprintf(buf,sizeof(buf),"%02d:%02d",nextMin/60,nextMin%60);
+            view.next_meal_time=buf;
+        } else {
+            view.next_meal_time="";
+        }
     }
     view.is_fed=n.date && policy.state.action_date==n.date && (view.meals_fed>0 || policy.state.action==aqua::Action::Fed);
-    view.fed_time="";
-    if(policy.state.fed_utc) {
-        time_t epoch=policy.state.fed_utc; tm t; localtime_r(&epoch,&t);
-        char text[24]; strftime(text,sizeof(text),"%Y-%m-%d %H:%M",&t); view.fed_time=text;
+    static int64_t cachedFedUtc=-1;
+    if(policy.state.fed_utc!=cachedFedUtc) {
+        cachedFedUtc=policy.state.fed_utc;
+        if(policy.state.fed_utc) {
+            time_t epoch=policy.state.fed_utc; tm t; localtime_r(&epoch,&t);
+            char text[24]; strftime(text,sizeof(text),"%Y-%m-%d %H:%M",&t); view.fed_time=text;
+        } else {
+            view.fed_time="";
+        }
     }
 }

@@ -8,10 +8,12 @@
 抛异常自动 rollback，任何路径下都保证 close（含提前 return）。
 """
 
+from contextlib import contextmanager
+from itertools import groupby
 import logging
+import math
 import os
 import sqlite3
-from contextlib import contextmanager
 
 import core.state as state
 
@@ -91,6 +93,15 @@ def execute(sql, params=()):
     """单条写入，返回受影响行数。"""
     with get_conn() as conn:
         return conn.execute(sql, params).rowcount
+
+
+def wal_checkpoint():
+    """在低峰维护期执行 WAL 截断检查点，防止长期运行后 WAL 文件持续占用空间。"""
+    try:
+        with get_conn() as conn:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    except Exception as e:
+        logger.warning("SQLite WAL checkpoint 失败: %s", e)
 
 
 # ==================== 建表 ====================
@@ -179,14 +190,28 @@ def init_db():
             conn.execute("ALTER TABLE watering_log ADD COLUMN soil_after REAL")
             logger.info("已为 watering_log 添加 soil_after 列（脉冲浇水）")
 
+        # 每日照片补光状态列：1=正常或无需补拍，0=拍摄时补光失败待同日恢复后补拍
+        photo_cols = [row[1] for row in conn.execute("PRAGMA table_info(photo_log)")]
+        if "lit" not in photo_cols:
+            conn.execute("ALTER TABLE photo_log ADD COLUMN lit INTEGER DEFAULT 1")
+            logger.info("已为 photo_log 添加 lit 列（补光失败自动补拍）")
+
 
 # ==================== node_data（传感器归档） ====================
+
+def _finite_or_none(value):
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value) if math.isfinite(value) else None
+    return None
+
 
 def _extra_metric_rows(record):
     """一条采样里不属于 node_data 固定列的数值字段。
 
-    只收数值：驱动返回状态字符串（"ok"、设备型号之类）是常见写法，
-    把它们塞进 value REAL 列没有意义。None 也跳过，长表里存空行没价值。
+    只收有限数值：驱动返回状态字符串（"ok"、设备型号之类）是常见写法，
+    把它们塞进 value REAL 列没有意义。None 与 NaN/Inf 也跳过。
     """
     from core.metric_metadata import SNAPSHOT_METADATA
     node_id = record.get("node_id")
@@ -196,7 +221,10 @@ def _extra_metric_rows(record):
             continue
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             continue
-        rows.append((node_id, key, float(value)))
+        fval = float(value)
+        if not math.isfinite(fval):
+            continue
+        rows.append((node_id, key, fval))
     return rows
 
 
@@ -219,9 +247,13 @@ def insert_node_data(records):
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         ''', [
             (d.get("node_id"),
-             d.get("temperature"), d.get("humidity"), d.get("soil_moisture"),
-             d.get("soil_adc_raw"),
-             d.get("pressure"), d.get("voltage"), d.get("current"))
+             _finite_or_none(d.get("temperature")),
+             _finite_or_none(d.get("humidity")),
+             _finite_or_none(d.get("soil_moisture")),
+             _finite_or_none(d.get("soil_adc_raw")),
+             _finite_or_none(d.get("pressure")),
+             _finite_or_none(d.get("voltage")),
+             _finite_or_none(d.get("current")))
             for d in records
         ])
         if extra_rows:
@@ -360,12 +392,12 @@ def query_7d_metrics(node_id, days=7):
     """过去 days 天按小时聚合的额外指标，返回 [(时刻桶, key, 聚合值), ...]。
 
     时刻桶格式为 'YYYY-MM-DD HH:00'，调用方据此切片并进同一条时间轴。
-    离散事件（如 fed 喂食）按 MAX 聚合避免被 0 冲淡，连续测量量按 AVG 聚合。
+    离散事件（如 fed / skipped）按 MAX 聚合避免被 0 冲淡，连续测量量按 AVG 聚合。
     """
     return query('''
         SELECT strftime('%Y-%m-%d %H:00', timestamp, 'localtime') as hour_bucket,
                key,
-               CASE WHEN key = 'fed' THEN MAX(value) ELSE AVG(value) END
+               CASE WHEN key IN ('fed', 'skipped') THEN MAX(value) ELSE AVG(value) END
         FROM node_metrics
         WHERE node_id=? AND timestamp >= datetime('now', ?)
         GROUP BY hour_bucket, key
@@ -416,9 +448,14 @@ def mark_anomalies(row_ids):
 # ==================== watering_log（浇水） ====================
 
 def query_last_watering_time(node_id):
-    """最近一次浇水的 UTC 时间字符串；从未浇过返回 None。"""
+    """最近一次实际出水浇水的 UTC 时间字符串；从未成功出水返回 None。
+
+    排除 duration<=0 或 pulse_count=0 的空记录，避免单次水泵启动失败锁死 12 小时冷却。
+    """
     rows = query(
-        "SELECT timestamp FROM watering_log WHERE node_id=? ORDER BY id DESC LIMIT 1",
+        "SELECT timestamp FROM watering_log WHERE node_id=? "
+        "AND COALESCE(duration, 0) > 0 AND COALESCE(pulse_count, 1) > 0 "
+        "ORDER BY id DESC LIMIT 1",
         (node_id,),
     )
     return rows[0][0] if rows else None
@@ -672,19 +709,25 @@ def photo_exists(date_str):
     return bool(query("SELECT id FROM photo_log WHERE date = ?", (date_str,)))
 
 
-def insert_photo(date_str, filename, file_size, thumb_size):
+def photo_needs_lit_retry(date_str):
+    """当天已拍的照片是否因补光离线/失败而标记为待补拍（lit=0）。"""
+    rows = query("SELECT lit FROM photo_log WHERE date = ?", (date_str,))
+    return bool(rows and rows[0][0] == 0)
+
+
+def insert_photo(date_str, filename, file_size, thumb_size, lit=1):
     """写入照片记录。并发重复插入时静默忽略（date 有 UNIQUE 约束）。"""
     try:
         execute(
-            "INSERT INTO photo_log (date, filename, file_size, thumb_size) VALUES (?, ?, ?, ?)",
-            (date_str, filename, file_size, thumb_size),
+            "INSERT INTO photo_log (date, filename, file_size, thumb_size, lit) VALUES (?, ?, ?, ?, ?)",
+            (date_str, filename, file_size, thumb_size, int(bool(lit))),
         )
     except sqlite3.IntegrityError:
         pass
 
 
-def upsert_photo(date_str, filename, file_size, thumb_size):
-    """写入照片记录，当天已有记录时覆盖（重新拍摄用）。
+def upsert_photo(date_str, filename, file_size, thumb_size, lit=1):
+    """写入照片记录，当天已有记录时覆盖（重新拍摄或补光补拍用）。
 
     timestamp 一并刷新：前端拿 `timestamp_size_thumbSize` 当版本号来失效
     缩略图缓存（timeline.js 的 getPhotoVersion），不更新它的话重拍出一张
@@ -692,14 +735,15 @@ def upsert_photo(date_str, filename, file_size, thumb_size):
     """
     execute(
         """
-        INSERT INTO photo_log (date, filename, file_size, thumb_size) VALUES (?, ?, ?, ?)
+        INSERT INTO photo_log (date, filename, file_size, thumb_size, lit) VALUES (?, ?, ?, ?, ?)
         ON CONFLICT(date) DO UPDATE SET
             filename = excluded.filename,
             file_size = excluded.file_size,
             thumb_size = excluded.thumb_size,
+            lit = excluded.lit,
             timestamp = CURRENT_TIMESTAMP
         """,
-        (date_str, filename, file_size, thumb_size),
+        (date_str, filename, file_size, thumb_size, int(bool(lit))),
     )
 
 
@@ -764,42 +808,40 @@ def query_daily_temp_distribution(node_id, limit=30):
     """返回过去 limit 天内逐日温度分布 {day: {'min': ..., 'p25': ..., 'p75': ..., 'max': ...}}。
 
     排除离群值与 NULL。利用 ORDER BY day ASC, temperature ASC 由 SQLite 先行排序，
-    在 Python 中进行线性插值分位数统计，提取当天的极端范围与 50% 核心停留区间 (IQR)。
+    按天流式分组避免一次性在内存中缓存整月全部行列表，降低 512MB 树莓派峰值堆分配。
     """
     window = f"-{int(limit) + 1} days"
-    rows = query('''
-        SELECT date(timestamp, 'localtime') as day, temperature
-        FROM node_data
-        WHERE node_id=? AND (is_anomaly = 0 OR is_anomaly IS NULL)
-          AND temperature IS NOT NULL
-          AND timestamp >= datetime('now', ?)
-        ORDER BY day ASC, temperature ASC
-    ''', (node_id, window))
-
-    day_temps = {}
-    for day, temp in rows:
-        day_temps.setdefault(day, []).append(temp)
-
     result = {}
-    for day, vals in day_temps.items():
-        if not vals:
-            continue
-        n = len(vals)
+    with get_conn() as conn:
+        cur = conn.execute('''
+            SELECT date(timestamp, 'localtime') as day, temperature
+            FROM node_data
+            WHERE node_id=? AND (is_anomaly = 0 OR is_anomaly IS NULL)
+              AND temperature IS NOT NULL
+              AND timestamp >= datetime('now', ?)
+            ORDER BY day ASC, temperature ASC
+        ''', (node_id, window))
 
-        def _pct(q):
-            if n == 1:
-                return vals[0]
-            k = q * (n - 1)
-            f = int(k)
-            c = f + 1 if f + 1 < n else f
-            return vals[f] * (c - k) + vals[c] * (k - f)
+        for day, group in groupby(cur, key=lambda r: r[0]):
+            vals = [row[1] for row in group]
+            n = len(vals)
+            if not n:
+                continue
 
-        result[day] = {
-            "min": round(vals[0], 1),
-            "p25": round(_pct(0.25), 1),
-            "p75": round(_pct(0.75), 1),
-            "max": round(vals[-1], 1),
-        }
+            def _pct(q):
+                if n == 1:
+                    return vals[0]
+                k = q * (n - 1)
+                f = int(k)
+                c = f + 1 if f + 1 < n else f
+                return vals[f] * (c - k) + vals[c] * (k - f)
+
+            result[day] = {
+                "min": round(vals[0], 1),
+                "p25": round(_pct(0.25), 1),
+                "p75": round(_pct(0.75), 1),
+                "max": round(vals[-1], 1),
+            }
     return result
 
 

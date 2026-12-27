@@ -48,10 +48,12 @@ import logging
 import math
 import os
 import tempfile
+import threading
 import time
 from collections import defaultdict
 
 logger = logging.getLogger(__name__)
+_calib_io_lock = threading.Lock()
 
 # ---- 默认参数（可被驱动传入的 config 覆盖）----
 DEFAULT_WINDOW_DAYS = 30            # 统计窗口（天）
@@ -179,24 +181,29 @@ def _calibration_file(data_dir):
 def load_calibration(data_dir, node_id, sensor_id):
     """读取持久化的校准基准。返回 val_water (float) 或 None。
 
-    文件不存在或损坏时静默返回 None--驱动退回 hardware_config 里的原始值。
+    文件不存在、损坏或类型非法时静默返回 None--驱动退回 hardware_config 里的原始值。
     """
     try:
-        with open(_calibration_file(data_dir), "r") as f:
+        with open(_calibration_file(data_dir), "r", encoding="utf-8") as f:
             data = json.load(f)
+        if not isinstance(data, dict):
+            return None
         entry = data.get(f"{node_id}:{sensor_id}")
-        if entry:
-            return entry.get("val_water")
-    except (OSError, ValueError, KeyError):
-        pass
-    return None
+        if not isinstance(entry, dict):
+            return None
+        val = entry.get("val_water")
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+            return None
+        return float(val)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
 
 
 def save_calibration(data_dir, node_id, sensor_id, val_water):
     """持久化校准基准。
 
     原子读改写：先读已有内容（多节点多传感器共存），更新当前条目，再写回。
-    文件不存在时从空字典开始。写入失败只记日志--内存中的 VAL_WATER
+    文件不存在或非 dict 时从空字典开始。写入失败只记日志--内存中的 VAL_WATER
     已经更新，只是重启后会丢失。
 
     写入采用 temp-file + ``os.replace`` 原子模式：先写到同目录下的临时文件，
@@ -206,36 +213,39 @@ def save_calibration(data_dir, node_id, sensor_id, val_water):
     配置默认值，但有了原子写就不会走到那一步。
     """
     path = _calibration_file(data_dir)
-    try:
-        with open(path, "r") as f:
-            data = json.load(f)
-    except (OSError, ValueError):
-        data = {}
-
-    data[f"{node_id}:{sensor_id}"] = {
-        "val_water": val_water,
-        "calibrated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-    }
-
-    # 临时文件必须与目标在同一目录（同一文件系统），os.replace 才是原子的；
-    # 跨文件系统时会退化为复制+删除，中间崩溃可能留下半写文件。
-    # mkstemp 保证文件名唯一，避免多线程/多进程并发写时互相覆盖。
-    try:
-        fd, tmp_path = tempfile.mkstemp(
-            dir=data_dir, suffix=".tmp", prefix=".calibration-")
-    except OSError as e:
-        logger.error("校准临时文件创建失败: %s", e)
-        return
-
-    try:
-        with os.fdopen(fd, "w") as f:
-            json.dump(data, f, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_path, path)
-    except OSError as e:
-        logger.error("校准文件写入失败: %s", e)
+    with _calib_io_lock:
         try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                data = {}
+        except (OSError, ValueError):
+            data = {}
+
+        data[f"{node_id}:{sensor_id}"] = {
+            "val_water": val_water,
+            "calibrated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        }
+
+        # 临时文件必须与目标在同一目录（同一文件系统），os.replace 才是原子的；
+        # 跨文件系统时会退化为复制+删除，中间崩溃可能留下半写文件。
+        # mkstemp 保证文件名唯一，避免多线程/多进程并发写时互相覆盖。
+        try:
+            fd, tmp_path = tempfile.mkstemp(
+                dir=data_dir, suffix=".tmp", prefix=".calibration-")
+        except OSError as e:
+            logger.error("校准临时文件创建失败: %s", e)
+            return
+
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, path)
+        except OSError as e:
+            logger.error("校准文件写入失败: %s", e)
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass

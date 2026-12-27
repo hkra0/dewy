@@ -4,5 +4,7 @@ After=network.target
 
 [Service]
 Type=oneshot
-ExecStart=/bin/bash /home/hkra/dewy/scripts/network_watchdog.sh
+TimeoutStartSec=45
+# 安装前将 ExecStart 路径替换为你的实际仓库目录
+ExecStart=/bin/bash /home/pi/dewy/scripts/network_watchdog.sh
 

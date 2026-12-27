@@ -334,6 +334,53 @@ void test_portal_language_detection() {
     TEST_ASSERT_EQUAL(PortalLang::Ja, detect_portal_lang("fr,ja;q=0.8"));
 }
 
+void test_long_uptime_beyond_25_days_and_duplicate_pin_rejection() {
+    // 超过 24.85 天 (0x80000000 ms) 后不能因 int32 符号溢出而永久停止重连或退出离线自治
+    constexpr uint32_t kDay26Ms = 26u * 86400u * 1000u; // > 2^31 ms
+    TEST_ASSERT_EQUAL_UINT32(kDay26Ms, elapsed_since(kDay26Ms, 0u));
+
+    ReconnectPolicy p;
+    p.on_mqtt_attempt_failed(1000u);
+    p.on_mqtt_connected(2000u);
+    // 连续稳定运行 26 天后断线，必须立刻尝试重连而非卡死 24.85 天
+    TEST_ASSERT_TRUE(p.should_try_mqtt(kDay26Ms));
+    p.observe_links(kDay26Ms, true, false);
+    TEST_ASSERT_TRUE(p.should_reset_wifi(kDay26Ms + kWifiResetMqttStuckMs, true, false));
+    // 再次经过 26 天后，之前的冷却时间戳不能溢出卡死 Wi-Fi 重置
+    uint32_t day52 = kDay26Ms + kDay26Ms;
+    p.observe_links(day52, true, false);
+    TEST_ASSERT_TRUE(p.should_reset_wifi(day52 + kWifiResetMqttStuckMs, true, false));
+
+    // 离线自治持续超过 25 天后依然保持接管
+    PlugController ctrl;
+    ScheduleConfig sc{true, true, 468, 1082, 28800};
+    ctrl.apply_schedule(sc, cst_epoch(18, 0), 0, false, 0u);
+    ctrl.handle_command("a1", 0u);
+    ctrl.tick(0u, false);
+    TEST_ASSERT_TRUE(ctrl.tick(kOfflineTakeoverMs, false));
+    TEST_ASSERT_TRUE(ctrl.autonomous_mode());
+    ctrl.tick(kDay26Ms, false);
+    TEST_ASSERT_TRUE(ctrl.autonomous_mode());
+
+    // 引脚冲突校验：禁止 relay/blue/button 复用同一引脚，但允许 red_led 与 relay 硬件并联共用
+    PinConfig ok;
+    TEST_ASSERT_TRUE(ok.valid());
+    ok.red_led_pin = ok.relay_pin;
+    TEST_ASSERT_TRUE(ok.valid());
+
+    PinConfig dup_btn;
+    dup_btn.button_pin = dup_btn.relay_pin;
+    TEST_ASSERT_FALSE(dup_btn.valid());
+
+    PinConfig dup_blue;
+    dup_blue.blue_led_pin = dup_blue.relay_pin;
+    TEST_ASSERT_FALSE(dup_blue.valid());
+
+    PinConfig dup_red_btn;
+    dup_red_btn.red_led_pin = dup_red_btn.button_pin;
+    TEST_ASSERT_FALSE(dup_red_btn.valid());
+}
+
 int main() {
     UNITY_BEGIN();
     RUN_TEST(test_safe_pin_whitelist);
@@ -350,5 +397,6 @@ int main() {
     RUN_TEST(test_led_double_blink_pattern);
     RUN_TEST(test_elapsed_since_prevents_underflow_and_handles_wrap);
     RUN_TEST(test_portal_language_detection);
+    RUN_TEST(test_long_uptime_beyond_25_days_and_duplicate_pin_rejection);
     return UNITY_END();
 }

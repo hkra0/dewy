@@ -16,6 +16,7 @@ import hashlib
 import json
 import logging
 import os
+import select
 import subprocess
 import sys
 import threading
@@ -272,6 +273,7 @@ def _export_timelapse_in_subprocess(
         cwd=PROJECT_ROOT,
         env=env,
     )
+    deadline = time.monotonic() + 600.0
     try:
         proc.stdin.write(job_payload)
         proc.stdin.close()
@@ -279,7 +281,21 @@ def _export_timelapse_in_subprocess(
 
         last_error = None
         done_path = None
-        for line in proc.stdout:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Export worker timed out after 600s")
+            try:
+                ready, _, _ = select.select([proc.stdout], [], [], min(5.0, remaining))
+            except (OSError, ValueError):
+                ready = [proc.stdout]
+            if not ready:
+                if proc.poll() is not None:
+                    break
+                continue
+            line = proc.stdout.readline()
+            if not line:
+                break
             line = line.strip()
             if not line:
                 continue
@@ -296,7 +312,7 @@ def _export_timelapse_in_subprocess(
                 last_error = evt.get("error")
 
         stderr_text = proc.stderr.read() if proc.stderr else ""
-        ret = proc.wait(timeout=300)
+        ret = proc.wait(timeout=max(5.0, min(30.0, deadline - time.monotonic())))
         if ret != 0 or not done_path:
             raise RuntimeError(last_error or stderr_text.strip() or f"Export worker failed (code {ret})")
         logger.info("✅ 延时导出完成: %s (大小 %d KB)", output_filename, os.path.getsize(done_path) // 1024)
@@ -304,7 +320,16 @@ def _export_timelapse_in_subprocess(
     finally:
         if proc.poll() is None:
             proc.kill()
-            proc.wait()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
 
 
 def _export_worker_thread(

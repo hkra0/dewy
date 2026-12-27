@@ -70,6 +70,45 @@ function getETag(env) {
     return _etag;
 }
 
+// 常量时间字符串比对：拒绝空密钥或未配置密钥，避免未配置 env 时 `undefined === undefined` 或空串放行。
+function secureEqual(a, b) {
+    if (typeof a !== "string" || typeof b !== "string" || a.length === 0 || b.length === 0) return false;
+    let diff = a.length ^ b.length;
+    const len = Math.max(a.length, b.length);
+    for (let i = 0; i < len; i++) {
+        diff |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);
+    }
+    return diff === 0;
+}
+
+// RFC 9110 弱 ETag 比较：Cloudflare 边缘压缩会把强 ETag `"x"` 改写为 `W/"x"`，
+// 浏览器回传 `If-None-Match: W/"x"`（或逗号列表）时仍应命中 304。
+function stripWeak(tag) {
+    const trimmed = tag.trim();
+    return trimmed.startsWith("W/") ? trimmed.slice(2).trim() : trimmed;
+}
+
+function matchesETag(ifNoneMatch, etag) {
+    if (!ifNoneMatch) return false;
+    const target = stripWeak(etag);
+    for (const part of ifNoneMatch.split(",")) {
+        const candidate = part.trim();
+        if (candidate === "*" || stripWeak(candidate) === target) return true;
+    }
+    return false;
+}
+
+let _inlinedHtml = null;
+function getInlinedHtml() {
+    if (_inlinedHtml === null) {
+        _inlinedHtml = HTML_TEMPLATE.replace(
+            '<link rel="stylesheet" href="/style.css">',
+            () => `<style>\n${CSS_TEMPLATE}\n</style>`
+        );
+    }
+    return _inlinedHtml;
+}
+
 // 应用在所有响应上的基础安全头。
 //
 // nosniff 对 js/json 最要紧：没有它，浏览器可能把响应按嗅探出的类型执行。
@@ -88,10 +127,9 @@ const BASE_SECURITY_HEADERS = {
 // connect-src 'self' 也让数据无法外发到任意域名。这是在不推翻既有约定前提下
 // 能拿到的那一半，且是更值钱的那一半。
 //
-// script-src 的三个 CDN 必须与 js/cdn.js 的 CHART_CDNS / GIFSHOT_CDNS 保持一致，
-// 改那边记得同步这里，否则库会被 CSP 拦掉、图表和 GIF 导出静默失效。
-// worker-src blob: 是给 gifshot 的（它的 numWorkers 从 blob URL 起 worker）。
-// img-src 的 blob:/data: 分别对应 createObjectURL 的图片与 canvas 水印帧。
+// script-src 的三个 CDN 必须与 js/cdn.js 的 CHART_CDNS 保持一致，
+// 改那边记得同步这里，否则库会被 CSP 拦掉、图表静默失效。
+// img-src 的 blob:/data: 对应 createObjectURL 的图片。
 const CSP = [
     "default-src 'self'",
     "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://unpkg.com https://cdnjs.cloudflare.com",
@@ -100,14 +138,13 @@ const CSP = [
     "img-src 'self' blob: data:",
     "media-src 'self' blob: data:",
     "connect-src 'self'",
-    "worker-src blob:",
     "object-src 'none'",
     "base-uri 'none'",
     "form-action 'none'",
     "frame-ancestors 'none'",
 ].join("; ");
 
-function staticResponse(request, env, body, contentType) {
+function staticResponse(request, env, bodyOrFn, contentType) {
     const etag = getETag(env);
     const headers = {
         ...BASE_SECURITY_HEADERS,
@@ -116,9 +153,10 @@ function staticResponse(request, env, body, contentType) {
     };
     if (contentType.startsWith("text/html")) headers["Content-Security-Policy"] = CSP;
 
-    if (request.headers.get("If-None-Match") === etag) {
+    if (matchesETag(request.headers.get("If-None-Match"), etag)) {
         return new Response(null, { status: 304, headers });
     }
+    const body = typeof bodyOrFn === "function" ? bodyOrFn() : bodyOrFn;
     return new Response(body, { headers: { ...headers, "Content-Type": contentType } });
 }
 
@@ -144,7 +182,7 @@ export default {
             if (url.pathname === "/api/monitor" || url.pathname === "/api/history" || url.pathname === "/api/nodes"
                 || url.pathname === "/api/metrics"
                 || url.pathname === "/api/image" || url.pathname === "/api/photos" || url.pathname.startsWith("/api/photos/")) {
-                if (clientKey !== VIEWER_MAGIC_KEY) return new Response("not found", { status: 404, headers: BASE_SECURITY_HEADERS });
+                if (!secureEqual(clientKey, VIEWER_MAGIC_KEY)) return new Response("not found", { status: 404, headers: BASE_SECURITY_HEADERS });
             } else if (url.pathname === "/api/water" || url.pathname === "/api/water/emergency-stop"
                 || url.pathname === "/api/light" || url.pathname === "/api/feeding" || url.pathname === "/api/config"
                 || url.pathname === "/api/photo/retake" || url.pathname.startsWith("/api/maintenance/")
@@ -154,8 +192,8 @@ export default {
                 // 分支接走，变成只读鉴权。
                 if (url.pathname !== "/api/config" && !url.pathname.startsWith("/api/maintenance/") && !url.pathname.startsWith("/api/light-plug/") && request.method !== "POST") return new Response("method not allowed", { status: 405, headers: BASE_SECURITY_HEADERS });
                 const clientWaterKey = request.headers.get("x-water-key");
-                if (clientWaterKey !== WATER_MAGIC_KEY) {
-                    return new Response(JSON.stringify({ error: "invalid key" }), { status: 403, headers: { ...BASE_SECURITY_HEADERS, "Content-Type": "application/json" } });
+                if (!secureEqual(clientWaterKey, WATER_MAGIC_KEY)) {
+                    return new Response(JSON.stringify({ error: "invalid key" }), { status: 403, headers: { ...BASE_SECURITY_HEADERS, "Content-Type": "application/json", "Cache-Control": "no-store" } });
                 }
             } else {
                 return new Response("not found", { status: 404, headers: BASE_SECURITY_HEADERS });
@@ -163,9 +201,14 @@ export default {
 
             // 走到这里说明已经通过鉴权，此时再暴露配置错误是安全的，
             // 而且对排查部署问题有用。
-            if (!PI_BASE_URL) return new Response(JSON.stringify({ error: "Missing PI_BASE_URL config" }), { status: 500, headers: BASE_SECURITY_HEADERS });
+            if (!PI_BASE_URL) {
+                return new Response(JSON.stringify({ error: "Missing PI_BASE_URL config" }), {
+                    status: 500,
+                    headers: { ...BASE_SECURITY_HEADERS, "Content-Type": "application/json", "Cache-Control": "no-store" },
+                });
+            }
 
-            const targetURL = PI_BASE_URL + url.pathname + url.search;
+            const targetURL = PI_BASE_URL.replace(/\/+$/, "") + url.pathname + url.search;
             const newHeaders = new Headers();
             newHeaders.set("X-BFF-To-Pi-Token", PI_SECRET_TOKEN || "");
             if (url.pathname === "/api/monitor" || url.pathname === "/api/history" || url.pathname === "/api/metrics") {
@@ -174,13 +217,22 @@ export default {
             if (request.headers.has("Content-Type")) {
                 newHeaders.set("Content-Type", request.headers.get("Content-Type"));
             }
-            
+
+            const isSlowEndpoint = url.pathname === "/api/photo/retake"
+                || url.pathname.endsWith("/firmware")
+                || url.pathname.startsWith("/api/photos/export")
+                || (url.pathname === "/api/image" && url.searchParams.get("live") === "true");
+            const fetchInit = {
+                method: request.method,
+                headers: newHeaders,
+                body: request.method === "POST" ? request.body : undefined,
+            };
+            if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+                fetchInit.signal = AbortSignal.timeout(isSlowEndpoint ? 90000 : 30000);
+            }
+
             try {
-                const piResponse = await fetch(targetURL, {
-                    method: request.method,
-                    headers: newHeaders,
-                    body: request.method === "POST" ? request.body : undefined
-                });
+                const piResponse = await fetch(targetURL, fetchInit);
 
                 const isImageEndpoint = url.pathname === "/api/image";
                 const isExportDownload = url.pathname === "/api/photos/export/download";
@@ -195,12 +247,12 @@ export default {
 
                 if (!piResponse.ok) {
                     if (isImageEndpoint || isPhotoFile) {
-                        return new Response("offline", { status: piResponse.status, headers: BASE_SECURITY_HEADERS });
+                        return new Response("offline", { status: piResponse.status, headers: { ...BASE_SECURITY_HEADERS, "Cache-Control": "no-store" } });
                     }
                     const errBody = await piResponse.text();
                     return new Response(errBody || JSON.stringify({ error: "cannot connect to pi" }), {
                         status: piResponse.status,
-                        headers: { ...BASE_SECURITY_HEADERS, "Content-Type": piResponse.headers.get("Content-Type") || "application/json" },
+                        headers: { ...BASE_SECURITY_HEADERS, "Content-Type": piResponse.headers.get("Content-Type") || "application/json", "Cache-Control": "no-store" },
                     });
                 }
 
@@ -223,17 +275,32 @@ export default {
                     if (piCd) responseHeaders.set("Content-Disposition", piCd);
                 } else {
                     responseHeaders.set("Content-Type", "application/json");
+                    responseHeaders.set("Cache-Control", "no-store");
                     responseHeaders.set("Vary", "Accept-Encoding");
-                    if (url.pathname.startsWith("/api/maintenance/") || url.pathname.startsWith("/api/light-plug/")) responseHeaders.set("Cache-Control", "no-store");
                 }
-                
+
                 return new Response(piResponse.body, { status: piResponse.status, headers: responseHeaders });
             } catch (err) {
-                return new Response(url.pathname === "/api/image" ? "error" : JSON.stringify({ error: "edge error" }), { status: 500, headers: BASE_SECURITY_HEADERS });
+                const isTimeout = err && (err.name === "TimeoutError" || err.name === "AbortError");
+                const status = isTimeout ? 504 : 502;
+                if (url.pathname === "/api/image") {
+                    return new Response("error", { status, headers: { ...BASE_SECURITY_HEADERS, "Cache-Control": "no-store" } });
+                }
+                return new Response(JSON.stringify({ error: isTimeout ? "upstream timeout" : "upstream unreachable" }), {
+                    status,
+                    headers: { ...BASE_SECURITY_HEADERS, "Content-Type": "application/json", "Cache-Control": "no-store" },
+                });
             }
         }
 
-        
+        if (url.pathname === "/favicon.ico") {
+            return new Response(null, { status: 204, headers: { ...BASE_SECURITY_HEADERS, "Cache-Control": "public, max-age=86400" } });
+        }
+        if (url.pathname === "/robots.txt") {
+            return new Response("User-agent: *\nDisallow: /\n", {
+                headers: { ...BASE_SECURITY_HEADERS, "Content-Type": "text/plain;charset=UTF-8", "Cache-Control": "public, max-age=86400" },
+            });
+        }
         if (url.pathname === "/style.css") {
             return staticResponse(request, env, CSS_TEMPLATE, "text/css;charset=UTF-8");
         }
@@ -245,11 +312,6 @@ export default {
         if (url.pathname.startsWith("/js/")) {
             return new Response("not found", { status: 404, headers: BASE_SECURITY_HEADERS });
         }
-        if (!url.pathname.startsWith("/api/")) {
-            const INLINED_HTML = HTML_TEMPLATE.replace('<link rel="stylesheet" href="/style.css">', `<style>\n${CSS_TEMPLATE}\n</style>`);
-            return staticResponse(request, env, INLINED_HTML, "text/html;charset=UTF-8");
-        }
-
-        return new Response("not found", { status: 404, headers: BASE_SECURITY_HEADERS });
+        return staticResponse(request, env, getInlinedHtml, "text/html;charset=UTF-8");
     },
 };

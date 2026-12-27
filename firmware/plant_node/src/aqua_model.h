@@ -263,7 +263,16 @@ public:
         }
         int m=c.effectiveMeals();
         if(m>1) {
-            if(state.due && n.date>state.evaluated) { state.due=false; dirty=true; }
+            if(state.due && n.date>state.evaluated) {
+                if(c.end_hour==24 && state.evaluated) {
+                    int prevFed=(state.action_date==state.evaluated) ? state.meals_fed : 0;
+                    state.action=(prevFed>0) ? Action::Fed : Action::Skipped;
+                    state.action_date=state.evaluated;
+                    state.next_date=add_days(state.evaluated,1);
+                    state.meals_fed=0; state.meals_skipped=0;
+                }
+                state.due=false; dirty=true;
+            }
             if(n.hour>=c.end_hour) {
                 if(state.due) {
                     before=state; hasBefore=true; undoAvailable=false;
@@ -283,7 +292,18 @@ public:
             }
             return;
         }
-        if(state.due && n.date>state.evaluated) { state.due=false; dirty=true; }
+        if(state.due && n.date>state.evaluated) {
+            if(c.end_hour==24 && state.evaluated) {
+                // end_hour==24 never satisfies n.hour>=24 on the same day; apply auto-skip at midnight rollover.
+                if(c.skip_cycle) state.score=0;
+                state.action=Action::Skipped;
+                state.action_date=state.evaluated;
+                int step=(!c.accumulation && c.skip_cycle) ? c.interval_days : 1;
+                state.next_date=add_days(state.evaluated,step);
+                state.meals_fed=0; state.meals_skipped=0;
+            }
+            state.due=false; dirty=true;
+        }
         if(n.hour>=c.end_hour && state.due) { skip(c,n,false); return; }
         if(n.hour<c.start_hour || n.hour>=c.end_hour || !allowed(c,s)) return;
         if(n.date<=state.evaluated || n.date<state.next_date || n.date<=state.action_date) return;

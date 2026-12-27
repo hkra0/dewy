@@ -56,8 +56,22 @@ def main():
     cursor = 0
     deadline = time.monotonic() + 1800
     previous = None
+    consecutive_errors = 0
     while True:
-        report = call(f"?after={cursor}")
+        try:
+            report = call(f"?after={cursor}")
+            consecutive_errors = 0
+        except (OSError, ValueError, RuntimeError) as exc:
+            # 轮询期间容忍短暂 502/504/网络抖动，不轻易中断正在运行的 OTA 监控
+            is_transient = isinstance(exc, OSError) or any(
+                code in str(exc) for code in ("HTTP 500", "HTTP 502", "HTTP 503", "HTTP 504")
+            )
+            consecutive_errors += 1
+            if not (job or args.follow) or not is_transient or consecutive_errors >= 5 or time.monotonic() > deadline:
+                raise
+            print(f"[warn] transient poll error ({consecutive_errors}/5): {exc}", file=sys.stderr)
+            time.sleep(2)
+            continue
         for line in report["logs"]:
             print(f"[{time.strftime('%H:%M:%S', time.localtime(line['time']))}] {line['text']}")
         cursor = report["cursor"] if report["cursor"] >= cursor else 0

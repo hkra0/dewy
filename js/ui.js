@@ -23,9 +23,12 @@ export function initKeyboardActivation() {
  *  历史图表里的额外指标也没取整——各处自己拼字符串，精度就各不相同。
  *  非数值原样返回。 */
 export function fmtNum(v, digits = 1) {
-    if (typeof v !== 'number' || !Number.isFinite(v)) return v;
-    const f = 10 ** digits;
-    return String(Math.round(v * f) / f);
+    if (typeof v === 'number') {
+        if (!Number.isFinite(v)) return '--';
+        const f = 10 ** digits;
+        return String(Math.round(v * f) / f);
+    }
+    return v;
 }
 
 /** 拼进 innerHTML 的文本必须先过这里。
@@ -40,6 +43,7 @@ export function escapeHtml(str) {
 
 export function showToast(message, type = 'info') {
     const container = document.getElementById('toast-container');
+    if (!container) return;
     const toast = document.createElement('div');
     toast.className = `toast ${type}`;
     toast.innerText = message;

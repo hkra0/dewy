@@ -84,26 +84,29 @@ inline Oklab oklab_lerp(Oklab x, Oklab y, float t) {
     };
 }
 
-// Perceptual palette defined in intuitive sRGB and converted to Oklab.
+// Perceptual palette defined in intuitive sRGB and converted once to Oklab.
 // Coolwarm diverging scale for water temperature (no green -> green stays reserved for OK/Feed).
-inline Oklab color_warm_white()    { return srgb_to_oklab({1.00f, 0.82f, 0.54f}); } // ~3000K creamy reminder
-inline Oklab color_skip_dim()      { return srgb_to_oklab({0.78f, 0.84f, 0.96f}); } // cool sleep fade
-inline Oklab color_feed_confirm()  { return srgb_to_oklab({0.18f, 0.96f, 0.46f}); } // soft mint green (OK)
-inline Oklab color_undo_confirm()  { return srgb_to_oklab({0.66f, 0.48f, 1.00f}); } // soft lavender (revert)
+inline const Oklab& color_warm_white()      { static const Oklab c = srgb_to_oklab({1.00f, 0.82f, 0.54f}); return c; } // ~3000K creamy reminder
+inline const Oklab& color_skip_dim()        { static const Oklab c = srgb_to_oklab({0.78f, 0.84f, 0.96f}); return c; } // cool sleep fade
+inline const Oklab& color_feed_confirm()    { static const Oklab c = srgb_to_oklab({0.18f, 0.96f, 0.46f}); return c; } // soft mint green (OK)
+inline const Oklab& color_undo_confirm()    { static const Oklab c = srgb_to_oklab({0.66f, 0.48f, 1.00f}); return c; } // soft lavender (revert)
 
-inline Oklab color_temp_cold_pause() { return srgb_to_oklab({0.10f, 0.42f, 1.00f}); } // deep icy blue
-inline Oklab color_temp_cool()       { return srgb_to_oklab({0.22f, 0.74f, 1.00f}); } // sky/ice blue
-inline Oklab color_temp_neutral()    { return srgb_to_oklab({0.94f, 0.96f, 1.00f}); } // crisp pearl white
-inline Oklab color_temp_warm()       { return srgb_to_oklab({1.00f, 0.44f, 0.14f}); } // warm apricot orange
-inline Oklab color_temp_hot_pause()  { return srgb_to_oklab({1.00f, 0.12f, 0.06f}); } // vivid red
-inline Oklab color_probe_amber()     { return srgb_to_oklab({1.00f, 0.65f, 0.02f}); } // warning amber
+inline const Oklab& color_temp_cold_pause() { static const Oklab c = srgb_to_oklab({0.10f, 0.42f, 1.00f}); return c; } // deep icy blue
+inline const Oklab& color_temp_cool()       { static const Oklab c = srgb_to_oklab({0.22f, 0.74f, 1.00f}); return c; } // sky/ice blue
+inline const Oklab& color_temp_neutral()    { static const Oklab c = srgb_to_oklab({0.94f, 0.96f, 1.00f}); return c; } // crisp pearl white
+inline const Oklab& color_temp_warm()       { static const Oklab c = srgb_to_oklab({1.00f, 0.44f, 0.14f}); return c; } // warm apricot orange
+inline const Oklab& color_temp_hot_pause()  { static const Oklab c = srgb_to_oklab({1.00f, 0.12f, 0.06f}); return c; } // vivid red
+inline const Oklab& color_probe_amber()     { static const Oklab c = srgb_to_oklab({1.00f, 0.65f, 0.02f}); return c; } // warning amber
 
-inline Oklab color_alarm(AlarmKind k) {
+inline const Oklab& color_alarm(AlarmKind k) {
+    static const Oklab cHigh = srgb_to_oklab({1.00f, 0.08f, 0.05f});
+    static const Oklab cLow = srgb_to_oklab({0.08f, 0.36f, 1.00f});
+    static const Oklab cChange = srgb_to_oklab({0.92f, 0.12f, 0.95f});
     switch (k) {
         case AlarmKind::Probe:  return color_probe_amber();
-        case AlarmKind::High:   return srgb_to_oklab({1.00f, 0.08f, 0.05f});
-        case AlarmKind::Low:    return srgb_to_oklab({0.08f, 0.36f, 1.00f});
-        case AlarmKind::Change: return srgb_to_oklab({0.92f, 0.12f, 0.95f});
+        case AlarmKind::High:   return cHigh;
+        case AlarmKind::Low:    return cLow;
+        case AlarmKind::Change: return cChange;
         default:                return color_warm_white();
     }
 }

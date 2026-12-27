@@ -1,13 +1,64 @@
-import { refreshMaintenance } from './maintenance.js';
-import { refreshPlugDebug } from './plug_debug.js';
 // 设备/标签页/历史子页的切换与 URL 同步。
-import { state, STORAGE_KEY, WATER_KEY, getViewerKey, nodeCaps } from './state.js';
+import { state, STORAGE_KEY, WATER_KEY, getViewerKey, getWaterKey, nodeCaps } from './state.js';
 import { setLang } from './i18n.js';
 import { apiGet } from './api.js';
 import { clearHistoryCache, loadHistoryData } from './history.js';
-import { loadPhotoTimeline } from './timeline.js';
-import { fetchConfig, saveConfig } from './settings.js';
+import { loadPhotoTimeline, stopTimelinePlay } from './timeline.js';
 import { fetchAllData } from './refresh.js';
+
+const VALID_TABS = new Set(['environment', 'system', 'history', 'settings']);
+
+let _settingsMod = null;
+let _settingsPromise = null;
+function getSettingsMod() {
+    if (_settingsMod) return Promise.resolve(_settingsMod);
+    if (!_settingsPromise) _settingsPromise = import('./settings.js').then(m => { _settingsMod = m; return m; });
+    return _settingsPromise;
+}
+
+let _maintMod = null;
+let _maintPromise = null;
+function getMaintMod() {
+    if (_maintMod) return Promise.resolve(_maintMod);
+    if (!_maintPromise) _maintPromise = import('./maintenance.js').then(m => { _maintMod = m; return m; });
+    return _maintPromise;
+}
+
+let _plugMod = null;
+let _plugPromise = null;
+function getPlugMod() {
+    if (_plugMod) return Promise.resolve(_plugMod);
+    if (!_plugPromise) _plugPromise = import('./plug_debug.js').then(m => { _plugMod = m; return m; });
+    return _plugPromise;
+}
+
+function hasSystemTab(dev = state.currentDevice) {
+    const nodeInfo = state.availableNodes[dev] || {};
+    if (nodeInfo.type === 'local') return true;
+    // 纯 MQTT 节点部署（无任何 local 节点）也应能查看树莓派系统状态（CPU/RAM/磁盘）
+    const nodes = Object.values(state.availableNodes);
+    return nodes.length > 0 && nodes.every(n => n.type !== 'local');
+}
+
+function hasSettingsTab(dev = state.currentDevice) {
+    const caps = nodeCaps(dev);
+    return (caps.pump || caps.light || caps.camera || caps.soil_calibration || caps.node_settings || caps.maintenance || caps.plug_maintenance) && !!getWaterKey();
+}
+
+function syncAdminDebugCards() {
+    const caps = nodeCaps();
+    const onSettings = state.currentTab === 'settings' && !!getWaterKey();
+    if ((onSettings && caps.maintenance) || _maintMod) {
+        getMaintMod().then(m => m.refreshMaintenance());
+    } else {
+        document.getElementById('cfg-maintenance-card')?.classList.add('hidden');
+    }
+    if ((onSettings && caps.plug_maintenance) || _plugMod) {
+        getPlugMod().then(m => m.refreshPlugDebug());
+    } else {
+        document.getElementById('cfg-plug-debug-card')?.classList.add('hidden');
+    }
+}
 
 /** 取节点列表。
  *
@@ -85,19 +136,25 @@ export function updateURL() {
  *  live=true、白白让树莓派跑一次 rpicam。启动时由 app.js 统一取一次。
  */
 export function switchDevice(dev, pushState = false, skipFetch = false) {
+    const knownNodes = Object.keys(state.availableNodes);
+    if (knownNodes.length > 0 && !state.availableNodes[dev]) {
+        dev = knownNodes[0];
+    }
     state.currentDevice = dev;
-    document.getElementById('device-select').value = dev;
+    const devSel = document.getElementById('device-select');
+    if (devSel) devSel.value = dev;
 
-    // 切换设备后历史缓存失效
+    // 切换设备后历史缓存失效，并停止时间轴播放与旧配置轮询
     clearHistoryCache();
+    stopTimelinePlay();
+    _settingsMod?.stopConfigPolling?.();
 
-    const nodeInfo = state.availableNodes[dev] || {};
     const caps = nodeCaps(dev);
-    const hasSystem = nodeInfo.type === 'local';
+    const hasSystem = hasSystemTab(dev);
     const hasPump = caps.pump;
-    const hasSettings = (caps.pump || caps.light || caps.camera || caps.soil_calibration || caps.node_settings || caps.maintenance || caps.plug_maintenance) && !!localStorage.getItem(WATER_KEY);
+    const hasSettings = hasSettingsTab(dev);
 
-    const hasKey = !!localStorage.getItem(STORAGE_KEY);
+    const hasKey = !!getViewerKey();
     const hasCamera = caps.camera;
     // "照片"看 daily_photo 而不是 camera：关掉每日照片的开关，历史里的照片
     // 栏目也一起收起来——同一个开关既管拍、也管看（服务端已把 enabled
@@ -153,8 +210,8 @@ export function switchDevice(dev, pushState = false, skipFetch = false) {
     }
 
     // 若当前正在设置页，切换设备时重新拉取/刷新对应节点的设置表单
-    if (state.currentTab === 'settings' && hasSettings) {
-        fetchConfig();
+    if (state.currentTab === 'settings' && hasSettings && !skipFetch) {
+        getSettingsMod().then(m => m.fetchConfig());
     }
 
     if ((state.currentTab === 'system' && !hasSystem) || (state.currentTab === 'settings' && !hasSettings)) {
@@ -168,8 +225,7 @@ export function switchDevice(dev, pushState = false, skipFetch = false) {
         switchHistType('24h');
     }
 
-    refreshMaintenance();
-    refreshPlugDebug();
+    syncAdminDebugCards();
     if (pushState) updateURL();
     if (!skipFetch) fetchAllData(false);
 }
@@ -186,20 +242,23 @@ export function switchDevice(dev, pushState = false, skipFetch = false) {
  *  （navigation → settings 这条边已经存在）。
  */
 export async function saveConfigAndRefresh() {
-    const saved = await saveConfig();
+    const settingsMod = await getSettingsMod();
+    const saved = await settingsMod.saveConfig();
     if (!saved) return;
     await initNodes();
     switchDevice(state.currentDevice, false, true);
 }
 
 export function switchTab(tabName, pushState = true, skipFetch = false) {
-    const nodeInfo = state.availableNodes[state.currentDevice] || {};
-    const caps = nodeCaps();
-    const hasSystem = nodeInfo.type === 'local';
-    const hasSettings = (caps.pump || caps.light || caps.camera || caps.soil_calibration || caps.node_settings || caps.maintenance || caps.plug_maintenance) && !!localStorage.getItem(WATER_KEY);
+    if (!VALID_TABS.has(tabName)) tabName = 'environment';
+    const hasSystem = hasSystemTab();
+    const hasSettings = hasSettingsTab();
 
     if (tabName === 'system' && !hasSystem) tabName = 'environment';
     if (tabName === 'settings' && !hasSettings) tabName = 'environment';
+
+    if (tabName !== 'history') stopTimelinePlay();
+    if (tabName !== 'settings') _settingsMod?.stopConfigPolling?.();
 
     state.currentTab = tabName;
     if (pushState) updateURL();
@@ -211,8 +270,10 @@ export function switchTab(tabName, pushState = true, skipFetch = false) {
         btn.removeAttribute('aria-current');
     });
     const activeTab = document.getElementById('tab-' + tabName);
-    activeTab.classList.add('active');
-    activeTab.setAttribute('aria-current', 'page');
+    if (activeTab) {
+        activeTab.classList.add('active');
+        activeTab.setAttribute('aria-current', 'page');
+    }
 
     document.getElementById('view-environment').classList.add('hidden');
     document.getElementById('view-system').classList.add('hidden');
@@ -222,12 +283,12 @@ export function switchTab(tabName, pushState = true, skipFetch = false) {
     document.getElementById('view-' + tabName).classList.remove('hidden');
 
     if (tabName === 'history' && !skipFetch) loadHistoryData(false);
-    if (tabName === 'settings') fetchConfig();
-    refreshMaintenance();
-    refreshPlugDebug();
+    if (tabName === 'settings' && hasSettings) getSettingsMod().then(m => m.fetchConfig());
+    syncAdminDebugCards();
 }
 
 export function switchHistType(type) {
+    if (type !== 'photos') stopTimelinePlay();
     state.currentHistType = type;
     document.querySelectorAll('.sub-nav-btn').forEach(btn => btn.classList.remove('active'));
     const activeBtn = document.getElementById('hist-' + type);
@@ -279,8 +340,8 @@ export function checkMagicLink() {
     const viewer = pick('key');
     const water = pick('water_key');
     const lang = pick('lang');
-    if (viewer) { localStorage.setItem(STORAGE_KEY, viewer); updated = true; }
-    if (water) { localStorage.setItem(WATER_KEY, water); updated = true; }
+    if (viewer) { try { localStorage.setItem(STORAGE_KEY, viewer); } catch {} updated = true; }
+    if (water) { try { localStorage.setItem(WATER_KEY, water); } catch {} updated = true; }
     // 即使 lang 与当前值相同（setLang 返回 false），也要把 URL 擦掉，
     // 否则参数会一直挂在地址栏上
     if (lang) { setLang(lang); updated = true; }
@@ -306,9 +367,12 @@ export function initMagicLinkNav() {
     });
 }
 
-function parseURL() {
+export function parseURL() {
     const pathParts = window.location.pathname.split('/').filter(p => p);
-    let dev = 'main';
+    const knownNodes = Object.keys(state.availableNodes);
+    let dev = state.availableNodes[state.currentDevice]
+        ? state.currentDevice
+        : (knownNodes[0] || 'main');
     let tab = 'environment';
     if (pathParts.length > 0) {
         if (['system', 'history', 'settings'].includes(pathParts[0])) { tab = pathParts[0]; }
@@ -317,6 +381,8 @@ function parseURL() {
             if (pathParts.length > 1) tab = pathParts[1];
         }
     }
+    if (!VALID_TABS.has(tab)) tab = 'environment';
+    if (knownNodes.length > 0 && !state.availableNodes[dev]) dev = knownNodes[0];
     return { dev, tab };
 }
 
@@ -333,10 +399,10 @@ export function parseURLAndNavigate() {
 export function initHistoryNav() {
     window.addEventListener('popstate', () => {
         const { dev, tab } = parseURL();
-        // 先切视图再切设备：switchDevice 内部的 fetchAllData 会按新视图取数，
-        // 反过来则会用旧视图取一遍、再切过去，多发一轮请求。
-        // 两处都传 pushState=false，否则后退会再压一条历史记录。
+        // 先切设备（不拉数）再切视图（校验新设备能力、设置页拉一次配置），最后统一拉数，
+        // 避免新旧设备各触发一轮重复请求。
+        switchDevice(dev, false, true);
         switchTab(tab, false, true);
-        switchDevice(dev, false);
+        fetchAllData(false);
     });
 }

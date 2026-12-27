@@ -35,16 +35,42 @@ static bool write_json_atomic(const char* path, const JsonDocument& doc) {
     File f = LittleFS.open(tmp, "w");
     if (!f) return false;
     size_t written = serializeJson(doc, f);
+    f.flush();
     f.close();
     if (written == 0) {
         LittleFS.remove(tmp);
         return false;
     }
+    // LittleFS 支持原子覆盖重命名；不先 remove(path)，避免写盘瞬间断电丢失旧配置。
+    if (LittleFS.rename(tmp, path)) {
+        return true;
+    }
     LittleFS.remove(path);
     return LittleFS.rename(tmp, path);
 }
 
+static bool load_json_file(const char* path, JsonDocument& doc) {
+    File f = LittleFS.open(path, "r");
+    if (f) {
+        DeserializationError err = deserializeJson(doc, f);
+        f.close();
+        if (!err) return true;
+    }
+    // 若主文件损坏或缺失，尝试从遗留的 .tmp 文件恢复
+    String tmp = String(path) + ".tmp";
+    File tf = LittleFS.open(tmp, "r");
+    if (!tf) return false;
+    DeserializationError err = deserializeJson(doc, tf);
+    tf.close();
+    if (err) return false;
+    LittleFS.rename(tmp, path);
+    return true;
+}
+
 bool storage_init() {
+    if (LittleFS.begin()) return true;
+    // 偶发挂载失败先重试一次，避免误格式化抹掉已有 Wi-Fi/引脚配置
+    delay(20);
     if (LittleFS.begin()) return true;
     // 首次刷入从卖家固件切换过来时文件系统区可能未格式化，尝试格式化一次
     if (LittleFS.format() && LittleFS.begin()) return true;
@@ -63,15 +89,10 @@ static void apply_compile_defaults(RuntimeConfig& cfg) {
 
 void storage_load_config(RuntimeConfig& cfg) {
     apply_compile_defaults(cfg);
-    File f = LittleFS.open(kConfigPath, "r");
-    if (!f) return;
-
     JsonDocument doc;
-    if (deserializeJson(doc, f)) {
-        f.close();
+    if (!load_json_file(kConfigPath, doc)) {
         return;
     }
-    f.close();
 
     if (doc["wifi_ssid"].is<const char*>() && strlen(doc["wifi_ssid"]) > 0) {
         cfg.wifi_ssid = doc["wifi_ssid"].as<const char*>();
@@ -129,15 +150,10 @@ bool storage_save_config(const RuntimeConfig& cfg) {
 
 void storage_load_schedule(plug::ScheduleConfig& sched) {
     sched = plug::ScheduleConfig{};
-    File f = LittleFS.open(kSchedulePath, "r");
-    if (!f) return;
-
     JsonDocument doc;
-    if (deserializeJson(doc, f)) {
-        f.close();
+    if (!load_json_file(kSchedulePath, doc)) {
         return;
     }
-    f.close();
 
     bool valid = doc["valid"] | false;
     uint16_t on_min = doc["on_min"] | 450;

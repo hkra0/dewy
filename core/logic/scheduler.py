@@ -15,11 +15,12 @@ import core.database as db
 logger = logging.getLogger(__name__)
 from core.database import init_db
 from core.memory import trim_memory
-from core.logic.light import apply_light_schedule
+from core.logic.light import apply_light_schedule, light_nodes, light_uses_mqtt
 from core.logic.photo import daily_photo_capture
+from core.logic.power import is_local_node_stale
 from core.logic.sensor_aggregator import aggregator
 from core.logic.soil_abc import run_abc_calibration
-from core.logic.watering import check_auto_watering, clean_soil_anomalies
+from core.logic.watering import check_auto_watering, clean_soil_anomalies, clear_alerts_cache
 from core.mqtt_handler import is_mqtt_connected
 
 NORMAL_INTERVAL_SEC = 600          # 正常模式：每 10 分钟归档一轮
@@ -46,6 +47,9 @@ def _prune_if_new_day(now, last_prune_date):
             logger.info("🧹 清理超期采样 %d 条（保留 %d 天）",
                         removed, db.NODE_DATA_RETENTION_DAYS)
         clean_expired_exports()
+        wal_ckpt = getattr(db, "wal_checkpoint", None)
+        if callable(wal_ckpt):
+            wal_ckpt()
         trim_memory()
     except Exception:
         logger.exception("清理超期采样与暂存失败，下一天重试")
@@ -78,6 +82,9 @@ def _collect_node_data(now):
     node_data_to_save = []
 
     for node_id in state.hardware_manager.local_sensors:
+        if is_local_node_stale(node_id):
+            aggregator.reset_window(node_id)
+            continue
         realtime_data = state.local_latest_data.get(node_id, {})
         if realtime_data:
             archive_data = aggregator.get_window_summary(node_id, realtime_data)
@@ -120,15 +127,20 @@ def light_scheduler():
     last_republish = None
     while True:
         try:
-            if is_mqtt_connected():
+            mono = time.monotonic()
+            heartbeats = getattr(state, "bg_heartbeats", None)
+            if isinstance(heartbeats, dict):
+                heartbeats["light-sched"] = mono
+            mqtt_up = is_mqtt_connected()
+            has_local_light = any(not light_uses_mqtt(n) for n in light_nodes())
+            if mqtt_up or has_local_light:
                 now = datetime.now()
-                mono = time.monotonic()
                 force_republish = (
                     last_republish is None
                     or (mono - last_republish) >= LIGHT_REPUBLISH_INTERVAL_SEC
                 )
                 apply_light_schedule(now, force_republish=force_republish)
-                if force_republish:
+                if force_republish and mqtt_up:
                     last_republish = mono
         except Exception:
             logger.exception("灯控调度本轮失败，将在下一轮重试")
@@ -139,11 +151,17 @@ def light_scheduler():
 
 
 def background_logger():
-    init_db()
+    db_ready = False
     last_prune_date = None
     last_abc_date = None
     while True:
         try:
+            heartbeats = getattr(state, "bg_heartbeats", None)
+            if isinstance(heartbeats, dict):
+                heartbeats["bg-logger"] = time.monotonic()
+            if not db_ready:
+                init_db()
+                db_ready = True
             now = datetime.now()
 
             node_data_to_save = _collect_node_data(now)
@@ -152,10 +170,16 @@ def background_logger():
             for d in node_data_to_save:
                 clean_soil_anomalies(d.get("node_id"))
 
+            if node_data_to_save:
+                clear_alerts_cache()
             logger.info("💾 数据归档 (%d 个节点)", len(node_data_to_save))
 
-            # 每日照片拍摄（省电模式下跳过）
-            if not state.power_save_mode and config.global_config["daily_photo"]["enabled"]:
+            # 每日照片拍摄（省电模式下或未声明任何相机时跳过，避免无相机部署每 10 分钟刷错）
+            has_cam = getattr(state.hardware_manager, "has_any_camera", None)
+            cam_declared = has_cam() if callable(has_cam) else True
+            if (not state.power_save_mode
+                    and cam_declared
+                    and config.global_config.get("daily_photo", {}).get("enabled", True)):
                 try:
                     daily_photo_capture()
                 except Exception:

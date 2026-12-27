@@ -1,10 +1,11 @@
 // 摄像头：实时预览与高清抓拍弹窗。
 import { t } from './i18n.js';
-import { state, getViewerKey } from './state.js';
+import { state, getViewerKey, nodeCaps } from './state.js';
 import { apiGet, bust } from './api.js';
 
 let sessionHDSrc = null, sessionHDTime = null, sessionHDEpoch = 0;
 let currentCamBlobUrl = null;
+let camReqGen = 0;
 
 // 当前这张预览图的拍摄时间（秒）。作为 ?since= 发给树莓派做条件请求：
 // 这张图只有在有人请求 live 时才会被重写，而前端 30 秒轮询一次，
@@ -23,8 +24,10 @@ function renderCamTimestamp(camTs, epochSec) {
 export async function fetchImage(forceLive = false) {
     const cameraBlock = document.getElementById('camera-block');
 
-    if (!getViewerKey()) { cameraBlock.classList.add('hidden'); return; }
+    if (!getViewerKey() || !nodeCaps().camera) { cameraBlock.classList.add('hidden'); return; }
 
+    const reqGen = ++camReqGen;
+    const reqDev = state.currentDevice;
     const img = document.getElementById('cam-img');
     const camTs = document.getElementById('cam-timestamp');
 
@@ -41,24 +44,26 @@ export async function fetchImage(forceLive = false) {
             ? '/api/image?live=true'
             : `/api/image${currentCamEpoch ? '?since=' + currentCamEpoch : ''}`;
         const res = await apiGet(bust(path));
+        if (reqGen !== camReqGen || state.currentDevice !== reqDev || !nodeCaps().camera) return;
 
         // 图没变，省掉一次整图下载。时间戳标签仍要重绘——
         // 是否 stale 取决于当前时刻，不取决于这次响应。
         if (res.status === 304) {
             renderCamTimestamp(camTs, currentCamEpoch);
-            if (state.currentTab === 'environment') cameraBlock.classList.remove('hidden');
+            if (state.currentTab === 'environment' && nodeCaps().camera) cameraBlock.classList.remove('hidden');
             return;
         }
 
         if (!res.ok) {
             camTs.innerText = t('cam_offline');
             camTs.style.color = 'var(--danger)';
-            if (state.currentTab === 'environment') cameraBlock.classList.remove('hidden');
+            if (state.currentTab === 'environment' && nodeCaps().camera) cameraBlock.classList.remove('hidden');
             return;
         }
 
         const timestamp = res.headers.get('X-Image-Timestamp');
         const blob = await res.blob();
+        if (reqGen !== camReqGen || state.currentDevice !== reqDev || !nodeCaps().camera) return;
         const epochSec = timestamp ? parseInt(timestamp, 10) : 0;
 
         img.onload = () => renderCamTimestamp(camTs, epochSec);
@@ -67,18 +72,19 @@ export async function fetchImage(forceLive = false) {
         currentCamEpoch = epochSec;
         img.src = currentCamBlobUrl;
 
-        if (state.currentTab === 'environment') cameraBlock.classList.remove('hidden');
+        if (state.currentTab === 'environment' && nodeCaps().camera) cameraBlock.classList.remove('hidden');
     } catch (e) {
+        if (reqGen !== camReqGen || state.currentDevice !== reqDev || !nodeCaps().camera) return;
         camTs.innerText = t('net_disconnect');
         camTs.style.color = 'var(--danger)';
-        if (state.currentTab === 'environment') cameraBlock.classList.remove('hidden');
+        if (state.currentTab === 'environment' && nodeCaps().camera) cameraBlock.classList.remove('hidden');
     } finally {
-        state.isCameraSyncing = false;
+        if (reqGen === camReqGen) state.isCameraSyncing = false;
     }
 }
 
 export async function fetchHDImage() {
-    if (!getViewerKey()) return;
+    if (!getViewerKey() || state.isHDSyncing) return;
 
     const modal = document.getElementById('hd-modal');
     const hdImg = document.getElementById('hd-img');
@@ -87,10 +93,12 @@ export async function fetchHDImage() {
     const hdTs = document.getElementById('hd-timestamp');
 
     hdImg.onload = null;
+    hdImg.onerror = null;
 
     const now = Date.now();
     if (sessionHDSrc && sessionHDEpoch > 0 && (now - sessionHDEpoch < 60000)) {
         statusText.style.display = 'none';
+        statusText.style.color = '';
         loader.style.display = 'none';
         hdImg.src = sessionHDSrc;
         hdImg.style.display = 'block';
@@ -104,6 +112,7 @@ export async function fetchHDImage() {
     }
 
     statusText.style.display = 'block';
+    statusText.style.color = '';
     statusText.innerText = t('hd_capture_est');
     loader.style.display = 'block';
     modal.style.display = 'flex';
@@ -138,11 +147,17 @@ export async function fetchHDImage() {
             hdImg.style.display = 'block';
             sessionHDEpoch = Date.now();
             if (timestamp) {
-                const imgDate = new Date(parseInt(timestamp) * 1000);
+                const imgDate = new Date(parseInt(timestamp, 10) * 1000);
                 sessionHDTime = imgDate.toLocaleTimeString().toLowerCase();
                 hdTs.innerText = '📸 ' + sessionHDTime;
                 hdTs.classList.remove('hidden');
             }
+        };
+        hdImg.onerror = () => {
+            loader.style.display = 'none';
+            statusText.style.display = 'block';
+            statusText.innerText = t('fail_hd');
+            statusText.style.color = 'var(--danger)';
         };
 
         if (sessionHDSrc) URL.revokeObjectURL(sessionHDSrc);

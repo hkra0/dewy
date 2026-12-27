@@ -50,7 +50,7 @@ dependency as a commented optional line in `requirements.txt`.
 ## Built-in Generic Drivers
 
 If you don't know Python, you can still integrate external data:
-- **`http_sensor.py`**: fetches JSON from any local or web URL (needs `requests`).
+- **`http_sensor.py`**: fetches JSON from any local or web URL (uses stdlib `urllib.request` by default, or `requests` with connection pooling if installed).
 - **`script_sensor.py`**: runs a shell/python/node command and parses stdout as JSON.
 
 *For a commented code example, see `drivers/dummy_sensor.py`.*
@@ -59,6 +59,6 @@ If you don't know Python, you can still integrate external data:
 
 Fields whose names match the `node_data` columns
 (`temperature`, `humidity`, `soil_moisture`, `pressure`, `voltage`, `current`)
-are stored in that table's own columns. Any other field a driver returns is stored
-as a generic metric row and is available through the API, but the built-in dashboard
-charts only plot the columns above.
+are stored in that table's own columns. Any other numeric field a driver returns is stored
+as a generic metric row in `node_metrics`, rendered as its own card in the dashboard,
+and exposed as a toggleable series in the history chart automatically.

@@ -1,6 +1,7 @@
 import logging
 import os
 import secrets
+import tempfile
 import threading
 
 from hardware.manager import HardwareManager
@@ -42,15 +43,33 @@ def _load_secret_token():
         return env_token.strip()
 
     if os.path.exists(TOKEN_FILE):
-        with open(TOKEN_FILE, "r") as f:
-            token = f.read().strip()
-        if token:
-            return token
+        try:
+            with open(TOKEN_FILE, "r", encoding="utf-8") as f:
+                token = f.read().strip()
+            if token:
+                return token
+        except OSError as e:
+            logger.error("读取密钥文件 %s 失败: %s，将重新生成临时密钥", TOKEN_FILE, e)
 
     token = secrets.token_urlsafe(32)
-    fd = os.open(TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(token)
+    try:
+        token_dir = os.path.dirname(TOKEN_FILE) or DATA_DIR
+        fd, tmp_path = tempfile.mkstemp(dir=token_dir, prefix=".secret_token-", suffix=".tmp")
+        try:
+            os.chmod(tmp_path, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(token)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, TOKEN_FILE)
+        except OSError:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+    except OSError as e:
+        logger.error("无法持久化新密钥到 %s（仅本次运行有效）: %s", TOKEN_FILE, e)
     logger.warning(
         "未找到 PI_SECRET_TOKEN，已生成新密钥并写入 %s\n"
         "    %s\n"
@@ -76,11 +95,17 @@ power_save_mode = False
 mqtt_topic_to_node = {}
 mqtt_config_topic_to_node = {}
 for n_id, info in hardware_manager.mqtt_nodes.items():
-    if "topic" in info:
-        mqtt_topic_to_node[info["topic"]] = n_id
-    if "config_topic" in info:
-        mqtt_config_topic_to_node[f"{info['config_topic']}/state"] = n_id
+    t = info.get("topic")
+    if isinstance(t, str) and t.strip():
+        mqtt_topic_to_node[t.strip()] = n_id
+    ct = info.get("config_topic")
+    if isinstance(ct, str) and ct.strip():
+        mqtt_config_topic_to_node[f"{ct.strip()}/state"] = n_id
 
 mqtt_latest_data = {n_id: {"data": {}, "updated": False} for n_id in hardware_manager.mqtt_nodes}
 local_latest_data = {n_id: {} for n_id in hardware_manager.local_sensors}
+# 记录每个本地节点最近一次成功读取的时间 (wall_ts, mono_ts)，用于检测本地传感器陈旧/离线
+local_last_updated = {}
+# 后台线程心跳（thread_name -> monotonic_ts），供健康接口观测线程是否存活
+bg_heartbeats = {}
 node_config_state = {}
