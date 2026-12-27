@@ -1,7 +1,8 @@
 """延时视频/动图编码子进程工作器（零 core / hardware 依赖）。
 
 独立成无副作用的纯图像处理模块，供 `core.logic.photo_export` 在短生命周期子进程中
-通过 `python3 -m core.logic._export_worker` 调用：
+按脚本路径直接执行（不能用 `python3 -m core.logic._export_worker`，否则 Python 会先导入
+`core/logic/__init__.py` → `core.state` → `HardwareManager` 抢占真实 I2C/GPIO 硬件）：
 1. 子进程绝不导入 `core.state` / `HardwareManager` / I2C / GPIO / SQLite，避免与主进程竞争硬件总线；
 2. 导出完成后子进程退出，内核立刻 100% 回收 Pillow、FreeType、libstdc++、libglib 及像素缓冲，
    让常驻的 `dewy.service` 全天候零 Pillow 内存开销；

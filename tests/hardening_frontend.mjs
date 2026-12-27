@@ -164,6 +164,7 @@ import vm from 'node:vm';
     }
 
     let apiGetCalls = 0;
+    let fetchImageCalls = 0;
     let savedPayload = null;
     const scheduledTimers = [];
     const ctx = vm.createContext({
@@ -186,6 +187,7 @@ import vm from 'node:vm';
         nodeCaps: () => ({ light: true, pump: true }),
         showToast() {},
         clearHistoryCache() {},
+        fetchImage() { fetchImageCalls++; },
         loadPhotoTimeline() {},
         invalidatePhotoTimeline() {},
         stopTimelinePlay() {},
@@ -327,6 +329,14 @@ import vm from 'node:vm';
     await vm.runInContext('fetchConfig()', ctx);
     assert.equal(vm.runInContext('wateringSafety.manual_stop', ctx), undefined, 'fetchConfig must reset previous node wateringSafety before awaiting');
     assert.equal(makeEl('pump-emergency-btn').disabled, false, 'pump emergency button must remain enabled/fail-safe');
+
+    // 2l. Cycle 6: switching to Environment tab on a camera node loads preview immediately unless skipFetch=true
+    ctx.nodeCaps = () => ({ camera: true, light: true, pump: false });
+    fetchImageCalls = 0;
+    vm.runInContext("switchTab('environment', false, true)", ctx);
+    assert.equal(fetchImageCalls, 0, 'skipFetch=true must not call fetchImage');
+    vm.runInContext("switchTab('environment', false, false)", ctx);
+    assert.equal(fetchImageCalls, 1, 'switching to Environment tab on a camera node must call fetchImage(false)');
 }
 
 // 3. Cycle 2 + Cycle 3: timeline fetchThumb dedup & openExportModal stale-failed toast suppression

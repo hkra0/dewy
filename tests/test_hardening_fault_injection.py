@@ -966,6 +966,150 @@ class Cycle3RegressionFaultTest(unittest.TestCase):
             plug_maintenance._nodes.clear()
             plug_maintenance._jobs.clear()
 
+    def test_export_worker_invoked_by_script_path_without_importing_core_state(self):
+        # 1) _export_timelapse_in_subprocess 必须直接运行 _export_worker.py 路径（禁止 -m 触发 core.state）
+        captured_cmd = []
+
+        class FakeProc:
+            def __init__(self, cmd, **_kw):
+                captured_cmd.extend(cmd)
+                self.stdin = MagicMock()
+                self.stdout = MagicMock()
+                self.stdout.readline.side_effect = [json.dumps({"done": "/tmp/out.mp4"}) + "\n", ""]
+                self.stderr = MagicMock()
+                self.stderr.read.return_value = ""
+                self.returncode = 0
+                self.pid = 99999
+
+            def poll(self):
+                return 0
+
+            def wait(self, timeout=None):
+                return 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_file = os.path.join(tmp, "out.mp4")
+
+            class FakeProc2(FakeProc):
+                def __init__(self, cmd, **_kw):
+                    super().__init__(cmd, **_kw)
+                    with open(out_file, "wb") as f:
+                        f.write(b"MP4")
+                    self.stdout.readline.side_effect = [
+                        json.dumps({"type": "done", "output_path": out_file}) + "\n",
+                        "",
+                    ]
+
+            orig_cache_dir = photo_export.state.EXPORT_CACHE_DIR
+            photo_export.state.EXPORT_CACHE_DIR = tmp
+            try:
+                with patch.object(photo_export, "clean_expired_exports"), \
+                     patch.object(photo_export, "_compute_export_plan", return_value=([("2026-12-27", "/tmp/a.jpg")], "out.mp4", out_file)), \
+                     patch.object(photo_export.subprocess, "Popen", side_effect=FakeProc2), \
+                     patch.object(photo_export.select, "select", side_effect=lambda r, w, x, t: (r, [], [])):
+                    out = photo_export._export_timelapse_in_subprocess("mp4", "hd", 4.0, True, 60)
+            finally:
+                photo_export.state.EXPORT_CACHE_DIR = orig_cache_dir
+        self.assertEqual(out, out_file)
+        self.assertNotIn("-m", captured_cmd)
+        self.assertTrue(captured_cmd[1].endswith("_export_worker.py"))
+
+        # 2) 验证以脚本路径方式运行 _export_worker.py 确实零导入 core / hardware 模块
+        worker_script = os.path.join(REPO_ROOT, "core", "logic", "_export_worker.py")
+        probe_code = (
+            "import importlib.util, sys; "
+            f"spec = importlib.util.spec_from_file_location('_export_worker', {worker_script!r}); "
+            "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); "
+            "bad = [m for m in sys.modules if m == 'core' or m.startswith('core.') or m == 'hardware' or m.startswith('hardware.')]; "
+            "assert not bad, f'leaked modules: {bad}'"
+        )
+        res = subprocess.run([sys.executable, "-c", probe_code], capture_output=True, text=True, timeout=10)
+        self.assertEqual(res.returncode, 0, f"worker imported core/hardware: {res.stderr}")
+
+    def test_plug_maintenance_ignores_new_boot_id_mismatch_before_identity_report(self):
+        plug_maintenance._nodes.clear()
+        plug_maintenance._jobs.clear()
+        key = "q" * 64
+        target_build = "c" * 32
+        old_boot = "old-boot-1"
+        new_boot = "new-boot-2"
+        hm = MagicMock()
+        hm.actuators = {"main": {"light": MQTT_Relay(topic="main_light")}}
+        hm.nodes = {
+            "main": {
+                "actuators": {
+                    "light": {"driver": "MQTT_Relay", "topic": "main_light", "maintenance_key": key}
+                }
+            }
+        }
+        state_stub.hardware_manager = hm
+        config_stub.global_config = {"auto_light": {"main": {"actuator_id": "light"}}}
+
+        def _signed(body_dict):
+            body = json.dumps(body_dict, separators=(",", ":"), ensure_ascii=True)
+            mac = hmac.new(key.encode(), body.encode(), hashlib.sha256).hexdigest()
+            return {"body": body, "mac": mac}
+
+        image = (
+            b"\xe9" + b"\x00" * 300
+            + b"DEWY_PLUG_TARGET:main:esp12e\x00"
+            + b"DEWY_PLUG_OTA:1\x00"
+            + f"DEWY_PLUG_BUILD:{target_build}\x00".encode()
+        )
+        plug_maintenance.receive("main_light/plug/state", _signed({
+            "boot": old_boot, "board": "esp12e", "build": "0" * 32,
+            "ota_protocol": "DEWY_PLUG_OTA:1", "ota_max": 500000, "rssi": -55,
+        }))
+
+        def fake_publish(topic, payload, qos=0, retain=False):
+            env = json.loads(payload)
+            cmd = json.loads(env["body"])
+            op = cmd["op"]
+            if op == "begin":
+                plug_maintenance.receive("main_light/plug/state", _signed({
+                    "boot": old_boot, "session": cmd["session"], "ack": "begin", "offset": 0,
+                }))
+            elif op == "chunk":
+                raw_len = len(cmd["data"]) * 3 // 4 - cmd["data"].count("=")
+                plug_maintenance.receive("main_light/plug/state", _signed({
+                    "boot": old_boot, "session": cmd["session"], "ack": "chunk",
+                    "offset": cmd["offset"] + raw_len,
+                }))
+            elif op == "end":
+                # 模拟新固件在 400ms identity report 之前先对重发 end 回复 boot_id_mismatch（无 build）
+                def _boot_sequence():
+                    time.sleep(0.03)
+                    plug_maintenance.receive("main_light/plug/state", _signed({
+                        "boot": new_boot, "session": cmd["session"], "ack": "end", "error": "boot_id_mismatch",
+                    }))
+                    time.sleep(0.08)
+                    plug_maintenance.receive("main_light/plug/state", _signed({
+                        "boot": new_boot, "board": "esp12e", "build": target_build,
+                        "ota_protocol": "DEWY_PLUG_OTA:1", "ota_max": 500000,
+                    }))
+                threading.Thread(target=_boot_sequence, daemon=True).start()
+            res = MagicMock()
+            res.rc = 0
+            return res
+
+        fake_client = MagicMock()
+        fake_client.is_connected.return_value = True
+        fake_client.publish.side_effect = fake_publish
+        state_stub.global_mqtt_client = fake_client
+        try:
+            plug_maintenance.start_update("main", image)
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                st = plug_maintenance.status("main")["job"]
+                if st["status"] in ("succeeded", "failed"):
+                    break
+                time.sleep(0.05)
+            st = plug_maintenance.status("main")["job"]
+            self.assertEqual(st["status"], "succeeded", f"new-boot boot_id_mismatch must not fail OTA: {st}")
+        finally:
+            plug_maintenance._nodes.clear()
+            plug_maintenance._jobs.clear()
+
 
 if __name__ == "__main__":
     unittest.main()

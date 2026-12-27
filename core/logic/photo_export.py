@@ -261,18 +261,18 @@ def _export_timelapse_in_subprocess(
     })
 
     from core.paths import PROJECT_ROOT
-    env = os.environ.copy()
-    existing_pp = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = f"{PROJECT_ROOT}:{existing_pp}" if existing_pp else PROJECT_ROOT
+    # 必须按文件路径直接执行 _export_worker.py，严禁使用 `-m core.logic._export_worker`：
+    # `-m` 会先执行 core/logic/__init__.py，进而导入 core.state 并实例化 HardwareManager
+    # 抢占真实 I2C/GPIO 总线（GPIO_Relay.__init__ 甚至会在浇水/补光期间强行拉低继电器！）。
+    worker_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_export_worker.py")
 
     proc = subprocess.Popen(
-        [sys.executable, "-m", "core.logic._export_worker"],
+        [sys.executable, worker_script],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
         cwd=PROJECT_ROOT,
-        env=env,
         start_new_session=True,
     )
     deadline = time.monotonic() + 600.0

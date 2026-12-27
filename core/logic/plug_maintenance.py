@@ -431,9 +431,10 @@ def _transfer(node_id, image, device, job, size=None, md5_hex=None):
                     and report.get("offset") == size
                 ):
                     end_acked = True
-                elif report.get("session") == job["id"] and report.get("error") and not (
-                    end_acked and report.get("error") == "no_active_session"
-                ):
+                elif (report.get("boot") == device["boot"]
+                      and report.get("session") == job["id"]
+                      and report.get("error")
+                      and not (end_acked and report.get("error") == "no_active_session")):
                     raise RuntimeError(report["error"])
                 _condition.wait(2.0)
                 entry = _nodes.get(node_id, {})
@@ -447,6 +448,11 @@ def _transfer(node_id, image, device, job, size=None, md5_hex=None):
                     and report.get("offset") == size
                 ):
                     end_acked = True
+                elif (report.get("boot") == device["boot"]
+                      and report.get("session") == job["id"]
+                      and report.get("error")
+                      and not (end_acked and report.get("error") == "no_active_session")):
+                    raise RuntimeError(report["error"])
                 if (not end_acked
                         and report.get("boot") == device["boot"]
                         and (time.monotonic() - last_end_sent) >= 4.0):

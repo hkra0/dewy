@@ -4,6 +4,7 @@ import { setLang, t } from './i18n.js';
 import { showToast } from './ui.js';
 import { apiGet } from './api.js';
 import { clearHistoryCache, loadHistoryData } from './history.js';
+import { fetchImage } from './camera.js';
 import { loadPhotoTimeline, stopTimelinePlay } from './timeline.js';
 import { fetchAllData } from './refresh.js';
 
@@ -339,6 +340,7 @@ export function switchTab(tabName, pushState = true, skipFetch = false) {
 
     document.getElementById('view-' + tabName).classList.remove('hidden');
 
+    if (tabName === 'environment' && !skipFetch && nodeCaps().camera) fetchImage(false);
     if (tabName === 'history' && !skipFetch) loadHistoryData(false);
     if (tabName === 'settings' && hasSettings) loadSettingsAndFetch(state.currentDevice);
     syncAdminDebugCards();
