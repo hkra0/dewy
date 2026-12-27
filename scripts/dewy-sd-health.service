@@ -1,0 +1,12 @@
+[Unit]
+Description=Dewy Zero-Write SD Card & Power Health Snapshot
+
+[Service]
+Type=oneshot
+Nice=19
+IOSchedulingClass=idle
+TimeoutStartSec=30
+SyslogIdentifier=dewy-sd-health
+SyslogLevelPrefix=true
+# 安装前将 ExecStart 路径替换为你的实际仓库目录
+ExecStart=/usr/bin/python3 /home/pi/dewy/scripts/sd_health_snapshot.py
