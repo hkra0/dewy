@@ -151,7 +151,7 @@ struct Inputs {
     bool prompting = false;
     bool holding = false;
     HoldIntent hold_intent = HoldIntent::None;
-    float morph_progress = 0.f; // 0 during preview, ramps 0 -> 1 over [550ms .. 1600ms]
+    float morph_progress = 0.f; // 0 during preview, ramps 0 -> 1 over [500ms .. 1800ms]
     float water_temp = 0.f;
     bool water_temp_ok = false;
 };
@@ -348,11 +348,11 @@ public:
                 fallTau = 0.075f;
             }
         }
-        // 3. Live finger hold (responsive preview -> smooth Oklab morph after 550ms)
+        // 3. Live finger hold (responsive preview -> smooth Oklab morph after 500ms)
         else if (in.holding) {
             float u = smoothstep01(in.morph_progress);
             if (in.prompting) {
-                // Holding on breathing reminder: steady warm white during <550ms, then smoothly dim to sleep (Skip)
+                // Holding on breathing reminder: steady warm white during <500ms, then smoothly dim to sleep (Skip)
                 targetColor = (in.hold_intent == HoldIntent::Skip && u > 0.f)
                     ? oklab_lerp(color_warm_white(), color_skip_dim(), u)
                     : color_warm_white();

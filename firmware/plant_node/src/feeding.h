@@ -14,8 +14,15 @@ struct FeedingState {
     String next_meal_time;
 };
 
+struct FeedingRemoteCommand {
+    char action[16]{};
+    int action_date=0;
+    int64_t fed_utc=0;
+    float score=0.f;
+};
+
 void feeding_init();
 void feeding_update(const aqua::Sample& sample);
-void feeding_remote_command(const char* action);
+void feeding_remote_command(const FeedingRemoteCommand& cmd);
 FeedingState feeding_get_state();
 LedTouchOverlay feeding_get_touch_overlay();

@@ -1,6 +1,7 @@
 #include "feeding.h"
 #include "config.h"
 #include "led.h"
+#include "maintenance.h"
 #include "temperature_alarm.h"
 #include <Preferences.h>
 #include <ArduinoJson.h>
@@ -13,7 +14,7 @@ static LedTouchOverlay touch_overlay{};
 static uint32_t checkpoint=0;
 static float saved_score=0;
 static bool legacy_pending=false;
-static char pending_cmd[16]="";
+static FeedingRemoteCommand pending_cmd{};
 static bool was_holding=false;
 static bool latched_prompting=false;
 static aqua::HoldIntent latched_intent=aqua::HoldIntent::None;
@@ -77,10 +78,10 @@ void feeding_init() {
     temperature_alarm_init();
 }
 
-void feeding_remote_command(const char* action) {
-    if(!action || !action[0]) return;
-    strncpy(pending_cmd,action,sizeof(pending_cmd)-1);
-    pending_cmd[sizeof(pending_cmd)-1]='\0';
+void feeding_remote_command(const FeedingRemoteCommand& cmd) {
+    if(!cmd.action[0]) return;
+    pending_cmd=cmd;
+    pending_cmd.action[sizeof(pending_cmd.action)-1]='\0';
 }
 
 FeedingState feeding_get_state() { return view; }
@@ -146,24 +147,36 @@ void feeding_update(const aqua::Sample& s) {
     }
     // Touch::Cancelled intentionally performs no write; LedEngine glides smoothly back to idle/breath.
 
-    if(pending_cmd[0]) {
-        if(strcmp(pending_cmd,"feed")==0) {
+    if(pending_cmd.action[0]) {
+        if(strcmp(pending_cmd.action,"feed")==0) {
             if(policy.canFeed(rtConfig,n,s)) {
                 policy.feed(rtConfig,n);
                 led_trigger_effect(aqua::led::EffectKind::FeedConfirm);
             }
-        } else if(strcmp(pending_cmd,"skip")==0) {
+        } else if(strcmp(pending_cmd.action,"skip")==0) {
             if(policy.prompting(rtConfig,n,s)) {
                 policy.skip(rtConfig,n);
                 led_trigger_effect(aqua::led::EffectKind::SkipConfirm);
             }
-        } else if(strcmp(pending_cmd,"undo")==0) {
+        } else if(strcmp(pending_cmd.action,"undo")==0) {
             if(policy.undoToday(rtConfig,n)) {
                 policy.tick(rtConfig,n,s);
                 led_trigger_effect(aqua::led::EffectKind::UndoConfirm);
             }
+        } else if(strcmp(pending_cmd.action,"set_state")==0) {
+            if(policy.correctFed(rtConfig,n,pending_cmd.action_date,pending_cmd.fed_utc,pending_cmd.score)) {
+                policy.tick(rtConfig,n,s);
+                RemoteSerial.printf("Feeding corrected: date=%d fed_utc=%lld score=%.2f status=%s\n",
+                                    policy.state.action_date,
+                                    static_cast<long long>(policy.state.fed_utc),
+                                    policy.state.score,
+                                    policy.status(rtConfig,n,s));
+            } else {
+                RemoteSerial.printf("Feeding correction rejected: date=%d score=%.2f\n",
+                                    pending_cmd.action_date, pending_cmd.score);
+            }
         }
-        pending_cmd[0]='\0';
+        pending_cmd=FeedingRemoteCommand{};
     }
 
     touch_overlay.holding=nowHolding;

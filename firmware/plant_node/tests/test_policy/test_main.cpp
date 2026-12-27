@@ -95,42 +95,43 @@ void release_only_gestures_and_rollover() {
     TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(true,start+80,true));
     TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(false,start+2000,false));
     TEST_ASSERT_EQUAL(Touch::Acknowledge,t.update(false,start+2080,false));
-    // Long press fires as soon as held >= 1550 ms (before release), and release emits nothing.
+    // Long press fires as soon as held >= 1800 ms (before release), and release emits nothing.
     TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(true,3000,false));
     TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(true,3080,false));
     TEST_ASSERT_TRUE(t.holding());
     TEST_ASSERT_FLOAT_WITHIN(.001f,0.f,t.morphProgress(3580)); // 500 ms: morph begins
-    TEST_ASSERT_GREATER_THAN_FLOAT(0.4f,t.morphProgress(4105));
-    TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(true,4629,false));
-    TEST_ASSERT_EQUAL(Touch::Long,t.update(true,4630,false));
+    TEST_ASSERT_FLOAT_WITHIN(.01f,0.5f,t.morphProgress(4230)); // 1150 ms: halfway to 1800 ms
+    TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(true,4879,false));
+    TEST_ASSERT_EQUAL(Touch::Long,t.update(true,4880,false));
     TEST_ASSERT_FALSE(t.holding());
-    TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(true,5000,false));
-    TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(false,5000,false));
-    TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(false,5080,false));
+    TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(true,5200,false));
+    TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(false,5200,false));
+    TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(false,5280,false));
     // Brief <80 ms capacitive brush is filtered out.
     TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(true,6000,false));
     TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(true,6079,false));
     TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(false,6079,false));
     TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(false,6200,false));
-    // Clean short tap (< 550 ms held) emits Short on release.
+    // Clean short tap (< 500 ms held) emits Short on release.
     t.update(true,7000,false); t.update(true,7080,false);
     t.update(false,7280,false);
     TEST_ASSERT_EQUAL(Touch::Short,t.update(false,7360,false));
-    // Releasing inside regret window (550..1600 ms) emits Cancelled, never Short or Long.
+    // Releasing inside regret window (500..1800 ms, e.g. 1600 ms) emits Cancelled, never Short or Long.
     t.update(true,8000,false); t.update(true,8080,false);
-    t.update(false,8800,false);
-    TEST_ASSERT_EQUAL(Touch::Cancelled,t.update(false,8880,false));
+    TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(true,9680,false));
+    t.update(false,9680,false);
+    TEST_ASSERT_EQUAL(Touch::Cancelled,t.update(false,9760,false));
     // Cooldown suppresses bounces for 900 ms and expires cleanly.
-    t.armCooldown(8880,900);
-    t.update(true,9000,false); t.update(true,9100,false);
+    t.armCooldown(9760,900);
+    t.update(true,9900,false); t.update(true,10000,false);
     TEST_ASSERT_FALSE(t.holding());
-    t.update(false,9200,false);
-    t.update(true,9800,false); t.update(true,9880,false);
+    t.update(false,10100,false);
+    t.update(true,10700,false); t.update(true,10780,false);
     TEST_ASSERT_TRUE(t.holding());
-    // When longAllowed=false, holding past 1600 ms does not fire Long.
-    TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(true,12000,false,false));
-    t.update(false,12100,false,false);
-    TEST_ASSERT_EQUAL(Touch::Cancelled,t.update(false,12180,false,false));
+    // When longAllowed=false, holding past 1800 ms does not fire Long.
+    TEST_ASSERT_EQUAL(Touch::NoGesture,t.update(true,13000,false,false));
+    t.update(false,13100,false,false);
+    TEST_ASSERT_EQUAL(Touch::Cancelled,t.update(false,13180,false,false));
 }
 void restart_year_and_clock_correction() {
     Config c; c.low_alarm_enabled=false; Feeding f; Time n=at(0); n.date=20261231; n.tomorrow=20270101;
@@ -307,7 +308,7 @@ void fixed_interval_days_and_multi_meal() {
     TEST_ASSERT_FALSE(parse_config("{\"feed_meals_per_day\":5}",Config{},out,err));
 }
 void hold_intent_resolution_and_multi_meal_priority() {
-    // Accumulation mode: waiting -> Feed, due -> Skip, fed/skipped -> Undo, cold -> None
+    // Accumulation mode: waiting -> Feed, due -> Skip, fed -> Undo, skipped -> Feed (distinct from Undo!), cold -> None
     Config c; c.low_alarm_enabled=false; c.accumulation=true;
     Feeding f; auto warm=good(15); auto cold=good(8);
     f.tick(c,at(0),warm); // score=0 -> waiting
@@ -318,12 +319,22 @@ void hold_intent_resolution_and_multi_meal_priority() {
     TEST_ASSERT_EQUAL(int(HoldIntent::Undo),int(resolve_hold_intent(f,c,at(3600),warm)));
     TEST_ASSERT_TRUE(f.undoToday(c,at(3600)));
     TEST_ASSERT_EQUAL_STRING("waiting",f.status(c,at(3600),warm));
-    // Due day -> Skip
+    // Due day -> Skip; once skipped, long press resolves to Feed (green) so skipped is visually distinct from fed (purple)
     f.state.score=110; f.tick(c,at(86400),warm);
     TEST_ASSERT_TRUE(f.prompting(c,at(86400),warm));
     TEST_ASSERT_EQUAL(int(HoldIntent::Skip),int(resolve_hold_intent(f,c,at(86400),warm)));
     f.skip(c,at(86400));
-    TEST_ASSERT_EQUAL(int(HoldIntent::Undo),int(resolve_hold_intent(f,c,at(90000),warm)));
+    TEST_ASSERT_EQUAL_STRING("skipped",f.status(c,at(90000),warm));
+    TEST_ASSERT_TRUE(f.canFeed(c,at(90000),warm));
+    TEST_ASSERT_EQUAL(int(HoldIntent::Feed),int(resolve_hold_intent(f,c,at(90000),warm)));
+    TEST_ASSERT_EQUAL(int(HoldIntent::None),int(resolve_hold_intent(f,c,at(90000),cold)));
+    // Long-pressing from skipped converts directly to fed (resets score), and subsequent long-press resolves to Undo
+    f.feed(c,at(90000));
+    TEST_ASSERT_EQUAL_STRING("fed",f.status(c,at(90000),warm));
+    TEST_ASSERT_FLOAT_WITHIN(0.001f,0.f,f.state.score);
+    TEST_ASSERT_EQUAL(int(HoldIntent::Undo),int(resolve_hold_intent(f,c,at(90500),warm)));
+    TEST_ASSERT_TRUE(f.undoToday(c,at(90500)));
+    TEST_ASSERT_EQUAL_STRING("skipped",f.status(c,at(90500),warm));
     // Multi-meal intermediate waiting: Undo within 15s, early Feed afterwards
     Config m; m.low_alarm_enabled=false; m.accumulation=false; m.interval_days=1; m.meals_per_day=2;
     Feeding mf; Time t1=at(0); t1.hour=7; t1.minute=0;
@@ -336,6 +347,18 @@ void hold_intent_resolution_and_multi_meal_priority() {
     TEST_ASSERT_EQUAL(int(HoldIntent::Feed),int(resolve_hold_intent(mf,m,tLater,warm,15000)));
     mf.feed(m,tLater); // meal 2 done -> full day fed -> Undo
     TEST_ASSERT_EQUAL(int(HoldIntent::Undo),int(resolve_hold_intent(mf,m,tLater,warm,15000)));
+    // Multi-meal all skipped -> long press resolves to Feed (converts 1 skipped slot into fed)
+    Feeding ms; Time mt1=at(0); mt1.hour=7; mt1.minute=0;
+    ms.tick(m,mt1,warm); ms.skip(m,mt1);
+    Time mt2=mt1; mt2.hour=14; mt2.minute=0;
+    ms.tick(m,mt2,warm); ms.skip(m,mt2);
+    TEST_ASSERT_EQUAL_STRING("skipped",ms.status(m,mt2,warm));
+    TEST_ASSERT_EQUAL(int(HoldIntent::Feed),int(resolve_hold_intent(ms,m,mt2,warm)));
+    ms.feed(m,mt2);
+    TEST_ASSERT_EQUAL_STRING("fed",ms.status(m,mt2,warm));
+    TEST_ASSERT_EQUAL(1,ms.state.meals_fed);
+    TEST_ASSERT_EQUAL(1,ms.state.meals_skipped);
+    TEST_ASSERT_EQUAL(int(HoldIntent::Undo),int(resolve_hold_intent(ms,m,mt2,warm)));
 }
 void led_engine_oklab_temp_spectrum_and_motion() {
     using namespace aqua::led;
@@ -374,9 +397,9 @@ void led_engine_oklab_temp_spectrum_and_motion() {
     Rgb previewColor=oklab_to_linear(eng.current_oklab());
     TEST_ASSERT_GREATER_THAN_FLOAT(previewColor.r,previewColor.b); // cool blue for 12 C
 
-    // Morph 500..1550 ms smoothly shifts toward mint green and climbs modestly to MORPH_PEAK_B
-    for(uint32_t ms=505; ms<=1550; ms+=5) {
-        in.now_ms=ms; in.morph_progress=float(ms-500)/1050.f;
+    // Morph 500..1800 ms smoothly shifts toward mint green and climbs modestly to MORPH_PEAK_B
+    for(uint32_t ms=505; ms<=1800; ms+=5) {
+        in.now_ms=ms; in.morph_progress=float(ms-500)/1300.f;
         eng.update_float_pwm(in,cfg);
     }
     Rgb morphColor=oklab_to_linear(eng.current_oklab());
@@ -385,13 +408,13 @@ void led_engine_oklab_temp_spectrum_and_motion() {
 
     // Long-press commit triggers subtle micro-dip (~0.41) -> soft candle-out flick (~0.59, glare-free) -> fade out
     in.holding=false; in.morph_progress=0.f;
-    eng.trigger_effect(EffectKind::FeedLongConfirm,1550);
+    eng.trigger_effect(EffectKind::FeedLongConfirm,1800);
     float dipMin=1.f, flickMax=0.f;
-    for(uint32_t ms=1555; ms<=1745; ms+=5) {
+    for(uint32_t ms=1805; ms<=1995; ms+=5) {
         in.now_ms=ms;
         eng.update_float_pwm(in,cfg);
-        if(ms<=1620 && eng.brightness()<dipMin) dipMin=eng.brightness();
-        if(ms>=1620 && eng.brightness()>flickMax) flickMax=eng.brightness();
+        if(ms<=1870 && eng.brightness()<dipMin) dipMin=eng.brightness();
+        if(ms>=1870 && eng.brightness()>flickMax) flickMax=eng.brightness();
     }
     TEST_ASSERT_GREATER_THAN_FLOAT(0.36f,dipMin);
     TEST_ASSERT_LESS_THAN_FLOAT(0.46f,dipMin);
@@ -399,7 +422,7 @@ void led_engine_oklab_temp_spectrum_and_motion() {
     TEST_ASSERT_LESS_THAN_FLOAT(0.62f,flickMax);
 
     // Graceful candle-out fade to zero after flick
-    for(uint32_t ms=1750; ms<=2700; ms+=5) {
+    for(uint32_t ms=2000; ms<=2950; ms+=5) {
         in.now_ms=ms;
         eng.update_float_pwm(in,cfg);
     }
@@ -408,22 +431,22 @@ void led_engine_oklab_temp_spectrum_and_motion() {
     // Skip commit produces a subtle ember flick from dimmed state then extinguishes
     Engine skipEng;
     Inputs sk; sk.prompting=true; sk.holding=true; sk.hold_intent=HoldIntent::Skip;
-    for(uint32_t ms=0; ms<=1550; ms+=5) {
-        sk.now_ms=ms; sk.morph_progress=(ms<=500) ? 0.f : float(ms-500)/1050.f;
+    for(uint32_t ms=0; ms<=1800; ms+=5) {
+        sk.now_ms=ms; sk.morph_progress=(ms<=500) ? 0.f : float(ms-500)/1300.f;
         skipEng.update_float_pwm(sk,cfg);
     }
     TEST_ASSERT_LESS_THAN_FLOAT(0.18f,skipEng.brightness());
     sk.prompting=false; sk.holding=false; sk.morph_progress=0.f;
-    skipEng.trigger_effect(EffectKind::SkipConfirm,1550);
+    skipEng.trigger_effect(EffectKind::SkipConfirm,1800);
     float skipEcho=0.f;
-    for(uint32_t ms=1555; ms<=1680; ms+=5) {
+    for(uint32_t ms=1805; ms<=1930; ms+=5) {
         sk.now_ms=ms;
         skipEng.update_float_pwm(sk,cfg);
         if(skipEng.brightness()>skipEcho) skipEcho=skipEng.brightness();
     }
     TEST_ASSERT_GREATER_THAN_FLOAT(0.22f,skipEcho);
     TEST_ASSERT_LESS_THAN_FLOAT(0.32f,skipEcho);
-    for(uint32_t ms=1685; ms<=2600; ms+=5) { sk.now_ms=ms; skipEng.update_float_pwm(sk,cfg); }
+    for(uint32_t ms=1935; ms<=2850; ms+=5) { sk.now_ms=ms; skipEng.update_float_pwm(sk,cfg); }
     TEST_ASSERT_FLOAT_WITHIN(1e-4f,0.f,skipEng.brightness());
 
     // 4. Sigma-Delta temporal dithering preserves low-brightness warm-white R:G:B ratio accurately
@@ -459,6 +482,51 @@ void led_engine_oklab_temp_spectrum_and_motion() {
     TEST_ASSERT_GREATER_THAN_UINT8(80,maxAlarmR);
     TEST_ASSERT_LESS_THAN_UINT8(135,maxAlarmR);
 }
+void correct_fed_backfills_past_feed_and_score() {
+    Config c; c.low_alarm_enabled=false; c.accumulation=true; c.feed_min_temp=5; c.score_threshold=100; c.score_cap=120;
+    Feeding f; auto cool=good(9.1f);
+    // Simulate: yesterday (day 0 = 20260101) skipped, today (day 1 = 20260102) erroneously fed.
+    Time day0=at(0);
+    Time day1=at(86400 + 2*3600); // 20260102 09:00
+    f.state.score=110;
+    f.tick(c,day0,cool);
+    f.skip(c,day0);
+    f.tick(c,day1,cool);
+    TEST_ASSERT_EQUAL_STRING("due",f.status(c,day1,cool));
+    f.feed(c,day1);
+    TEST_ASSERT_EQUAL_STRING("fed",f.status(c,day1,cool));
+
+    // Backfill yesterday's feed with recalculated score 23.2 -> today becomes waiting, fed_utc=day0.utc.
+    TEST_ASSERT_TRUE(f.correctFed(c,day1,day0.date,day0.utc,23.2f));
+    f.tick(c,day1,cool);
+    TEST_ASSERT_EQUAL_STRING("waiting",f.status(c,day1,cool));
+    TEST_ASSERT_FALSE(f.state.due);
+    TEST_ASSERT_EQUAL(day1.date,f.state.evaluated);
+    TEST_ASSERT_EQUAL(day0.date,f.state.action_date);
+    TEST_ASSERT_EQUAL_INT64(day0.utc,f.state.fed_utc);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f,23.2f,f.state.score);
+    TEST_ASSERT_FALSE(f.hasBefore);
+
+    // If recalculated score already reaches threshold, tick immediately marks today due.
+    TEST_ASSERT_TRUE(f.correctFed(c,day1,day0.date,day0.utc,105.0f));
+    f.tick(c,day1,cool);
+    TEST_ASSERT_EQUAL_STRING("due",f.status(c,day1,cool));
+    TEST_ASSERT_TRUE(f.state.due);
+
+    // Backfilling today sets fed immediately.
+    TEST_ASSERT_TRUE(f.correctFed(c,day1,day1.date,day1.utc,0.5f));
+    f.tick(c,day1,cool);
+    TEST_ASSERT_EQUAL_STRING("fed",f.status(c,day1,cool));
+
+    // Reject invalid dates, future dates, future utc, negative/NaN scores, or unsynced clock.
+    TEST_ASSERT_FALSE(f.correctFed(c,day1,20260103,day1.utc,10.f));
+    TEST_ASSERT_FALSE(f.correctFed(c,day1,20260230,day0.utc,10.f));
+    TEST_ASSERT_FALSE(f.correctFed(c,day1,day0.date,day1.utc+3600,10.f));
+    TEST_ASSERT_FALSE(f.correctFed(c,day1,day0.date,day0.utc,-1.f));
+    TEST_ASSERT_FALSE(f.correctFed(c,day1,day0.date,day0.utc,NAN));
+    Time unsynced=day1; unsynced.date=0;
+    TEST_ASSERT_FALSE(f.correctFed(c,unsynced,day0.date,day0.utc,10.f));
+}
 int main() {
     UNITY_BEGIN();
     RUN_TEST(cool_third_morning); RUN_TEST(warm_next_morning); RUN_TEST(skip_dates_and_auto_skip);
@@ -470,5 +538,6 @@ int main() {
     RUN_TEST(fixed_interval_days_and_multi_meal);
     RUN_TEST(hold_intent_resolution_and_multi_meal_priority);
     RUN_TEST(led_engine_oklab_temp_spectrum_and_motion);
+    RUN_TEST(correct_fed_backfills_past_feed_and_score);
     return UNITY_END();
 }

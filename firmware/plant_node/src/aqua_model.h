@@ -185,6 +185,14 @@ public:
         }
     }
 };
+inline bool valid_yyyymmdd(int yyyymmdd) {
+    if(yyyymmdd<20000101 || yyyymmdd>20991231) return false;
+    int y=yyyymmdd/10000, m=(yyyymmdd/100)%100, d=yyyymmdd%100;
+    if(m<1 || m>12 || d<1) return false;
+    static const int t[]={0,31,28,31,30,31,30,31,31,30,31,30,31};
+    int maxd=(m==2 && ((y%4==0 && y%100!=0) || y%400==0)) ? 29 : t[m];
+    return d<=maxd;
+}
 inline int add_days(int yyyymmdd,int days) {
     if(yyyymmdd<=0 || days<=0) return yyyymmdd;
     int y=yyyymmdd/10000, m=(yyyymmdd/100)%100, d=yyyymmdd%100;
@@ -219,11 +227,17 @@ public:
     bool allowed(const Config& c,const Sample& s) const {
         return s.valid && s.pause==Sample::Running && s.age<=MAX_SAMPLE_GAP && c.feedAllowed(s.value);
     }
+    bool skippedToday(const Config& c,const Time& n) const {
+        if(!n.date || state.action_date!=n.date) return false;
+        int m=c.effectiveMeals();
+        if(m>1) return state.meals_done()>=m && state.meals_fed==0 && state.meals_skipped>0;
+        return state.action==Action::Skipped;
+    }
     bool canFeed(const Config& c,const Time& n,const Sample& s) const {
         if(!n.date || !allowed(c,s)) return false;
         int m=c.effectiveMeals();
-        if(m>1) return state.action_date!=n.date || state.meals_done()<m;
-        return n.date>=state.evaluated && n.date>state.action_date;
+        if(m>1) return state.action_date!=n.date || state.meals_done()<m || (state.meals_fed==0 && state.meals_skipped>0);
+        return n.date>=state.evaluated && (n.date>state.action_date || (n.date==state.action_date && state.action==Action::Skipped));
     }
     bool canUndoToday(const Time& n) const {
         return n.date && state.action_date==n.date &&
@@ -299,6 +313,7 @@ public:
         int m=c.effectiveMeals();
         if(m>1) {
             if(state.action_date!=n.date) { state.meals_fed=0; state.meals_skipped=0; }
+            if(state.meals_done()>=m && state.meals_skipped>0) state.meals_skipped--;
             state.meals_fed++;
             state.fed_utc=n.utc; state.action=Action::Fed; state.action_date=n.date;
             state.due=false;
@@ -353,6 +368,31 @@ public:
         undoAvailable=false; dirty=true;
         return true;
     }
+    bool correctFed(const Config& c,const Time& n,int action_date,int64_t fed_utc,float score) {
+        if(!n.date || !valid_yyyymmdd(action_date) || action_date>n.date) return false;
+        if(fed_utc<0 || (n.utc && fed_utc>n.utc+60)) return false;
+        if(!std::isfinite(score) || score<0.f) return false;
+        state.score=std::min(c.score_cap,score);
+        state.fed_utc=fed_utc;
+        state.action=Action::Fed;
+        state.action_date=action_date;
+        int step=c.accumulation ? 1 : c.interval_days;
+        state.next_date=add_days(action_date,step);
+        if(action_date==n.date) {
+            state.evaluated=n.date;
+            state.due=false;
+            state.meals_fed=c.effectiveMeals();
+            state.meals_skipped=0;
+        } else {
+            state.evaluated=action_date;
+            state.due=false;
+            state.meals_fed=0;
+            state.meals_skipped=0;
+        }
+        hasBefore=false; undoAvailable=false;
+        dirty=true;
+        return true;
+    }
     const char* status(const Config& c,const Time& n,const Sample& s) const {
         if(!s.valid || s.pause==Sample::Fault) return "probe_fault";
         if(s.pause==Sample::Cold || s.value<c.feed_min_temp || (c.low_alarm_enabled && s.value<c.temp_alarm_low)) return "cold_pause";
@@ -375,6 +415,7 @@ enum class HoldIntent { None, Feed, Skip, Undo };
 inline HoldIntent resolve_hold_intent(const Feeding& f, const Config& c, const Time& n, const Sample& s,
                                       uint32_t multiMealUndoWindowMs=15000) {
     if(f.prompting(c,n,s)) return HoldIntent::Skip;
+    if(f.skippedToday(c,n)) return f.canFeed(c,n,s) ? HoldIntent::Feed : HoldIntent::None;
     bool canF=f.canFeed(c,n,s);
     bool canU=f.canUndoToday(n);
     if(canF && canU) {
@@ -388,14 +429,14 @@ inline HoldIntent resolve_hold_intent(const Feeding& f, const Config& c, const T
 // Debounced gesture recogniser with continuous hold tracking, intent morph window, and cooldown:
 // - 80 ms debounce filters capacitive brushes and splashes.
 // - Short fires on release when held < HoldIntentMs (500 ms).
-// - Between HoldIntentMs and LongPressMs (1550 ms): release emits Cancelled (regret window).
+// - Between HoldIntentMs and LongPressMs (1800 ms): release emits Cancelled (regret window).
 // - Long fires immediately once held >= LongPressMs (if longAllowed); subsequent release emits nothing.
 // - Alarm capture belongs to the whole gesture and only emits Acknowledge on release.
 class Touch {
     bool raw=false, stable=false, alarmGesture=false, longFired=false, inCooldown=false;
     uint32_t changed=0, pressed=0, cooldownAt=0, cooldownDur=0;
 public:
-    static constexpr uint32_t DebounceMs=80, HoldIntentMs=500, LongPressMs=1550, CooldownMs=900;
+    static constexpr uint32_t DebounceMs=80, HoldIntentMs=500, LongPressMs=1800, CooldownMs=900;
     enum Gesture { NoGesture, Short, Long, Acknowledge, Cancelled };
 
     void armCooldown(uint32_t ms, uint32_t dur=CooldownMs) {

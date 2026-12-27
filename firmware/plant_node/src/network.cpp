@@ -52,12 +52,23 @@ static void callback(char* topic,byte* payload,unsigned length) {
         maintenance_command(payload,length); return;
     }
     if(String(topic)==String(MQTT_CONFIG_TOPIC)+"/feeding/set") {
-        StaticJsonDocument<128> doc;
+        StaticJsonDocument<256> doc;
         if(!deserializeJson(doc,payload,length)) {
             const char* act=doc["action"] | "";
             if(strcmp(act,"feed")==0 || strcmp(act,"skip")==0 || strcmp(act,"undo")==0) {
-                char cmd[16]{}; strncpy(cmd,act,sizeof(cmd)-1);
-                xQueueOverwrite(feedingIn,cmd);
+                FeedingRemoteCommand cmd{};
+                strncpy(cmd.action,act,sizeof(cmd.action)-1);
+                xQueueOverwrite(feedingIn,&cmd);
+            } else if(strcmp(act,"set_state")==0 &&
+                      doc["action_date"].is<int>() &&
+                      doc["fed_utc"].is<int64_t>() &&
+                      doc["score"].is<float>()) {
+                FeedingRemoteCommand cmd{};
+                strncpy(cmd.action,act,sizeof(cmd.action)-1);
+                cmd.action_date=doc["action_date"].as<int>();
+                cmd.fed_utc=doc["fed_utc"].as<int64_t>();
+                cmd.score=doc["score"].as<float>();
+                xQueueOverwrite(feedingIn,&cmd);
             }
         }
         return;
@@ -120,7 +131,7 @@ void network_init() {
     maintenance_set_transport([](const char* topic,const char* text,bool retain) {
         return client.publish(topic,text,retain);
     });
-    configIn=xQueueCreate(1,sizeof(Message)); configOut=xQueueCreate(1,sizeof(Message)); dataOut=xQueueCreate(1,sizeof(Message)); feedingIn=xQueueCreate(1,16);
+    configIn=xQueueCreate(1,sizeof(Message)); configOut=xQueueCreate(1,sizeof(Message)); dataOut=xQueueCreate(1,sizeof(Message)); feedingIn=xQueueCreate(1,sizeof(FeedingRemoteCommand));
     network_publish_config_state();
     // OTA command verification + chunk decoding + signed ACK have nested frames.
     xTaskCreate(network_task,"mqtt",16384,nullptr,1,nullptr);
@@ -131,8 +142,8 @@ void network_loop() {
         if(m.text[0]) config_apply(m.text);
         network_publish_config_state();
     }
-    char cmd[16]{};
-    if(xQueueReceive(feedingIn,cmd,0)==pdPASS) {
+    FeedingRemoteCommand cmd{};
+    if(xQueueReceive(feedingIn,&cmd,0)==pdPASS) {
         feeding_remote_command(cmd);
     }
 }
