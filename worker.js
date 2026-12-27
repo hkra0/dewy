@@ -163,6 +163,13 @@ function staticResponse(request, env, bodyOrFn, contentType) {
     return new Response(body, { headers: { ...headers, "Content-Type": contentType } });
 }
 
+const PHOTO_DATE_RE = /^\/api\/photos\/\d{4}-\d{2}-\d{2}$/;
+const MAINT_GET_RE = /^\/api\/maintenance\/[^/]+$/;
+const MAINT_POST_RE = /^\/api\/maintenance\/[^/]+\/firmware$/;
+const PLUG_GET_RE = /^\/api\/light-plug\/[^/]+$/;
+const PLUG_POST_RE = /^\/api\/light-plug\/[^/]+\/(?:action|firmware)$/;
+const ENCODED_TRAVERSAL_RE = /%(?:2e|2f|5c)/i;
+
 export default {
     async fetch(request, env, ctx) {
         const PI_BASE_URL = env?.PI_BASE_URL;
@@ -174,32 +181,68 @@ export default {
         const clientKey = request.headers.get("X-Viewer-Key");
 
         if (url.pathname.startsWith("/api/")) {
-            // 鉴权必须排在任何配置检查之前。反过来的话，未授权的人能靠
-            // 500 与 404 的差别推断出"这里确实有个 Worker，只是没配好"，
-            // 与只读端点一律回 404、不暴露端点存在的原则相悖。
+            // 拒绝编码穿越序列（如 ..%2f / %2e%2e%2f / ..%5c），防止上游反代二次解码导致越权
+            if (ENCODED_TRAVERSAL_RE.test(url.pathname)) {
+                return new Response("not found", { status: 404, headers: BASE_SECURITY_HEADERS });
+            }
+
+            const isPhotoFile = PHOTO_DATE_RE.test(url.pathname);
+            const isExportStart = url.pathname === "/api/photos/export";
+            const isExportStatus = url.pathname === "/api/photos/export/status";
+            const isExportDownload = url.pathname === "/api/photos/export/download";
+            const isViewerGet = url.pathname === "/api/monitor"
+                || url.pathname === "/api/history"
+                || url.pathname === "/api/nodes"
+                || url.pathname === "/api/metrics"
+                || url.pathname === "/api/image"
+                || url.pathname === "/api/photos"
+                || isPhotoFile
+                || isExportStatus
+                || isExportDownload;
+
+            const isMaintFirmware = MAINT_POST_RE.test(url.pathname);
+            const isPlugPost = PLUG_POST_RE.test(url.pathname);
+            const isWaterPostOnly = url.pathname === "/api/water"
+                || url.pathname === "/api/water/emergency-stop"
+                || url.pathname === "/api/light"
+                || url.pathname === "/api/feeding"
+                || url.pathname === "/api/photo/retake"
+                || isMaintFirmware
+                || isPlugPost;
+            const isWaterGetOnly = MAINT_GET_RE.test(url.pathname) || PLUG_GET_RE.test(url.pathname);
+            const isWaterGetOrPost = url.pathname === "/api/config";
+
+            // 鉴权必须排在任何配置检查与方法检查之前。反过来的话，未授权的人能靠
+            // 500/405 与 404 的差别推断出端点存在或配置状态，违背只读端点一律回 404 的原则。
             //
             // Authorization
             // 所有只读端点一律要求 X-Viewer-Key。不要给它加"标识头即凭证"式的
             // 旁路（如 X-Requested-By 之类固定字符串）——写死在前端的非机密值
             // 等同于无鉴权。
-            if (url.pathname === "/api/monitor" || url.pathname === "/api/history" || url.pathname === "/api/nodes"
-                || url.pathname === "/api/metrics"
-                || url.pathname === "/api/image" || url.pathname === "/api/photos" || url.pathname.startsWith("/api/photos/")) {
-                if (!secureEqual(clientKey, VIEWER_MAGIC_KEY)) return new Response("not found", { status: 404, headers: BASE_SECURITY_HEADERS });
-            } else if (url.pathname === "/api/water" || url.pathname === "/api/water/emergency-stop"
-                || url.pathname === "/api/light" || url.pathname === "/api/feeding" || url.pathname === "/api/config"
-                || url.pathname === "/api/photo/retake" || url.pathname.startsWith("/api/maintenance/")
-                || url.pathname.startsWith("/api/light-plug/")) {
+            if (isViewerGet || isExportStart) {
+                if (!secureEqual(clientKey, VIEWER_MAGIC_KEY)) {
+                    return new Response("not found", { status: 404, headers: BASE_SECURITY_HEADERS });
+                }
+                const expectedMethod = isExportStart ? "POST" : "GET";
+                if (request.method !== expectedMethod) {
+                    return new Response("method not allowed", { status: 405, headers: { ...BASE_SECURITY_HEADERS, "Allow": expectedMethod } });
+                }
+            } else if (isWaterPostOnly || isWaterGetOnly || isWaterGetOrPost) {
                 // 重拍走 water key：它会驱动相机与补光灯，属于写操作。
                 // 注意路径不在 /api/photos/ 前缀下，否则会先被上面那条 viewer key
                 // 分支接走，变成只读鉴权。
-                // 鉴权必须在方法检查之前：避免未授权客户端靠 405 vs 404 探测写端点。
                 const clientWaterKey = request.headers.get("x-water-key");
                 if (!secureEqual(clientWaterKey, WATER_MAGIC_KEY)) {
                     return new Response(JSON.stringify({ error: "invalid key" }), { status: 403, headers: { ...BASE_SECURITY_HEADERS, "Content-Type": "application/json", "Cache-Control": "no-store" } });
                 }
-                if (url.pathname !== "/api/config" && !url.pathname.startsWith("/api/maintenance/") && !url.pathname.startsWith("/api/light-plug/") && request.method !== "POST") {
+                if (isWaterPostOnly && request.method !== "POST") {
                     return new Response("method not allowed", { status: 405, headers: { ...BASE_SECURITY_HEADERS, "Allow": "POST" } });
+                }
+                if (isWaterGetOnly && request.method !== "GET") {
+                    return new Response("method not allowed", { status: 405, headers: { ...BASE_SECURITY_HEADERS, "Allow": "GET" } });
+                }
+                if (isWaterGetOrPost && request.method !== "GET" && request.method !== "POST") {
+                    return new Response("method not allowed", { status: 405, headers: { ...BASE_SECURITY_HEADERS, "Allow": "GET, POST" } });
                 }
             } else {
                 return new Response("not found", { status: 404, headers: BASE_SECURITY_HEADERS });
@@ -225,8 +268,9 @@ export default {
             }
 
             const isSlowEndpoint = url.pathname === "/api/photo/retake"
-                || url.pathname.endsWith("/firmware")
-                || url.pathname.startsWith("/api/photos/export")
+                || isMaintFirmware
+                || (isPlugPost && url.pathname.endsWith("/firmware"))
+                || isExportStart || isExportStatus || isExportDownload
                 || (url.pathname === "/api/image" && url.searchParams.get("live") === "true");
             const fetchInit = {
                 method: request.method,
@@ -241,8 +285,6 @@ export default {
                 const piResponse = await fetch(targetURL, fetchInit);
 
                 const isImageEndpoint = url.pathname === "/api/image";
-                const isExportDownload = url.pathname === "/api/photos/export/download";
-                const isPhotoFile = url.pathname.startsWith("/api/photos/") && url.pathname !== "/api/photos/export" && url.pathname !== "/api/photos/export/status" && !isExportDownload;
 
                 // 304 必须先于 !ok 判断：Response.ok 只认 2xx，落到下面就会被
                 // 当成故障、回一个带 "offline" body 的 304——而 304 本就不允许

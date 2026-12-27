@@ -299,10 +299,14 @@ export async function uploadPlugFirmware() {
     const gen = generation;
     uploadNode = node;
     busy = true;
+    let accepted = false;
     localError = '';
     setFeedback('');
     const btn = document.getElementById('plug-firmware-upload');
     if (btn) btn.disabled = true;
+    document.querySelectorAll('#cfg-plug-debug-card [data-plug-online-only]').forEach(el => {
+        el.disabled = true;
+    });
 
     try {
         const res = await apiWater(`/api/light-plug/${encodeURIComponent(node)}/firmware`, {
@@ -313,6 +317,7 @@ export async function uploadPlugFirmware() {
         const data = await res.json().catch(() => ({}));
         if (gen !== generation) return;
         if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+        accepted = true;
         showToast(t('plug_ota_started'), 'success');
     } catch (err) {
         if (gen !== generation) return;
@@ -321,6 +326,8 @@ export async function uploadPlugFirmware() {
         showToast(t('plug_action_fail'), 'error');
     } finally {
         if (uploadNode === node) uploadNode = null;
-        if (gen === generation) busy = (uploadNode === state.currentDevice);
+        // HTTP 202 已被后端接收并启动异步刷写线程时，交由下一次 poll() 决定 busy 状态，
+        // 避免在 2s 轮询间隙把 busy 过早清零导致在线按钮重新触发 409 冲突。
+        if (!accepted && gen === generation) busy = (uploadNode === state.currentDevice);
     }
 }

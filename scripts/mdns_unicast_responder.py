@@ -135,22 +135,23 @@ def _match_mdns_a_query(data: bytes, target_host: str) -> tuple[bool, int]:
     return False, 0
 
 
-def _join_multicast(sock: socket.socket, ip: str | None) -> str | None:
+def _join_multicast(sock: socket.socket, ip: str | None, quiet: bool = False) -> str | None:
     """Join 224.0.0.251 using 8-byte ip_mreq (4s4s) safely on both 32-bit and 64-bit platforms."""
     iface_ip = ip or "0.0.0.0"
     mreq = struct.pack("4s4s", socket.inet_aton(MDNS_GROUP), socket.inet_aton(iface_ip))
+    log = logger.debug if quiet else logger.warning
     try:
         sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
         return iface_ip
     except OSError as e:
-        logger.warning("Could not add multicast membership for %s: %s", iface_ip, e)
+        log("Could not add multicast membership for %s: %s", iface_ip, e)
         if iface_ip != "0.0.0.0":
             try:
                 fallback = struct.pack("4s4s", socket.inet_aton(MDNS_GROUP), socket.inet_aton("0.0.0.0"))
                 sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, fallback)
                 return "0.0.0.0"
             except OSError as e2:
-                logger.warning("Fallback INADDR_ANY multicast join also failed: %s", e2)
+                log("Fallback INADDR_ANY multicast join also failed: %s", e2)
     return None
 
 
@@ -176,7 +177,7 @@ def main():
     sock.bind(("", MDNS_PORT))
     sock.settimeout(15.0)
     joined_ip = _join_multicast(sock, pi_ip) if pi_ip else None
-    join_failed_logged = False
+    join_failed_logged = (pi_ip is not None and joined_ip is None)
 
     logger.info(
         "Dewy mDNS Unicast Helper started on %s:%d for %s.local -> %s",
@@ -197,7 +198,7 @@ def main():
                 if new_ip != pi_ip or (new_ip is not None and joined_ip is None):
                     _drop_multicast(sock, joined_ip)
                     if new_ip is not None:
-                        joined_ip = _join_multicast(sock, new_ip)
+                        joined_ip = _join_multicast(sock, new_ip, quiet=join_failed_logged)
                         if joined_ip is None:
                             if not join_failed_logged:
                                 logger.warning("mDNS multicast join unavailable for %s; will retry silently", new_ip)

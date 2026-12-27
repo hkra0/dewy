@@ -293,8 +293,12 @@ def _transfer(node, image, device, job, size=None, md5_hex=None):
         with _condition:
             job["status"] = "rebooting"
         end_cmd = {**common, "op": "end", "build": job["build"]}
-        _send(node, end_cmd)
-        last_end_sent = time.monotonic()
+        last_end_sent = float("-inf")
+        try:
+            _send(node, end_cmd)
+            last_end_sent = time.monotonic()
+        except RuntimeError as exc:
+            logger.warning("OTA end 首次发送失败（节点 %s，将在验证期内重试）: %s", node, exc)
         deadline = time.monotonic() + BOOT_CONFIRM_TIMEOUT
         while time.monotonic() < deadline:
             cmd_to_send = None

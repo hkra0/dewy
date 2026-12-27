@@ -187,7 +187,11 @@ export function switchDevice(dev, pushState = false, skipFetch = false) {
     // 同设备重算能力（如 saveConfigAndRefresh）不得中断刚排队的配置回报轮询。
     clearHistoryCache();
     stopTimelinePlay();
-    if (dev !== prevDev) _settingsMod?.stopConfigPolling?.();
+    if (dev !== prevDev) {
+        _settingsMod?.stopConfigPolling?.();
+        const cards = document.getElementById('dynamic-cards');
+        if (cards) cards.innerHTML = '';
+    }
 
     const caps = nodeCaps(dev);
     const hasSystem = hasSystemTab(dev);

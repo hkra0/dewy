@@ -111,6 +111,34 @@ import vm from 'node:vm';
     const exportDlRes = await worker.fetch(new Request('https://w.test/api/photos/export/download', { headers: { 'X-Viewer-Key': 'viewer-secret' } }), env, {});
     assert.equal(exportDlRes.status, 200);
     assert.equal(exportDlRes.headers.get('Cache-Control'), 'no-store');
+
+    // Cycle 4 Worker hardening: exact /api/photos/* allowlist, encoded traversal rejection, viewer method enforcement
+    for (const badPath of [
+        '/api/photos/..%2fconfig',
+        '/api/photos/%2e%2e%2fwater',
+        '/api/photos/x/firmware',
+        '/api/maintenance/..%2fconfig',
+        '/api/light-plug/main%2f..%2fconfig',
+    ]) {
+        const res = await worker.fetch(new Request('https://w.test' + badPath, {
+            method: 'POST',
+            headers: { 'X-Viewer-Key': 'viewer-secret', 'x-water-key': 'water-secret' },
+        }), env, {});
+        assert.equal(res.status, 404, `traversal/unknown path ${badPath} must return 404`);
+    }
+    const viewerPostMonitor = await worker.fetch(new Request('https://w.test/api/monitor', {
+        method: 'POST',
+        headers: { 'X-Viewer-Key': 'viewer-secret' },
+    }), env, {});
+    assert.equal(viewerPostMonitor.status, 405);
+    assert.equal(viewerPostMonitor.headers.get('Allow'), 'GET');
+
+    const viewerGetExportStart = await worker.fetch(new Request('https://w.test/api/photos/export', {
+        method: 'GET',
+        headers: { 'X-Viewer-Key': 'viewer-secret' },
+    }), env, {});
+    assert.equal(viewerGetExportStart.status, 405);
+    assert.equal(viewerGetExportStart.headers.get('Allow'), 'POST');
 }
 
 // 2. Frontend XSS escaping, read-only light card, silent guest history, settings start_hour=0 & load-failure guard, parseURL generalization
@@ -292,6 +320,13 @@ import vm from 'node:vm';
     resolveStop({ ok: true, json: async () => ({ watering_safety: { manual_stop: true } }) });
     await stopPromise;
     assert.equal(vm.runInContext('wateringSafety.manual_stop', ctx), false, 'stale emergency-stop response from plant_a must not flip plant_b safety state');
+
+    // 2k. Cycle 4: failed fetchConfig on new device resets stale wateringSafety so emergency stop fails safe (active: true)
+    vm.runInContext('wateringSafety = { manual_stop: true };', ctx);
+    ctx.apiWater = async () => ({ ok: false, status: 502, json: async () => ({}) });
+    await vm.runInContext('fetchConfig()', ctx);
+    assert.equal(vm.runInContext('wateringSafety.manual_stop', ctx), undefined, 'fetchConfig must reset previous node wateringSafety before awaiting');
+    assert.equal(makeEl('pump-emergency-btn').disabled, false, 'pump emergency button must remain enabled/fail-safe');
 }
 
 // 3. Cycle 2 + Cycle 3: timeline fetchThumb dedup & openExportModal stale-failed toast suppression

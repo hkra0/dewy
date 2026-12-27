@@ -142,6 +142,25 @@ function fillSeasonForm(water) {
     updateSeasonPreview();
 }
 
+function resetWateringSafetyUI() {
+    wateringSafety = {};
+    const label = document.getElementById('pump-safety-status');
+    const btn = document.getElementById('pump-emergency-btn');
+    const banner = document.getElementById('pump-safety-banner');
+    const bannerAction = document.getElementById('pump-safety-banner-action');
+    if (btn) {
+        btn.classList.remove('is-active');
+        btn.classList.remove('is-sensor-locked');
+        btn.setAttribute('aria-pressed', 'false');
+        btn.setAttribute('aria-label', t('pump_emergency_stop'));
+        btn.title = t('pump_emergency_stop');
+        btn.disabled = false;
+    }
+    if (label) label.innerText = t('pump_safety_loading');
+    if (banner) banner.classList.add('hidden');
+    if (bannerAction) bannerAction.disabled = true;
+}
+
 function renderWateringSafety(status = {}) {
     wateringSafety = status;
     const manual = status.manual_stop === true;
@@ -457,6 +476,8 @@ export async function fetchConfig() {
     configLoadFailed = true;
     const saveBtn = document.getElementById('save-cfg-btn');
     if (saveBtn) saveBtn.disabled = true;
+    // 切换设备时立即清空上一设备的安全联锁态，防止配置加载失败时把旧节点急停态串到新节点并反转开关方向
+    resetWateringSafetyUI();
     showSettingsLoading(true);
     try {
         const res = await apiWater('/api/config');

@@ -162,6 +162,7 @@ def light_state(node_id):
         "_feedback_seq": 0,
         "lwt_online": None,
         "lwt_offline_since": None,
+        "_lwt_offline_since_mono": None,
         "plug_meta": {},
     })
 
@@ -180,12 +181,13 @@ def _emit_debounced_lwt_offline(node_id, gen):
         log_failure(logger, f"light:offline:{node_id}", "⚠️ 节点 %s 补光灯插座已离线 (LWT)", node_id)
 
 
-def _schedule_lwt_offline_log(node_id, now_ts):
+def _schedule_lwt_offline_log(node_id, now_ts, mono=None):
     emit_now = False
     with _lwt_log_lock:
         ls = light_state(node_id)
         if ls.get("lwt_offline_since") is None:
             ls["lwt_offline_since"] = now_ts
+            ls["_lwt_offline_since_mono"] = mono
         if node_id in _lwt_timers:
             return
         gen = _lwt_gens.get(node_id, 0) + 1
@@ -211,6 +213,7 @@ def _cancel_lwt_offline_log(node_id):
         ls = state.lights.get(node_id)
         if ls is not None:
             ls["lwt_offline_since"] = None
+            ls["_lwt_offline_since_mono"] = None
 
 
 def cancel_lwt_log_timers():
@@ -225,11 +228,15 @@ def cancel_lwt_log_timers():
 def _should_log_schedule_offline(node_id, now_ts=None):
     """定时巡检发现离线时，与 LWT 日志防抖保持一致，避免 2-12s 瞬断撞上整分巡检误刷屏。"""
     ls = light_state(node_id)
-    ts = time.time() if now_ts is None else now_ts
-    pending_since = ls.get("pending_since")
-    if pending_since is not None and (ts - pending_since) >= LIGHT_ACK_TIMEOUT_SEC:
+    use_mono = now_ts is None
+    ts = time.time() if use_mono else now_ts
+    mono = time.monotonic() if use_mono else None
+    if _is_pending_expired(ls, ts, use_mono, mono):
         return True
     if ls.get("lwt_online") is False:
+        since_mono = ls.get("_lwt_offline_since_mono")
+        if use_mono and since_mono is not None:
+            return (mono - since_mono) >= LIGHT_LWT_LOG_DEBOUNCE_SEC
         since = ls.get("lwt_offline_since")
         return since is None or (ts - since) >= LIGHT_LWT_LOG_DEBOUNCE_SEC
     return False
@@ -254,10 +261,11 @@ def mark_light_command_sent(node_id, now_ts=None):
     只在 pending_since 为空时落时间戳：后续重试探测不能把起点往后推，
     否则持续无响应的插座会被不断续期而永远不触发超时。
     """
-    ls = light_state(node_id)
-    if ls.get("pending_since") is None:
-        ls["pending_since"] = time.time() if now_ts is None else now_ts
-        ls["_pending_since_mono"] = time.monotonic() if now_ts is None else None
+    with _light_lock:
+        ls = light_state(node_id)
+        if ls.get("pending_since") is None:
+            ls["pending_since"] = time.time() if now_ts is None else now_ts
+            ls["_pending_since_mono"] = time.monotonic() if now_ts is None else None
 
 
 def _apply_manual_override(node_id, desired, now=None, origin="手动切灯"):
@@ -405,10 +413,12 @@ def _handle_reported_state(
 
 def _is_pending_expired(ls, ts, use_mono, mono):
     pending_since = ls.get("pending_since")
+    if pending_since is None:
+        return False
     pending_mono = ls.get("_pending_since_mono")
     if use_mono and pending_mono is not None:
         return (mono - pending_mono) >= LIGHT_ACK_TIMEOUT_SEC
-    return pending_since is not None and (ts - pending_since) >= LIGHT_ACK_TIMEOUT_SEC
+    return (ts - pending_since) >= LIGHT_ACK_TIMEOUT_SEC
 
 
 def record_light_feedback(node_id, status, now_ts=None, source=None, retained=False, now=None):
@@ -464,7 +474,7 @@ def record_light_status(node_id, data, now_ts=None, retained=False, now=None):
         with _light_lock:
             ls = light_state(node_id)
             ls["lwt_online"] = False
-        _schedule_lwt_offline_log(node_id, ts)
+        _schedule_lwt_offline_log(node_id, ts, mono=mono)
         return
     if online is True:
         with _light_lock:
@@ -606,9 +616,15 @@ def query_light(node_id):
     actuator = state.hardware_manager.actuators.get(node_id, {}).get(cfg.get("actuator_id", "light"))
     if actuator is None or not hasattr(actuator, "query"):
         return False
+    with _light_lock:
+        prev_seq = light_state(node_id).get("_feedback_seq", 0)
     ok = bool(actuator.query(state.global_mqtt_client))
     if ok:
-        mark_light_command_sent(node_id)
+        with _light_lock:
+            ls = light_state(node_id)
+            if ls.get("_feedback_seq", 0) == prev_seq and ls.get("pending_since") is None:
+                ls["pending_since"] = time.time()
+                ls["_pending_since_mono"] = time.monotonic()
     return ok
 
 
@@ -974,6 +990,7 @@ def _apply_node_schedule(node_id, now, force_republish=True):
                 if ls.get("reported") != expired_desired:
                     ls["command_target"] = expired_desired
                     ls["command_sent_at"] = time.time()
+                    ls["_command_sent_mono"] = time.monotonic()
             elif force_republish:
                 republish_override_on = ls["status"] == "ON"
 
@@ -998,6 +1015,7 @@ def _apply_node_schedule(node_id, now, force_republish=True):
                 if ls.get("reported") != desired:
                     ls["command_target"] = desired
                     ls["command_sent_at"] = time.time()
+                    ls["_command_sent_mono"] = time.monotonic()
             if changed or force_republish:
                 sched_desired = desired
                 sched_changed = changed

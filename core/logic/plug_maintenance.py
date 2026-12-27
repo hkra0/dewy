@@ -398,9 +398,13 @@ def _transfer(node_id, image, device, job, size=None, md5_hex=None):
         # end 指令会触发插座刷写完 350ms 后重启；弱 Wi-Fi 下 QoS-0 end ACK 容易丢包，
         # 因此允许直接靠新 boot + 目标 build 确认成功，而不是把重启误判为失败。
         end_cmd = {**common, "op": "end", "build": job["build"]}
-        _send(node_id, end_cmd)
         end_acked = False
-        last_end_sent = time.monotonic()
+        last_end_sent = float("-inf")
+        try:
+            _send(node_id, end_cmd)
+            last_end_sent = time.monotonic()
+        except RuntimeError as exc:
+            logger.warning("插座 OTA end 首次发送失败（节点 %s，将在验证期内重试）: %s", node_id, exc)
 
         confirm_timeout = 120 if weak_link else BOOT_CONFIRM_TIMEOUT
         deadline = time.monotonic() + confirm_timeout

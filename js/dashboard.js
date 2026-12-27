@@ -436,7 +436,8 @@ export async function triggerWatering() {
 }
 
 export async function toggleLight() {
-    if (state.isCameraSyncing || state.isHDSyncing) return;
+    // 仅相机所在节点在拍摄期间屏蔽手动切灯，不影响其它节点（如独立鱼缸灯）的开关
+    if ((state.isCameraSyncing || state.isHDSyncing) && nodeCaps().camera) return;
     if (lightToggleInProgress) return;
     if (!getWaterKey()) return;
     const statusEl = document.getElementById('light-status');

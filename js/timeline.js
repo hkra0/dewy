@@ -187,6 +187,8 @@ export async function renderTimelineFrame(idx) {
         }
     }
 
+    if (tlCurrentIdx !== idx || tlPhotos.length === 0) return;
+
     // Preload 3 frames ahead and 3 frames behind
     for (let step = 1; step <= 3; step++) {
         const fwdIdx = (idx + step) % tlPhotos.length;
