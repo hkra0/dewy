@@ -187,14 +187,16 @@ export async function renderTimelineFrame(idx) {
         }
     }
 
-    if (tlCurrentIdx !== idx || tlPhotos.length === 0) return;
+    const n = tlPhotos.length;
+    if (tlCurrentIdx !== idx || n <= 1) return;
 
-    // Preload 3 frames ahead and 3 frames behind
-    for (let step = 1; step <= 3; step++) {
-        const fwdIdx = (idx + step) % tlPhotos.length;
+    // Preload up to 3 frames ahead and 3 frames behind (non-negative modulo avoids tlPhotos[-1] crash when n === 2)
+    const maxStep = Math.min(3, n - 1);
+    for (let step = 1; step <= maxStep; step++) {
+        const fwdIdx = (idx + step) % n;
         if (!tlThumbCache.has(tlPhotos[fwdIdx].date)) fetchThumb(tlPhotos[fwdIdx].date);
 
-        const bwdIdx = (idx - step + tlPhotos.length) % tlPhotos.length;
+        const bwdIdx = ((idx - step) % n + n) % n;
         if (!tlThumbCache.has(tlPhotos[bwdIdx].date)) fetchThumb(tlPhotos[bwdIdx].date);
     }
 }

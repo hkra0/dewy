@@ -11,6 +11,14 @@ let configLoadFailed = false;
 
 let configPollGeneration = 0;
 let configFetchGen = 0;
+let saveBtnResetTimer = null;
+
+function clearSaveBtnResetTimer() {
+    if (saveBtnResetTimer !== null) {
+        clearTimeout(saveBtnResetTimer);
+        saveBtnResetTimer = null;
+    }
+}
 
 /** 离开设置页或切换设备时取消尚未触发的远端配置回报轮询。 */
 export function stopConfigPolling() {
@@ -474,8 +482,12 @@ export async function fetchConfig() {
     const gen = ++configFetchGen;
     const reqDev = state.currentDevice;
     configLoadFailed = true;
+    clearSaveBtnResetTimer();
     const saveBtn = document.getElementById('save-cfg-btn');
-    if (saveBtn) saveBtn.disabled = true;
+    if (saveBtn) {
+        saveBtn.innerText = t('save_cfg');
+        saveBtn.disabled = true;
+    }
     // 切换设备时立即清空上一设备的安全联锁态，防止配置加载失败时把旧节点急停态串到新节点并反转开关方向
     resetWateringSafetyUI();
     showSettingsLoading(true);
@@ -792,8 +804,8 @@ export async function saveConfig() {
         return false;
     }
 
+    clearSaveBtnResetTimer();
     const btn = document.getElementById('save-cfg-btn');
-    const originalText = btn.innerText;
     btn.disabled = true;
     btn.innerText = t('saving');
 
@@ -905,10 +917,10 @@ export async function saveConfig() {
             setTimeout(() => pollNodeConfigStatus(pollGen), 1500);
             showToast(t('cfg_saved'), 'success');
 
-            setTimeout(() => {
-                btn.innerText = originalText;
-
-                btn.disabled = false;
+            saveBtnResetTimer = setTimeout(() => {
+                saveBtnResetTimer = null;
+                btn.innerText = t('save_cfg');
+                btn.disabled = configLoadFailed;
             }, 2000);
             return true;
         } else {
@@ -917,10 +929,10 @@ export async function saveConfig() {
     } catch (e) {
         showToast(t('fail_save'), 'error');
 
-        setTimeout(() => {
-            btn.innerText = originalText;
-
-            btn.disabled = false;
+        saveBtnResetTimer = setTimeout(() => {
+            saveBtnResetTimer = null;
+            btn.innerText = t('save_cfg');
+            btn.disabled = configLoadFailed;
         }, 2000);
         return false;
     }

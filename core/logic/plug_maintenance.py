@@ -96,15 +96,24 @@ def receive(topic, envelope):
     with _condition:
         entry = _nodes.setdefault(node_id, {"logs": deque(maxlen=300), "seq": 0})
         prev = entry.get("report", {})
-        # 同一次启动周期内的精简心跳 / OTA ACK 只带增量字段，保留完整快照（固件版本、引脚、日程、GPIO 等）
+        # 同一次启动周期内的精简心跳 / OTA ACK 只带增量字段，保留完整快照（固件版本、引脚、日程、GPIO 等）；
+        # 纯日志/心跳包不含 ack/session/error，不得抹掉刚刚到达的命令/OTA 应答，防止紧随其后的 log 包擦除 ACK。
         if prev.get("boot") == report.get("boot"):
-            transient = ("ack", "session", "offset", "error", "log")
+            has_cmd_reply = any(k in report for k in ("ack", "session", "error"))
+            transient = ("ack", "session", "offset", "error", "log") if has_cmd_reply else ("log",)
             merged = {k: v for k, v in prev.items() if k not in transient}
             merged.update(report)
         else:
             merged = report
+            entry.pop("end_acked_session", None)
         entry["report"] = merged
         entry["seen"] = time.monotonic()
+        job = _jobs.get(node_id)
+        if (job and job.get("status") == "rebooting"
+                and report.get("session") == job["id"]
+                and report.get("ack") == "end"
+                and report.get("offset") == job["size"]):
+            entry["end_acked_session"] = job["id"]
         if isinstance(report.get("log"), str):
             entry["seq"] += 1
             entry["logs"].append({
@@ -411,20 +420,33 @@ def _transfer(node_id, image, device, job, size=None, md5_hex=None):
         while time.monotonic() < deadline:
             resend_end = False
             with _condition:
-                report = _nodes.get(node_id, {}).get("report", {})
+                entry = _nodes.get(node_id, {})
+                report = entry.get("report", {})
                 if report.get("boot") != device["boot"] and report.get("build") == job["build"]:
                     job.update(status="succeeded", error=None, finished_at=time.time())
                     return
-                if report.get("session") == job["id"]:
-                    if report.get("ack") == "end" and report.get("offset") == size:
-                        end_acked = True
-                    elif report.get("error") and not (end_acked and report.get("error") == "no_active_session"):
-                        raise RuntimeError(report["error"])
+                if entry.get("end_acked_session") == job["id"] or (
+                    report.get("session") == job["id"]
+                    and report.get("ack") == "end"
+                    and report.get("offset") == size
+                ):
+                    end_acked = True
+                elif report.get("session") == job["id"] and report.get("error") and not (
+                    end_acked and report.get("error") == "no_active_session"
+                ):
+                    raise RuntimeError(report["error"])
                 _condition.wait(2.0)
-                report = _nodes.get(node_id, {}).get("report", {})
+                entry = _nodes.get(node_id, {})
+                report = entry.get("report", {})
                 if report.get("boot") != device["boot"] and report.get("build") == job["build"]:
                     job.update(status="succeeded", error=None, finished_at=time.time())
                     return
+                if entry.get("end_acked_session") == job["id"] or (
+                    report.get("session") == job["id"]
+                    and report.get("ack") == "end"
+                    and report.get("offset") == size
+                ):
+                    end_acked = True
                 if (not end_acked
                         and report.get("boot") == device["boot"]
                         and (time.monotonic() - last_end_sent) >= 4.0):

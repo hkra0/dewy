@@ -396,6 +396,11 @@ import vm from 'node:vm';
     toastCount = 0;
     await vm.runInContext('openExportModal()', tlCtx);
     assert.equal(toastCount, 0, 'openExportModal must not toast stale historical failed export');
+
+    // Cycle 5: renderTimelineFrame(0) with exactly 2 photos must NOT throw TypeError on negative modulo
+    vm.runInContext("tlPhotos = [{ date: '2026-12-26' }, { date: '2026-12-27' }]; tlThumbCache.set('2026-12-26', 'blob:1'); tlThumbCache.set('2026-12-27', 'blob:2');", tlCtx);
+    await vm.runInContext('renderTimelineFrame(0)', tlCtx);
+    assert.equal(getTlEl('timeline-date').innerText, '2026-12-26');
 }
 
 // 4. Cycle 3: plug_debug refreshPlugDebug disables buttons, clears GPIO grid, and blocks offline pin writes

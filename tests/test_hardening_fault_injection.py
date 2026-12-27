@@ -920,6 +920,52 @@ class Cycle3RegressionFaultTest(unittest.TestCase):
             maintenance._nodes.clear()
             maintenance._jobs.clear()
 
+    def test_plug_maintenance_log_packet_does_not_erase_ack(self):
+        plug_maintenance._nodes.clear()
+        plug_maintenance._jobs.clear()
+        key = "p" * 64
+        hm = MagicMock()
+        hm.actuators = {"main": {"light": MQTT_Relay(topic="main_light")}}
+        hm.nodes = {
+            "main": {
+                "actuators": {
+                    "light": {"driver": "MQTT_Relay", "topic": "main_light", "maintenance_key": key}
+                }
+            }
+        }
+        state_stub.hardware_manager = hm
+        config_stub.global_config = {"auto_light": {"main": {"actuator_id": "light"}}}
+
+        def _signed(body_dict):
+            body = json.dumps(body_dict, separators=(",", ":"), ensure_ascii=True)
+            mac = hmac.new(key.encode(), body.encode(), hashlib.sha256).hexdigest()
+            return {"body": body, "mac": mac}
+
+        try:
+            # 1) 命令 ACK 到达后，紧接着同 boot 精简 log 包到达：不得擦除 ack/session
+            plug_maintenance.receive("main_light/plug/state", _signed({
+                "boot": "b1", "session": "s1", "ack": "reboot", "offset": 0,
+            }))
+            plug_maintenance.receive("main_light/plug/state", _signed({
+                "boot": "b1", "log": "Rebooting (remote)",
+            }))
+            rep = plug_maintenance._nodes["main"]["report"]
+            self.assertEqual(rep.get("ack"), "reboot")
+            self.assertEqual(rep.get("session"), "s1")
+
+            # 2) end ACK 到达后若被后续 no_active_session 覆盖，end_acked_session 仍锁存
+            plug_maintenance._jobs["main"] = {"id": "sess-ota", "status": "rebooting", "size": 512}
+            plug_maintenance.receive("main_light/plug/state", _signed({
+                "boot": "b1", "session": "sess-ota", "ack": "end", "offset": 512,
+            }))
+            plug_maintenance.receive("main_light/plug/state", _signed({
+                "boot": "b1", "session": "sess-ota", "ack": "end", "offset": -1, "error": "no_active_session",
+            }))
+            self.assertEqual(plug_maintenance._nodes["main"].get("end_acked_session"), "sess-ota")
+        finally:
+            plug_maintenance._nodes.clear()
+            plug_maintenance._jobs.clear()
+
 
 if __name__ == "__main__":
     unittest.main()
