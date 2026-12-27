@@ -27,15 +27,29 @@ MemAvailable:     250 kB
 class CarrierTest(unittest.TestCase):
 
     def test_any_connected_interface_counts(self):
-        # 有线接入的机器上没有 wlan0，但 eth0 的 carrier 是 1
+        # 有线接入的机器上没有 wlan0，但 eth0（有物理 device 链接）的 carrier 是 1
         with patch.object(system, "NET_INTERFACE", ""), \
              patch("glob.glob", return_value=["/sys/class/net/eth0/carrier"]), \
+             patch("os.path.exists", side_effect=lambda p: p == "/sys/class/net/eth0/device"), \
              patch("builtins.open", mock_open(read_data="1\n")):
             self.assertTrue(system._carrier_is_up())
+
+    def test_loopback_and_virtual_interfaces_are_ignored(self):
+        # Linux 上 lo 与 docker0 等虚接口 carrier 恒为 1，但无物理 device 链接，绝不能阻止进入省电模式
+        with patch.object(system, "NET_INTERFACE", ""), \
+             patch("glob.glob", return_value=[
+                 "/sys/class/net/lo/carrier",
+                 "/sys/class/net/docker0/carrier",
+                 "/sys/class/net/wlan0/carrier",
+             ]), \
+             patch("os.path.exists", side_effect=lambda p: p == "/sys/class/net/wlan0/device"), \
+             patch("builtins.open", mock_open(read_data="0\n")):
+            self.assertFalse(system._carrier_is_up())
 
     def test_all_interfaces_down(self):
         with patch.object(system, "NET_INTERFACE", ""), \
              patch("glob.glob", return_value=["/sys/class/net/eth0/carrier"]), \
+             patch("os.path.exists", return_value=True), \
              patch("builtins.open", mock_open(read_data="0\n")):
             self.assertFalse(system._carrier_is_up())
 

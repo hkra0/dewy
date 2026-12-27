@@ -127,152 +127,150 @@ function wateringForecastLine(daysFromNow) {
 
 export function renderDynamicCards(nodeData, globalData) {
     const container = document.getElementById('dynamic-cards');
+    const globals = globalData || {};
 
-    if (!nodeData) {
-        container.innerHTML = `<div class="card full-width">${t('no_data_node')}</div>`;
-        return;
-    }
-
-    _lastNodeData = nodeData;
-    _lastGlobalData = globalData;
+    _lastNodeData = nodeData || null;
+    _lastGlobalData = globals;
 
     const caps = nodeCaps();
     let html = '';
 
-    // 1. 水温
-    if (nodeData.water_temp !== undefined) {
-        // 只有异常（离线、探头故障、报警…）才有副标题，正常时与其它卡片一样只有数值
-        const status = waterStatus(nodeData);
-        const subtitle = status ? `<div class="card-subtitle">${status}</div>` : '';
-        html += `<div class="card"><div class="card-title">${escapeHtml(metricLabel('water_temp'))}</div><div class="card-value" style="color: var(--metric-water-temp);">${formatValHtml(nodeData.water_temp, '℃')}</div>${subtitle}</div>`;
-    }
+    if (nodeData) {
+        // 1. 水温
+        if (nodeData.water_temp !== undefined) {
+            // 只有异常（离线、探头故障、报警…）才有副标题，正常时与其它卡片一样只有数值
+            const status = waterStatus(nodeData);
+            const subtitle = status ? `<div class="card-subtitle">${status}</div>` : '';
+            html += `<div class="card"><div class="card-title">${escapeHtml(metricLabel('water_temp'))}</div><div class="card-value" style="color: var(--metric-water-temp);">${formatValHtml(nodeData.water_temp, '℃')}</div>${subtitle}</div>`;
+        }
 
-    // 2. 气温
-    if (nodeData.temperature !== undefined) {
-        html += `<div class="card"><div class="card-title">` + escapeHtml(t('temp')) + `</div><div class="card-value" style="color: var(--metric-temp);">${formatValHtml(nodeData.temperature, '℃')}</div></div>`;
-    }
+        // 2. 气温
+        if (nodeData.temperature !== undefined) {
+            html += `<div class="card"><div class="card-title">` + escapeHtml(t('temp')) + `</div><div class="card-value" style="color: var(--metric-temp);">${formatValHtml(nodeData.temperature, '℃')}</div></div>`;
+        }
 
-    // 3. 湿度
-    if (nodeData.humidity !== undefined) {
-        html += `<div class="card"><div class="card-title">` + escapeHtml(t('humidity')) + `</div><div class="card-value" style="color: var(--metric-hum);">${formatValHtml(nodeData.humidity, '%')}</div></div>`;
-    }
+        // 3. 湿度
+        if (nodeData.humidity !== undefined) {
+            html += `<div class="card"><div class="card-title">` + escapeHtml(t('humidity')) + `</div><div class="card-value" style="color: var(--metric-hum);">${formatValHtml(nodeData.humidity, '%')}</div></div>`;
+        }
 
-    // 4. 土壤湿度 (如果节点包含)
-    if (nodeData.soil_moisture !== undefined) {
-        const showRaw = state.soilShowRaw;
-        const flippedClass = showRaw ? ' flipped' : '';
-        const moistureLabel = escapeHtml(t('soil_moisture'));
-        const moistureValue = formatValHtml(nodeData.soil_moisture, '%');
-        const rawLabel = escapeHtml(t('soil_adc_raw'));
-        const rawValue = formatValHtml(nodeData.soil_adc_raw, '');
-        // 浇了水湿度却没动：多半是水瓶空了。补水后湿度一上升，服务端会自动撤掉这条
-        const supplyAlert = globalData.watering_alerts?.[state.currentDevice]
-            ? `<div class="card-subtitle" style="color: var(--danger);">${escapeHtml(t('pump_supply_alert'))}</div>`
-            : wateringForecastLine(globalData.watering_forecast?.[state.currentDevice]);
-        html += `<div class="flip-card${flippedClass}" id="soil-card" role="button" tabindex="0" onclick="toggleSoilView()">
-            <div class="flip-card-inner">
-                <div class="flip-card-front card">
-                    <div class="card-title">${moistureLabel}</div>
-                    <div class="card-value" style="color: var(--metric-soil);">${moistureValue}</div>${supplyAlert}
+        // 4. 土壤湿度 (如果节点包含)
+        if (nodeData.soil_moisture !== undefined) {
+            const showRaw = state.soilShowRaw;
+            const flippedClass = showRaw ? ' flipped' : '';
+            const moistureLabel = escapeHtml(t('soil_moisture'));
+            const moistureValue = formatValHtml(nodeData.soil_moisture, '%');
+            const rawLabel = escapeHtml(t('soil_adc_raw'));
+            const rawValue = formatValHtml(nodeData.soil_adc_raw, '');
+            // 浇了水湿度却没动：多半是水瓶空了。补水后湿度一上升，服务端会自动撤掉这条
+            const supplyAlert = globals.watering_alerts?.[state.currentDevice]
+                ? `<div class="card-subtitle" style="color: var(--danger);">${escapeHtml(t('pump_supply_alert'))}</div>`
+                : wateringForecastLine(globals.watering_forecast?.[state.currentDevice]);
+            html += `<div class="flip-card${flippedClass}" id="soil-card" role="button" tabindex="0" onclick="toggleSoilView()">
+                <div class="flip-card-inner">
+                    <div class="flip-card-front card">
+                        <div class="card-title">${moistureLabel}</div>
+                        <div class="card-value" style="color: var(--metric-soil);">${moistureValue}</div>${supplyAlert}
+                    </div>
+                    <div class="flip-card-back card">
+                        <div class="card-title">${rawLabel}</div>
+                        <div class="card-value" style="color: var(--metric-soil);">${rawValue}</div>
+                    </div>
                 </div>
-                <div class="flip-card-back card">
-                    <div class="card-title">${rawLabel}</div>
-                    <div class="card-value" style="color: var(--metric-soil);">${rawValue}</div>
-                </div>
-            </div>
-        </div>`;
-    }
+            </div>`;
+        }
 
-    // 5. 气压
-    if (nodeData.pressure !== undefined) {
-        html += `<div class="card"><div class="card-title">` + escapeHtml(t('pressure')) + `</div><div class="card-value" style="color: var(--metric-pres);">${formatValHtml(nodeData.pressure, 'hPa')}</div></div>`;
-    }
+        // 5. 气压
+        if (nodeData.pressure !== undefined) {
+            html += `<div class="card"><div class="card-title">` + escapeHtml(t('pressure')) + `</div><div class="card-value" style="color: var(--metric-pres);">${formatValHtml(nodeData.pressure, 'hPa')}</div></div>`;
+        }
 
-    // 6. 其它额外指标 (除固定六项与专属卡片之外的量)
-    for (const [key, value] of extraMetricEntries(nodeData)) {
-        const label = escapeHtml(metricLabel(key));
-        const unit = metricUnit(key);
-        html += `<div class="card"><div class="card-title">${label}</div>`
-             + `<div class="card-value" style="color: ${metricColor(key)};">${formatValHtml(value, unit)}</div></div>`;
-    }
+        // 6. 其它额外指标 (除固定六项与专属卡片之外的量)
+        for (const [key, value] of extraMetricEntries(nodeData)) {
+            const label = escapeHtml(metricLabel(key));
+            const unit = metricUnit(key);
+            html += `<div class="card"><div class="card-title">${label}</div>`
+                 + `<div class="card-value" style="color: ${metricColor(key)};">${formatValHtml(value, unit)}</div></div>`;
+        }
 
-    // 7. 喂食状态
-    // 卡片保持极简：主值回答"现在要不要喂"，副行只留最关键的一个短值（不带"进度/上次/预计"
-    // 等赘词），积温/多日间隔进度通过卡片贴底 3px 原生 <progress> 条静默呈现。
-    if (nodeData.feeding_state) {
-        const status = nodeData.stale ? 'stale' : nodeData.feeding_state;
-        const parts = [];
-        const mealsTarget = nodeData.meals_target > 1 ? nodeData.meals_target : 1;
-        const mealsFed = nodeData.meals_fed || 0;
-        const mealsDone = mealsFed + (nodeData.meals_skipped || 0);
-        if (mealsTarget > 1) {
-            if (status === 'due') {
-                parts.push(`${Math.min(mealsTarget, mealsDone + 1)}/${mealsTarget}`);
-            } else if (status === 'waiting') {
-                if (mealsDone > 0) parts.push(`${mealsFed}/${mealsTarget}`);
-                if (nodeData.next_meal_time) parts.push(nodeData.next_meal_time);
-            } else if (status === 'fed') {
-                parts.push(`${mealsFed}/${mealsTarget}`);
+        // 7. 喂食状态
+        // 卡片保持极简：主值回答"现在要不要喂"，副行只留最关键的一个短值（不带"进度/上次/预计"
+        // 等赘词），积温/多日间隔进度通过卡片贴底 3px 原生 <progress> 条静默呈现。
+        if (nodeData.feeding_state) {
+            const status = nodeData.stale ? 'stale' : nodeData.feeding_state;
+            const parts = [];
+            const mealsTarget = nodeData.meals_target > 1 ? nodeData.meals_target : 1;
+            const mealsFed = nodeData.meals_fed || 0;
+            const mealsDone = mealsFed + (nodeData.meals_skipped || 0);
+            if (mealsTarget > 1) {
+                if (status === 'due') {
+                    parts.push(`${Math.min(mealsTarget, mealsDone + 1)}/${mealsTarget}`);
+                } else if (status === 'waiting') {
+                    if (mealsDone > 0) parts.push(`${mealsFed}/${mealsTarget}`);
+                    if (nodeData.next_meal_time) parts.push(nodeData.next_meal_time);
+                } else if (status === 'fed') {
+                    parts.push(`${mealsFed}/${mealsTarget}`);
+                    if (nodeData.fed_time) parts.push(fedWhen(nodeData.fed_time));
+                } else if (status === 'skipped') {
+                    parts.push(`${mealsFed}/${mealsTarget}`);
+                }
+            } else if (status === 'fed' || status === 'due') {
                 if (nodeData.fed_time) parts.push(fedWhen(nodeData.fed_time));
-            } else if (status === 'skipped') {
-                parts.push(`${mealsFed}/${mealsTarget}`);
+            } else if (status === 'waiting' || status === 'skipped') {
+                const nextText = formatNext(nodeData.feeding_next);
+                if (nextText) parts.push(nextText);
             }
-        } else if (status === 'fed' || status === 'due') {
-            if (nodeData.fed_time) parts.push(fedWhen(nodeData.fed_time));
-        } else if (status === 'waiting' || status === 'skipped') {
-            const nextText = formatNext(nodeData.feeding_next);
-            if (nextText) parts.push(nextText);
-        }
 
-        let progress = null;
-        if (mealsTarget <= 1 && status !== 'fed' && status !== 'stale') {
-            if (Number.isFinite(nodeData.feeding_progress)) {
-                progress = Math.max(0, Math.min(100, Math.round(nodeData.feeding_progress)));
-            } else if (nodeData.feeding_mode !== 'daily' && Number.isFinite(nodeData.feeding_score)) {
-                const threshold = nodeData.feeding_threshold > 0 ? nodeData.feeding_threshold : 100;
-                progress = Math.max(0, Math.min(100, Math.round(nodeData.feeding_score / threshold * 100)));
+            let progress = null;
+            if (mealsTarget <= 1 && status !== 'fed' && status !== 'stale') {
+                if (Number.isFinite(nodeData.feeding_progress)) {
+                    progress = Math.max(0, Math.min(100, Math.round(nodeData.feeding_progress)));
+                } else if (nodeData.feeding_mode !== 'daily' && Number.isFinite(nodeData.feeding_score)) {
+                    const threshold = nodeData.feeding_threshold > 0 ? nodeData.feeding_threshold : 100;
+                    progress = Math.max(0, Math.min(100, Math.round(nodeData.feeding_score / threshold * 100)));
+                }
             }
-        }
-        const progressClass = status === 'due'
-            ? 'feeding-progress feeding-progress--due'
-            : (status === 'waiting' ? 'feeding-progress' : 'feeding-progress feeding-progress--muted');
-        const progressBar = progress !== null
-            ? `<progress class="${progressClass}" value="${progress}" max="100" aria-label="${escapeHtml(t('feeding_progress', { pct: progress }))}"></progress>`
-            : '';
+            const progressClass = status === 'due'
+                ? 'feeding-progress feeding-progress--due'
+                : (status === 'waiting' ? 'feeding-progress' : 'feeding-progress feeding-progress--muted');
+            const progressBar = progress !== null
+                ? `<progress class="${progressClass}" value="${progress}" max="100" aria-label="${escapeHtml(t('feeding_progress', { pct: progress }))}"></progress>`
+                : '';
 
-        const color = status === 'fed' ? 'var(--accent)' : (status === 'due' ? 'var(--danger)' : 'var(--text-muted)');
-        const subtitle = parts.length ? `<div class="card-subtitle">${escapeHtml(parts.join(' · '))}</div>` : '';
-        const canControl = !!getWaterKey() && !!caps.feeding;
-        const action = (status === 'due' || status === 'waiting')
-            ? 'feed'
-            : ((status === 'fed' || status === 'skipped') ? 'undo' : null);
-        const canSkip = status === 'due';
-        const interactive = canControl && !!action;
-        const hintKey = canSkip
-            ? 'feeding_tap_or_skip'
-            : (action === 'feed' ? 'feeding_tap_record' : 'feeding_tap_undo');
-        const cardAttrs = interactive
-            ? `class="card card--feeding card-interactive" id="feeding-card" role="button" tabindex="0" title="${escapeHtml(t(hintKey))}" data-feeding-action="${action}" data-feeding-status="${escapeHtml(status)}" data-feeding-can-skip="${canSkip ? '1' : '0'}" onclick="toggleFeeding()"`
-            : `class="card card--feeding"`;
-        html += `<div ${cardAttrs}><div class="card-title">${escapeHtml(metricLabel('fed'))}</div><div class="card-value" style="color: ${color};">${escapeHtml(t('feeding_' + status))}</div>${subtitle}${progressBar}</div>`;
-    } else if (nodeData.fed !== undefined) {
-        const isFed = nodeData.fed >= 1;
-        const isSkipped = nodeData.skipped >= 1;
-        const fedLabel = escapeHtml(metricLabel('fed'));
-        const fedText = isSkipped ? t('fed_skipped') : (isFed ? t('fed_yes') : t('fed_no'));
-        const fedColor = isSkipped ? 'var(--text-muted)' : (isFed ? 'var(--accent)' : 'var(--danger)');
-        const fedTime = ((isFed || isSkipped) && nodeData.fed_time) ? `<span class="card-subtitle" style="font-size: 0.85em; opacity: 0.8; margin-left: 6px;">${escapeHtml(nodeData.fed_time)}</span>` : '';
-        html += `<div class="card"><div class="card-title">${fedLabel}</div>`
-             + `<div class="card-value" style="color: ${fedColor};">${fedText}${fedTime}</div></div>`;
+            const color = status === 'fed' ? 'var(--accent)' : (status === 'due' ? 'var(--danger)' : 'var(--text-muted)');
+            const subtitle = parts.length ? `<div class="card-subtitle">${escapeHtml(parts.join(' · '))}</div>` : '';
+            const canControl = !!getWaterKey() && !!caps.feeding;
+            const action = (status === 'due' || status === 'waiting')
+                ? 'feed'
+                : ((status === 'fed' || status === 'skipped') ? 'undo' : null);
+            const canSkip = status === 'due';
+            const interactive = canControl && !!action;
+            const hintKey = canSkip
+                ? 'feeding_tap_or_skip'
+                : (action === 'feed' ? 'feeding_tap_record' : 'feeding_tap_undo');
+            const cardAttrs = interactive
+                ? `class="card card--feeding card-interactive" id="feeding-card" role="button" tabindex="0" title="${escapeHtml(t(hintKey))}" data-feeding-action="${action}" data-feeding-status="${escapeHtml(status)}" data-feeding-can-skip="${canSkip ? '1' : '0'}" onclick="toggleFeeding()"`
+                : `class="card card--feeding"`;
+            html += `<div ${cardAttrs}><div class="card-title">${escapeHtml(metricLabel('fed'))}</div><div class="card-value" style="color: ${color};">${escapeHtml(t('feeding_' + status))}</div>${subtitle}${progressBar}</div>`;
+        } else if (nodeData.fed !== undefined) {
+            const isFed = nodeData.fed >= 1;
+            const isSkipped = nodeData.skipped >= 1;
+            const fedLabel = escapeHtml(metricLabel('fed'));
+            const fedText = isSkipped ? t('fed_skipped') : (isFed ? t('fed_yes') : t('fed_no'));
+            const fedColor = isSkipped ? 'var(--text-muted)' : (isFed ? 'var(--accent)' : 'var(--danger)');
+            const fedTime = ((isFed || isSkipped) && nodeData.fed_time) ? `<span class="card-subtitle" style="font-size: 0.85em; opacity: 0.8; margin-left: 6px;">${escapeHtml(nodeData.fed_time)}</span>` : '';
+            html += `<div class="card"><div class="card-title">${fedLabel}</div>`
+                 + `<div class="card-value" style="color: ${fedColor};">${fedText}${fedTime}</div></div>`;
+        }
     }
 
     // 补光灯状态。每个节点至多一盏，配置在 auto_light.<node>，
-    // 所以看能力而不是写死 'main'。切灯后的空窗期显示乐观值，
-    // 服务端追上或 TTL 到期后自动交还——见 effectiveLightStatus。
+    // 所以看能力而不是写死 'main'。即使节点暂无传感器遥测（刚启动或无传感器纯灯控节点），
+    // 仍应渲染补光灯卡片并按当前节点能力同步 camera/water 区域显隐。
     if (caps.light) {
-        const serverStatus = globalData.lights?.[state.currentDevice];
+        const serverStatus = globals.lights?.[state.currentDevice];
         const status = effectiveLightStatus(state.currentDevice, serverStatus);
-        const health = globalData.light_health?.[state.currentDevice];
+        const health = globals.light_health?.[state.currentDevice];
         const isOffline = health?.online === false;
         const hasOptimistic = !!optimisticLights[state.currentDevice];
         if (status || isOffline) {
@@ -300,7 +298,7 @@ export function renderDynamicCards(nodeData, globalData) {
         }
     }
 
-    container.innerHTML = html;
+    container.innerHTML = html || `<div class="card full-width">${t('no_data_node')}</div>`;
 
     // Power System Health is rendered in System Tab.
 
@@ -474,9 +472,15 @@ export async function toggleLight() {
         // 注意不要在这里写回 currentStatus 作为新的乐观值：那等于用一个
         // 永不过期的值继续遮蔽服务端，正是本次修复要消除的问题。
         clearOptimisticLight(nodeId);
-        statusEl.dataset.status = prevStatus;
-        statusEl.innerText = prevText;
-        statusEl.style.color = prevColor;
+        // 30 秒轮询可能在请求在途时重绘了 #dynamic-cards，必须回滚当前 DOM 中的活节点
+        if (state.currentDevice === nodeId) {
+            const liveStatusEl = document.getElementById('light-status');
+            if (liveStatusEl) {
+                liveStatusEl.dataset.status = prevStatus;
+                liveStatusEl.innerText = prevText;
+                liveStatusEl.style.color = prevColor;
+            }
+        }
         showToast(e.message === 'camera' ? t('cam_capturing') : t('light_fail'), 'error');
     }
 
@@ -529,8 +533,8 @@ export function initFeedingCardControls() {
             _feedHoldTimer = null;
             if (_feedHoldVisualTimer) { clearTimeout(_feedHoldVisualTimer); _feedHoldVisualTimer = null; }
             if (_feedHoldCard) { _feedHoldCard.classList.remove('is-holding'); _feedHoldCard = null; }
+            // 按住期间一直保持拦截松手后的合成 click；改在 pointerup/pointercancel 再开启短清理定时器
             _feedSuppressClick = true;
-            _feedSuppressTimer = setTimeout(() => { _feedSuppressClick = false; _feedSuppressTimer = null; }, 800);
             if (typeof navigator !== 'undefined' && navigator.vibrate) navigator.vibrate(25);
             toggleFeeding('skip');
         }, FEEDING_LONG_PRESS_MS);
@@ -543,8 +547,15 @@ export function initFeedingCardControls() {
         }
     });
 
-    document.addEventListener('pointerup', cancelFeedHold);
-    document.addEventListener('pointercancel', cancelFeedHold);
+    const endFeedHold = () => {
+        cancelFeedHold();
+        if (_feedSuppressClick) {
+            if (_feedSuppressTimer) clearTimeout(_feedSuppressTimer);
+            _feedSuppressTimer = setTimeout(() => { _feedSuppressClick = false; _feedSuppressTimer = null; }, 400);
+        }
+    };
+    document.addEventListener('pointerup', endFeedHold);
+    document.addEventListener('pointercancel', endFeedHold);
 
     document.addEventListener('contextmenu', (e) => {
         const card = e.target?.closest?.('#feeding-card');

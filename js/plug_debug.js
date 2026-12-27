@@ -48,8 +48,8 @@ function renderGpioGrid(safePins, gpio) {
         return `<div class="plug-gpio-item">` +
             `<span class="plug-gpio-label">GPIO${escapeHtml(pin)} <b>${badge}</b></span>` +
             `<span class="plug-gpio-btns">` +
-            `<button type="button" class="plug-mini-btn" onclick="plugPulseGpio(${pin}, true)" ${online ? '' : 'disabled'}>H 2s</button>` +
-            `<button type="button" class="plug-mini-btn" onclick="plugPulseGpio(${pin}, false)" ${online ? '' : 'disabled'}>L 2s</button>` +
+            `<button type="button" class="plug-mini-btn" data-plug-online-only onclick="plugPulseGpio(${pin}, true)" ${(!online || busy) ? 'disabled' : ''}>H 2s</button>` +
+            `<button type="button" class="plug-mini-btn" data-plug-online-only onclick="plugPulseGpio(${pin}, false)" ${(!online || busy) ? 'disabled' : ''}>L 2s</button>` +
             `</span></div>`;
     }).join('');
 }
@@ -163,6 +163,14 @@ export function refreshPlugDebug() {
     if (statusEl) statusEl.textContent = t('maint_connecting');
     const prog = document.getElementById('plug-debug-progress');
     if (prog) prog.value = 0;
+    // 切换节点或折叠重开时立即禁用在线操作并清空旧 GPIO 面板，防止把上一节点的引脚配置或脉冲误发到新节点
+    const uploadBtn = document.getElementById('plug-firmware-upload');
+    if (uploadBtn) uploadBtn.disabled = true;
+    document.querySelectorAll('#cfg-plug-debug-card [data-plug-online-only]').forEach(btn => {
+        btn.disabled = true;
+    });
+    const grid = document.getElementById('plug-gpio-grid');
+    if (grid) grid.innerHTML = '';
     setFeedback('');
 
     if (visible && card.open) {
@@ -237,18 +245,21 @@ async function postAction(op, params = {}) {
 }
 
 export async function plugReadGpio() {
+    if (!online || busy) return;
     if (await postAction('gpio_read')) {
         showToast(t('plug_gpio_read_ok'), 'success');
     }
 }
 
 export async function plugPulseGpio(pin, high) {
+    if (!online || busy) return;
     if (await postAction('gpio_pulse', { pin, high, ms: 2000 })) {
         showToast(t('plug_gpio_pulsed', { pin, level: high ? 'HIGH' : 'LOW' }), 'info');
     }
 }
 
 export async function plugSavePins() {
+    if (!online || busy) return;
     const params = {
         relay_pin: parseInt(document.getElementById('plug-pin-relay').value, 10),
         relay_active_low: document.getElementById('plug-pin-relay-low').checked,
@@ -266,6 +277,7 @@ export async function plugSavePins() {
 }
 
 export async function plugAction(op) {
+    if (op === 'reboot' && (!online || busy)) return;
     if (op === 'reboot' && !window.confirm(t('plug_reboot_confirm', { node: state.currentDevice }))) {
         return;
     }
@@ -309,6 +321,6 @@ export async function uploadPlugFirmware() {
         showToast(t('plug_action_fail'), 'error');
     } finally {
         if (uploadNode === node) uploadNode = null;
-        busy = false;
+        if (gen === generation) busy = (uploadNode === state.currentDevice);
     }
 }

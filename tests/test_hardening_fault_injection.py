@@ -35,7 +35,8 @@ import core.database as db_stub
 import core.state as state_stub
 from api import http_server
 from core import logfold, mqtt_handler
-from core.logic import light, photo, plug_maintenance, power, scheduler, sensor_aggregator, system, watering
+from core.logic import light, maintenance, photo, photo_export, plug_maintenance, power, scheduler, sensor_aggregator, system, watering
+from hardware.drivers.bh1750_sensor import Driver as BH1750Sensor
 from hardware.drivers.command_camera import Driver as CommandCamera
 from hardware.drivers.gpio_relay import GPIO_Relay
 from hardware.drivers.ina219 import INA219_UPS
@@ -571,15 +572,15 @@ class Cycle2RegressionFaultTest(unittest.TestCase):
     """Cycle 2 深度缺陷与故障注入回归测试。"""
 
     def test_power_stale_current_never_pets_watchdog_and_wifi_recovery_exits_powersave(self):
-        # 1) 省电模式下 INA219 I2C 挂死（返回空字典）：绝对不能用旧内存 current 续期看门狗！
+        # 1) 省电模式下 INA219 I2C 挂死（read_local_node 返回空字典）：绝对不能用旧内存 current 续期看门狗！
         hm = MagicMock()
         hm.local_sensors = {"main": {"ups": MagicMock()}}
         hm.sensors_for_field.return_value = ["ups"]
-        hm.read_node_sensors.return_value = {}
+        hm.read_local_node.return_value = {}
         state_stub.hardware_manager = hm
         state_stub.power_save_mode = True
-        state_stub.local_latest_data["main"] = {"current": -120.0}
-        state_stub.node_last_update["main"] = time.time()
+        state_stub.local_latest_data = {"main": {"current": -120.0}}
+        state_stub.local_last_updated = {"main": (time.time(), time.monotonic())}
 
         actions = []
         sleep_calls = [0]
@@ -595,6 +596,7 @@ class Cycle2RegressionFaultTest(unittest.TestCase):
              patch.object(power.time, "sleep", side_effect=fake_sleep):
             with self.assertRaises(SystemExit):
                 power.local_sensor_updater()
+        self.assertTrue(hm.read_local_node.called, "power loop must actually attempt UPS read")
         self.assertNotIn("pet", actions, "stale current in memory must NEVER pet the power-save watchdog")
 
         # 2) INA219 持续失灵但 Wi-Fi 恢复在线连续 3 次：必须能够退出省电模式（不能死锁在 power_save_mode=True）
@@ -747,6 +749,176 @@ class Cycle2RegressionFaultTest(unittest.TestCase):
         import re
         parsed = tuple(h for h in re.split(r"[\s,]+", "1.1.1.1, 8.8.8.8 9.9.9.9".strip()) if h)
         self.assertEqual(parsed, ("1.1.1.1", "8.8.8.8", "9.9.9.9"))
+
+
+class Cycle3RegressionFaultTest(unittest.TestCase):
+    """Cycle 3 深度缺陷回归测试（I2C 参数解析、导出缓存竞态、卸载灯执行器、校时跳变与 OTA 提交容错）。"""
+
+    def test_bh1750_parses_hex_cmd_and_skips_bus_open_on_invalid_config(self):
+        fake_smbus = MagicMock()
+        with patch("hardware.drivers.bh1750_sensor.smbus2", fake_smbus):
+            with self.assertRaises(ValueError):
+                BH1750Sensor(bus=1, address="0x23", measure_cmd="not_a_hex")
+            fake_smbus.SMBus.assert_not_called()
+
+            drv = BH1750Sensor(bus=1, address="0x23", measure_cmd="0x20", wait_sec=0.18)
+            self.assertEqual(drv.measure_cmd, 0x20)
+            fake_smbus.SMBus.assert_called_once_with(1)
+
+    def test_photo_export_cache_hit_does_not_clobber_running_export(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cached_file = os.path.join(tmp, "cached.mp4")
+            with open(cached_file, "wb") as f:
+                f.write(b"MP4DATA")
+
+            orig_state = dict(photo_export._export_state)
+            try:
+                # 模拟规划前 idle，但 _compute_export_plan 期间另一请求把状态切为 running
+                photo_export._export_state["status"] = "idle"
+
+                def fake_plan(*_a, **_kw):
+                    photo_export._export_state["status"] = "running"
+                    return ([("2026-12-27", cached_file)], "cached.mp4", cached_file)
+
+                with patch.object(photo_export, "clean_expired_exports"), \
+                     patch.object(photo_export, "_compute_export_plan", side_effect=fake_plan):
+                    res = photo_export.start_async_export()
+                self.assertIsNone(res)
+                self.assertEqual(photo_export._export_state["status"], "running")
+            finally:
+                photo_export._export_state.clear()
+                photo_export._export_state.update(orig_state)
+
+    def test_has_loaded_light_skips_removed_actuator_for_capture(self):
+        hm = MagicMock()
+        hm.camera_node_id.return_value = "main"
+        hm.actuators = {"main": {}}  # 灯执行器已从 hardware_config 移除或初始化失败
+        state_stub.hardware_manager = hm
+        config_stub.global_config = {
+            "auto_light": {"main": {"enabled": True, "actuator_id": "light"}},
+            "camera": {"fill_light": True},
+        }
+        state_stub.lights = {}
+        self.assertFalse(light.has_loaded_light("main"))
+        self.assertTrue(light.fill_light_ready())
+        with light.fill_light_for_capture() as lamp:
+            self.assertIsNone(lamp)
+
+    def test_mqtt_stale_and_light_fill_ignore_survive_wall_clock_step(self):
+        # 1) NTP 前向跳变 2 小时不应把刚收到的 MQTT 遥测误判为 stale
+        hm = MagicMock()
+        hm.mqtt_nodes = {"aqua": {"metrics": ["water_temp"]}}
+        hm.actuators = {"main": {"light": MQTT_Relay(topic="main_light")}}
+        hm.camera_node_id.return_value = "main"
+        hm.trigger_actuator.return_value = True
+        state_stub.hardware_manager = hm
+        state_stub.mqtt_latest_data = {"aqua": {"data": {}, "received_at": None, "updated": False}}
+        mqtt_handler.update_node_snapshot("aqua", {"data_version": 2, "water_temp": 24.5, "water_temp_valid": True})
+        future_wall = time.time() + 7200.0
+        with patch.object(mqtt_handler.time, "time", return_value=future_wall):
+            snap = mqtt_handler.node_snapshot(state_stub.mqtt_latest_data["aqua"])
+        self.assertFalse(snap["stale"], "live MQTT snapshot must use monotonic age, not wall clock")
+
+        # 2) 拍照补光期间 NTP 前向跳变 2 小时不应使 ignore_feedback_until 提前失效而误判手动切灯
+        config_stub.global_config = {
+            "auto_light": {"main": {"enabled": True, "actuator_id": "light"}},
+            "camera": {"fill_light": True},
+        }
+        state_stub.lights = {}
+        state_stub.global_mqtt_client = MagicMock()
+        state_stub.global_mqtt_client.is_connected.return_value = True
+        light.light_state("main").update(status="OFF", last_feedback_at=time.time())
+        with light.fill_light_for_capture() as lamp:
+            self.assertIsNotNone(lamp)
+            lamp.on()
+            with patch.object(light.time, "time", return_value=future_wall):
+                light.record_light_feedback("main", "ON")
+            self.assertEqual(light.light_state("main")["status"], "OFF")
+            self.assertFalse(light.light_state("main")["manual_override"])
+
+    def test_maintenance_post_commit_retries_after_transient_mqtt_error(self):
+        maintenance._nodes.clear()
+        maintenance._jobs.clear()
+        key = "m" * 64
+        target_build = "b" * 32
+        old_boot = "boot-old"
+        new_boot = "boot-new"
+        hm = MagicMock()
+        hm.mqtt_nodes = {
+            "aqua": {
+                "config_topic": "device/aqua/config",
+                "maintenance_key": key,
+            }
+        }
+        state_stub.hardware_manager = hm
+
+        def _signed(body_dict):
+            body = json.dumps(body_dict, separators=(",", ":"), ensure_ascii=True)
+            mac = hmac.new(key.encode(), body.encode(), hashlib.sha256).hexdigest()
+            return {"body": body, "mac": mac}
+
+        maintenance.receive("device/aqua/config/maintenance/state", _signed({
+            "boot": old_boot, "board": "esp32s3", "build": "0" * 32,
+            "boot_state": "valid", "rollback": True, "ota_protocol": "DEWY_OTA:2", "ota_max": 1000000,
+        }))
+
+        confirm_attempts = [0]
+
+        def fake_send(node, command):
+            op = command["op"]
+            if op == "begin":
+                maintenance.receive("device/aqua/config/maintenance/state", _signed({
+                    "boot": old_boot, "session": command["session"], "ack": "begin", "offset": 0,
+                }))
+            elif op == "chunk":
+                raw_len = len(command["data"]) * 3 // 4 - command["data"].count("=")
+                maintenance.receive("device/aqua/config/maintenance/state", _signed({
+                    "boot": old_boot, "session": command["session"], "ack": "chunk",
+                    "offset": command["offset"] + raw_len,
+                }))
+            elif op == "end":
+                def _boot_new():
+                    time.sleep(0.03)
+                    maintenance.receive("device/aqua/config/maintenance/state", _signed({
+                        "boot": new_boot, "board": "esp32s3", "build": target_build,
+                        "boot_state": "pending_verify", "health_ready": True,
+                    }))
+                threading.Thread(target=_boot_new, daemon=True).start()
+            elif op == "confirm":
+                confirm_attempts[0] += 1
+                if confirm_attempts[0] == 1:
+                    raise RuntimeError("transient MQTT disconnect during confirm")
+                maintenance.receive("device/aqua/config/maintenance/state", _signed({
+                    "boot": new_boot, "board": "esp32s3", "build": target_build,
+                    "boot_state": "valid", "health_ready": True,
+                    "update_result": {
+                        "session": command["session"],
+                        "build": target_build,
+                        "status": "succeeded",
+                    },
+                }))
+
+        image = (
+            b"\xe9" + b"\x00" * 300
+            + b"DEWY_TARGET:aqua:esp32s3\x00"
+            + b"DEWY_OTA:2\x00"
+            + f"DEWY_BUILD:{target_build}\x00".encode()
+        )
+        try:
+            with patch.object(maintenance, "_send", side_effect=fake_send):
+                maintenance.start_update("aqua", image)
+                deadline = time.monotonic() + 8.0
+                while time.monotonic() < deadline:
+                    st = maintenance.status("aqua")["job"]
+                    if st["status"] in ("succeeded", "failed"):
+                        break
+                    time.sleep(0.05)
+            st = maintenance.status("aqua")["job"]
+            self.assertEqual(st["status"], "succeeded", f"expected succeeded after transient confirm retry, got {st}")
+            self.assertGreaterEqual(confirm_attempts[0], 2)
+        finally:
+            maintenance._nodes.clear()
+            maintenance._jobs.clear()
 
 
 if __name__ == "__main__":

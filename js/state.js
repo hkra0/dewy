@@ -14,6 +14,8 @@ export const state = {
     // 相机拍摄期间禁止切灯，避免与补光冲突
     isCameraSyncing: false,
     isHDSyncing: false,
+    // 共享 #hd-modal 请求代数（实时高清抓拍 / 时间轴原图 / 关闭弹窗共同递增，防止跨流程回写竞态）
+    hdModalGen: 0,
     // 点击土壤湿度卡片时翻转显示原始 ADC 读数（跨轮询保留）
     soilShowRaw: false,
 };

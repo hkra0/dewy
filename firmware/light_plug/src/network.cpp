@@ -291,6 +291,9 @@ void network_loop(uint32_t now_ms) {
             bool ok = g_mqtt.connect(g_cfg->client_id.c_str(),
                                      nullptr, nullptr,
                                      lwt_topic.c_str(), 1, true, lwt_msg, true);
+            // g_mqtt.connect() 同步耗时可达 2.5~7s：必须刷新 now_ms，
+            // 否则 1500ms 重连保护窗未收到包就已过期，且失败退避会瞬间归零形成连续阻塞。
+            now_ms = millis();
             if (ok) {
                 g_wifi_client.setNoDelay(true);
                 g_ctrl->begin_reconnect_sync(now_ms);
@@ -310,6 +313,7 @@ void network_loop(uint32_t now_ms) {
                         sub_ok = g_mqtt.subscribe((g_cfg->topic + "/plug/set").c_str(), 0);
                     }
                 }
+                now_ms = millis();
                 if (!link_ok || !sub_ok) {
                     plug_log.logf("MQTT post-connect setup failed (link=%d sub=%d), resetting session",
                                   link_ok ? 1 : 0, sub_ok ? 1 : 0);

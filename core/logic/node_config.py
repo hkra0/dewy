@@ -54,7 +54,10 @@ def config_status():
     for nid in state.hardware_manager.mqtt_nodes:
         actual = state.node_config_state.get(nid, {})
         pending = _pending.get(nid, 0)
-        fresh = actual.get("_received_at", 0) >= pending
+        received_ts = actual.get("_received_mono")
+        if received_ts is None:
+            received_ts = actual.get("_received_at", 0)
+        fresh = received_ts >= pending
         error = actual.get("config_error") if fresh else None
         matches = bool(actual) and all(actual.get(k) == v for k, v in desired.get(nid, {}).items()
                                        if k != "feed_reset_hour")
@@ -82,7 +85,7 @@ def push_node_settings(node_id=None):
             continue
         topic = f"{config_topic}/set"
         try:
-            _pending[nid] = time.time()
+            _pending[nid] = time.monotonic()
             client.publish(topic, json.dumps(settings), retain=True)
             logger.info("📤 已推送设置到 %s: %s", topic, settings)
         except Exception:

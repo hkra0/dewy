@@ -233,12 +233,12 @@ static void handle_ota_upload() {
         }
     } else if (upload.status == UPLOAD_FILE_WRITE && g_ota_busy) {
         if (upload.totalSize == 0 && upload.currentSize > 0 && upload.buf[0] != 0xE9) {
-            Update.end();
+            plug_maint_abort_updater();
             g_ota_err = F("invalid firmware magic (not ESP8266 .bin)");
             g_ota_busy = false;
         } else if (Update.write(upload.buf, upload.currentSize) != upload.currentSize) {
             g_ota_err = Update.getErrorString();
-            Update.end();
+            plug_maint_abort_updater();
             g_ota_busy = false;
         }
     } else if (upload.status == UPLOAD_FILE_END && g_ota_busy) {
@@ -249,7 +249,7 @@ static void handle_ota_upload() {
         }
         g_ota_busy = false;
     } else if (upload.status == UPLOAD_FILE_ABORTED) {
-        Update.end();
+        plug_maint_abort_updater();
         g_ota_busy = false;
         g_ota_err = F("aborted");
     }

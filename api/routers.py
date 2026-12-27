@@ -710,7 +710,7 @@ def download_export_file(request: Request = None):
         media_type=media_type,
         filename=filename,
         headers={
-            "Cache-Control": "no-cache",
+            "Cache-Control": "no-store",
             "Content-Disposition": f'attachment; filename="{filename}"',
         },
     )

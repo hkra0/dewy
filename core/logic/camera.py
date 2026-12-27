@@ -18,7 +18,7 @@ import core.state as state
 from core.logic.light import (
     capture_light_node,
     fill_light_for_capture,
-    light_config,
+    has_loaded_light,
     light_state,
 )
 
@@ -51,7 +51,7 @@ def capture_photo(path, hq=False, requested_at=None, status_out=None):
         try:
             node_id = capture_light_node()
             fill_enabled = bool(config.global_config.get("camera", {}).get("fill_light", True))
-            has_light = light_config(node_id) is not None
+            has_light = has_loaded_light(node_id)
             already_on = has_light and light_state(node_id)["status"] == "ON"
             needs_fill = fill_enabled and has_light and not already_on
 

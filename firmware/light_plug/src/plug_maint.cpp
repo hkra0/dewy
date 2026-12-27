@@ -130,9 +130,18 @@ static uint32_t max_ota_space() {
     return free_sp > 0x1000u ? ((free_sp - 0x1000u) & 0xFFFFF000u) : 0u;
 }
 
+void plug_maint_abort_updater() {
+    if (!Update.isRunning()) return;
+    // ESP8266 Updater 无 abort()：写满最后字节（Update.isFinished()==true）后直接调用 Update.end()
+    // 会通过校验并写入 eboot_command 提交被拒绝/中止的固件！
+    // 注入 32 字符非十六进制 MD5 强制走 UPDATE_ERROR_MD5 -> _reset()，确保绝不触碰 eboot。
+    Update.setMD5("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!");
+    Update.end(false);
+}
+
 static void abort_ota_local(const char* reason) {
     if (!g_ota_active) return;
-    Update.end();
+    plug_maint_abort_updater();
     g_ota_active = false;
     g_ota_session = "";
     g_ota_size = 0;

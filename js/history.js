@@ -10,9 +10,13 @@ import { fmtNum, escapeHtml } from './ui.js';
 let myChart = null;
 const historyCache = {};
 let historyFetchTime = {};
+let historyReqGen = 0;
+let historyRenderGen = 0;
 
 /** 切换设备时清空缓存，避免串数据。 */
 export function clearHistoryCache() {
+    historyReqGen++;
+    historyRenderGen++;
     for (const k in historyCache) delete historyCache[k];
     for (const k in historyFetchTime) delete historyFetchTime[k];
 }
@@ -314,15 +318,16 @@ export async function renderHistoryUI(data, type, animate = false) {
 
     // Chart.js 改为按需加载：只看环境页的访客不必下载这 200KB。
     // 数据集已经算好，这里才是第一次真正用到 Chart。
+    const renderGen = ++historyRenderGen;
     const renderDev = state.currentDevice;
     if (!await ensureChart()) {
-        if (state.currentDevice !== renderDev || state.currentHistType !== type) return;
+        if (renderGen !== historyRenderGen || state.currentDevice !== renderDev || state.currentHistType !== type) return;
         const loadingEl = document.getElementById('chart-loading');
         loadingEl.innerText = t('chart_lib_missing');
         loadingEl.classList.remove('hidden');
         return;
     }
-    if (state.currentDevice !== renderDev || state.currentHistType !== type) return;
+    if (renderGen !== historyRenderGen || state.currentDevice !== renderDev || state.currentHistType !== type) return;
 
     const computedStyle = getComputedStyle(document.documentElement);
     const textColor = computedStyle.getPropertyValue('--text-muted').trim() || '#666';
@@ -470,9 +475,9 @@ export async function loadHistoryData(forceFetch = false) {
     // 无密钥为访客静默路径，不发注定 404 的请求
     if (!getViewerKey()) return;
     if (state.currentHistType === 'photos') {
-        loadPhotoTimeline(forceFetch);
-        return;
+        return await loadPhotoTimeline(forceFetch);
     }
+    const reqGen = ++historyReqGen;
     const reqDev = state.currentDevice;
     const reqType = state.currentHistType;
     const cacheKey = reqDev + '_' + reqType;
@@ -499,21 +504,19 @@ export async function loadHistoryData(forceFetch = false) {
         }
     }
 
-    const hasData = !!historyCache[cacheKey];
-
     try {
         const res = await apiGet(`/api/history?hist_type=${encodeURIComponent(reqType)}&node_id=${encodeURIComponent(reqDev)}`);
-        if (state.currentDevice !== reqDev) return;
+        if (reqGen !== historyReqGen || state.currentDevice !== reqDev) return;
 
         // 404 = 密钥不对/端点不存在，属访客路径，必须静默（见 AGENTS.md「七、鉴权」）。
         // 其余失败是真的连不上，必须报出来——一起吞掉的话界面就永远停在
         // loading 上，用户没有任何线索。
         if (res.status === 404) return;
-        if (!res.ok) { if (state.currentHistType === reqType) showHistoryError(reqType, hasData); return; }
+        if (!res.ok) { if (state.currentHistType === reqType) showHistoryError(reqType, !!historyCache[cacheKey]); return; }
 
         const data = await res.json();
-        if (state.currentDevice !== reqDev) return;
-        if (data.error) { if (state.currentHistType === reqType) showHistoryError(reqType, hasData); return; }
+        if (reqGen !== historyReqGen || state.currentDevice !== reqDev) return;
+        if (data.error) { if (state.currentHistType === reqType) showHistoryError(reqType, !!historyCache[cacheKey]); return; }
 
         historyCache[cacheKey] = data;
         historyFetchTime[cacheKey] = Date.now();
@@ -523,8 +526,8 @@ export async function loadHistoryData(forceFetch = false) {
     } catch (e) {
         // fetch 抛异常或响应不是 JSON —— 网络层就没通
         console.error('history load failed', e);
-        if (state.currentDevice === reqDev && state.currentHistType === reqType) {
-            showHistoryError(reqType, hasData);
+        if (reqGen === historyReqGen && state.currentDevice === reqDev && state.currentHistType === reqType) {
+            showHistoryError(reqType, !!historyCache[cacheKey]);
         }
     }
 }

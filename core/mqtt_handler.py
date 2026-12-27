@@ -184,6 +184,7 @@ def update_node_snapshot(node_id, data, received_at=None):
                 readings["fed_time"] = first_time
         info["data"] = {**previous, **readings}
     info["received_at"] = time.time() if received_at is None else received_at
+    info["received_mono"] = time.monotonic() if received_at is None else None
     info["updated"] = True
     from core.logic.sensor_aggregator import aggregator
     metadata = state.hardware_manager.mqtt_nodes.get(node_id, {}).get("metric_metadata", {})
@@ -193,8 +194,12 @@ def update_node_snapshot(node_id, data, received_at=None):
 def node_snapshot(info, now=None):
     result = info["data"].copy()
     received = info.get("received_at")
+    received_mono = info.get("received_mono")
     result["received_at"] = received
-    result["stale"] = received is None or (time.time() if now is None else now) - received > 30
+    if now is None and received_mono is not None:
+        result["stale"] = (time.monotonic() - received_mono) > 30
+    else:
+        result["stale"] = received is None or (time.time() if now is None else now) - received > 30
     return result
 
 
@@ -248,7 +253,11 @@ def on_mqtt_message(client, userdata, msg):
 
         if topic in state.mqtt_config_topic_to_node:
             node_id = state.mqtt_config_topic_to_node[topic]
-            state.node_config_state[node_id] = {**data, "_received_at": time.time()}
+            state.node_config_state[node_id] = {
+                **data,
+                "_received_at": time.time(),
+                "_received_mono": time.monotonic(),
+            }
             logger.info("📥 收到节点 %s 配置状态回报: %s", node_id, data)
             return
 

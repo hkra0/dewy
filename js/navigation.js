@@ -125,13 +125,14 @@ export async function initNodes() {
     try {
         res = await apiGet('/api/nodes');
     } catch (e) {
-        if (wrapper) wrapper.classList.add('hidden');
+        // 已有有效节点列表时（如 saveConfigAndRefresh 期间偶发 502/断网），不要把设备切换器永久藏掉
+        if (wrapper && Object.keys(state.availableNodes).length === 0) wrapper.classList.add('hidden');
         return { ok: false, reason: 'network' };
     }
 
     try {
         if (!res.ok) {
-            if (wrapper) wrapper.classList.add('hidden');
+            if (wrapper && Object.keys(state.availableNodes).length === 0) wrapper.classList.add('hidden');
             const reason = res.status === 404 ? 'unauthorized' : (res.status >= 500 ? 'pi' : 'http');
             return { ok: false, reason, status: res.status };
         }
@@ -152,7 +153,7 @@ export async function initNodes() {
     } catch (e) {
         // 走到这里只剩 json() 解析失败：响应是 200 但不是 JSON，
         // 通常是中间有东西（门户、代理）把响应换掉了。
-        if (wrapper) wrapper.classList.add('hidden');
+        if (wrapper && Object.keys(state.availableNodes).length === 0) wrapper.classList.add('hidden');
         return { ok: false, reason: 'http', status: res.status };
     }
 }
@@ -211,6 +212,12 @@ export function switchDevice(dev, pushState = false, skipFetch = false) {
 
     if (hasPhotos) document.getElementById('hist-photos').classList.remove('hidden');
     else document.getElementById('hist-photos').classList.add('hidden');
+
+    // 切设备时立刻按新节点能力同步实时预览与手动浇水块，避免在 /api/monitor 返回前残留上一设备的画面/水泵按钮
+    const cameraBlock = document.getElementById('camera-block');
+    if (cameraBlock) cameraBlock.classList.toggle('hidden', !(hasKey && hasCamera));
+    const waterBlock = document.getElementById('water-block');
+    if (waterBlock) waterBlock.classList.toggle('hidden', !(!!getWaterKey() && hasPump));
 
     // 自动浇水卡：仅当当前节点拥有水泵时显示
     const waterCard = document.getElementById('cfg-water-card');

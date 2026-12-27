@@ -122,7 +122,7 @@ export async function uploadFirmware() {
             feedback.classList.toggle('hidden', false);
         }
     } finally {
-        uploadNode = null;
+        if (uploadNode === node) uploadNode = null;
         // The next status response owns the enabled state and job progress.
     }
 }

@@ -16,6 +16,7 @@ static bool aht_online = false;
 static bool bmp_online = false;
 static uint32_t last_aht_probe_ms = 0;
 static uint32_t last_bmp_probe_ms = 0;
+static uint32_t last_ds_probe_ms = 0;
 static constexpr uint32_t I2C_REPROBE_INTERVAL_MS = 30000UL;
 static aqua::Sample water;
 static aqua::ProbeQuality probe;
@@ -52,8 +53,23 @@ static bool aht_read_status(uint8_t& status) {
     return true;
 }
 
+static bool aht_send_calibrate(uint8_t cmd, uint8_t& status) {
+    Wire.beginTransmission(uint8_t(AHTX0_I2CADDR_DEFAULT));
+    Wire.write(cmd);
+    Wire.write(uint8_t(0x08));
+    Wire.write(uint8_t(0x00));
+    if (Wire.endTransmission() != 0) return false;
+    uint32_t start = millis();
+    while (uint32_t(millis() - start) < 40) {
+        delay(5);
+        if (!aht_read_status(status)) return false;
+        if (!(status & AHTX0_STATUS_BUSY)) break;
+    }
+    return !(status & AHTX0_STATUS_BUSY) && (status & AHTX0_STATUS_CALIBRATED);
+}
+
 // 有界 AHT20 初始化：Adafruit_AHTX0::begin() 内部有两处无超时 while(BUSY) 死循环，
-// I2C 读错返回 0xFF 时会永久挂死 setup() 或在 30s 重探时触发看门狗复位。
+// 且 AHTX0_CMD_CALIBRATE(0xE1) 是 AHT10 指令，AHT20 规范使用 0xBE 0x08 0x00。
 static bool aht_init_bounded() {
     Wire.beginTransmission(uint8_t(AHTX0_I2CADDR_DEFAULT));
     Wire.write(uint8_t(AHTX0_CMD_SOFTRESET));
@@ -70,16 +86,9 @@ static bool aht_init_bounded() {
     if (status & AHTX0_STATUS_BUSY) return false;
 
     if (!(status & AHTX0_STATUS_CALIBRATED)) {
-        Wire.beginTransmission(uint8_t(AHTX0_I2CADDR_DEFAULT));
-        Wire.write(uint8_t(AHTX0_CMD_CALIBRATE));
-        Wire.write(uint8_t(0x08));
-        Wire.write(uint8_t(0x00));
-        if (Wire.endTransmission() != 0) return false;
-        start = millis();
-        while (uint32_t(millis() - start) < 40) {
-            delay(5);
-            if (!aht_read_status(status)) return false;
-            if (!(status & AHTX0_STATUS_BUSY)) break;
+        // 优先尝试 AHT20 校准指令 (0xBE)，失败再回退 AHT10 (0xE1)
+        if (!aht_send_calibrate(0xBE, status)) {
+            aht_send_calibrate(uint8_t(AHTX0_CMD_CALIBRATE), status);
         }
     }
     return !(status & AHTX0_STATUS_BUSY) && (status & AHTX0_STATUS_CALIBRATED);
@@ -155,6 +164,7 @@ void sensors_init() {
     ds18b20.setResolution(12);
     ds18b20.requestTemperatures();
     conversion_started = millis();
+    last_ds_probe_ms = conversion_started;
 }
 
 aqua::Sample sensors_water() {
@@ -166,6 +176,19 @@ aqua::Sample sensors_water() {
         converting = false;
     }
     if (!converting && uint32_t(now - conversion_started) >= SENSOR_INTERVAL_MS) {
+        // 开机时探头未插好会导致 devices==0 永久卡死在 probe_fault；
+        // 每 30s 先用 ~1ms oneWire.reset() 探测总线上是否有器件，存在再重新枚举。
+        if (ds18b20.getDeviceCount() == 0 && uint32_t(now - last_ds_probe_ms) >= I2C_REPROBE_INTERVAL_MS) {
+            last_ds_probe_ms = now;
+            if (oneWire.reset()) {
+                ds18b20.begin();
+                ds18b20.setWaitForConversion(false);
+                ds18b20.setResolution(12);
+                if (ds18b20.getDeviceCount() > 0) {
+                    RemoteSerial.println("✅ DS18B20 探头热插拔恢复成功!");
+                }
+            }
+        }
         ds18b20.requestTemperatures();
         conversion_started = now;
         converting = true;

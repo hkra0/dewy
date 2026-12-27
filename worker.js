@@ -274,7 +274,9 @@ export default {
                     if (imgTs) responseHeaders.set("X-Image-Timestamp", imgTs);
                 } else if (isPhotoFile || isExportDownload) {
                     const piCt = piResponse.headers.get("Content-Type") || (isExportDownload ? "video/mp4" : "image/jpeg");
-                    const piCc = piResponse.headers.get("Cache-Control") || (isExportDownload ? "no-cache" : "private, max-age=86400");
+                    const piCc = isExportDownload
+                        ? "no-store"
+                        : (piResponse.headers.get("Cache-Control") || "private, max-age=86400");
                     responseHeaders.set("Content-Type", piCt);
                     responseHeaders.set("Cache-Control", piCc);
                     const piCd = piResponse.headers.get("Content-Disposition");

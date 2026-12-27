@@ -43,12 +43,18 @@ def get_device_model():
 
 
 def _carrier_is_up():
-    """本机是否有网卡已连上链路。/sys 不存在（非 Linux）时返回 False。"""
+    """本机是否有物理网卡已连上链路。/sys 不存在（非 Linux）时返回 False。"""
     if NET_INTERFACE:
         candidates = [f"/sys/class/net/{NET_INTERFACE}/carrier"]
     else:
-        # lo 没有 carrier 文件，天然被排除；虚接口一般也没有
-        candidates = sorted(glob.glob("/sys/class/net/*/carrier"))
+        # Linux 上 lo/docker0/tailscale0 等虚接口也会暴露 carrier=1；
+        # 必须排除 lo 并要求存在 sysfs device 符号链接（物理网卡特征，如树莓派 SDIO wlan0 / eth0），
+        # 否则默认自动探测会恒返回 True，导致 UPS 省电模式永远无法进入或立刻误退出。
+        candidates = [
+            path for path in sorted(glob.glob("/sys/class/net/*/carrier"))
+            if os.path.basename(os.path.dirname(path)) != "lo"
+            and os.path.exists(os.path.join(os.path.dirname(path), "device"))
+        ]
 
     for path in candidates:
         try:

@@ -107,6 +107,17 @@ def light_config(node_id):
     return cfg if isinstance(cfg, dict) else None
 
 
+def has_loaded_light(node_id):
+    """该节点配置了补光灯且执行器已成功加载（未配置或驱动加载失败时返回 False）。"""
+    cfg = light_config(node_id)
+    if cfg is None:
+        return False
+    actuators = state.hardware_manager.actuators
+    if isinstance(actuators, dict):
+        return cfg.get("actuator_id", "light") in actuators.get(node_id, {})
+    return True
+
+
 def light_uses_mqtt(node_id):
     """该节点配置的灯是否通过 MQTT 继电器控制（纯本地 GPIO_Relay 返回 False）。"""
     cfg = light_config(node_id)
@@ -139,11 +150,15 @@ def light_state(node_id):
         "manual_override": False,
         "manual_override_until": None,
         "ignore_feedback_until": 0,
+        "_ignore_feedback_until_mono": 0,
         "last_feedback_at": None,
         "pending_since": None,
+        "_pending_since_mono": None,
         "command_target": None,
         "command_sent_at": None,
+        "_command_sent_mono": None,
         "reconnect_settle_until": 0,
+        "_reconnect_settle_until_mono": 0,
         "_feedback_seq": 0,
         "lwt_online": None,
         "lwt_offline_since": None,
@@ -220,7 +235,7 @@ def _should_log_schedule_offline(node_id, now_ts=None):
     return False
 
 
-def _note_reported(ls, status, ts):
+def _note_reported(ls, status, ts, mono=None):
     """记下插座亲口报的开关态并唤醒等待者。
 
     与 ls["status"] 分开存：拍照补光期间后者不接受回报（那不是用户的意图），
@@ -229,6 +244,7 @@ def _note_reported(ls, status, ts):
     with _reported_cond:
         ls["reported"] = status
         ls["reported_at"] = ts
+        ls["_reported_mono"] = time.monotonic() if mono is None else mono
         _reported_cond.notify_all()
 
 
@@ -241,6 +257,7 @@ def mark_light_command_sent(node_id, now_ts=None):
     ls = light_state(node_id)
     if ls.get("pending_since") is None:
         ls["pending_since"] = time.time() if now_ts is None else now_ts
+        ls["_pending_since_mono"] = time.monotonic() if now_ts is None else None
 
 
 def _apply_manual_override(node_id, desired, now=None, origin="手动切灯"):
@@ -253,6 +270,7 @@ def _apply_manual_override(node_id, desired, now=None, origin="手动切灯"):
     ls["status"] = desired
     ls["command_target"] = None
     ls["command_sent_at"] = None
+    ls["_command_sent_mono"] = None
     logger.info("🔧 节点 %s %s: %s，覆盖至 %s",
                 node_id, origin, desired, ls["manual_override_until"].strftime("%H:%M"))
     return cur
@@ -269,10 +287,12 @@ def set_manual_light(node_id, on, now=None):
         prev_override_until = ls.get("manual_override_until")
         prev_target = ls.get("command_target")
         prev_sent_at = ls.get("command_sent_at")
+        prev_sent_mono = ls.get("_command_sent_mono")
         _apply_manual_override(node_id, desired, now=cur, origin="手动切灯")
         if light_uses_mqtt(node_id) and ls.get("reported") != desired:
             ls["command_target"] = desired
             ls["command_sent_at"] = time.time()
+            ls["_command_sent_mono"] = time.monotonic()
     success = set_light(node_id, on, retain=True)
     if success:
         publish_light_schedule(node_id, now=cur)
@@ -285,6 +305,7 @@ def set_manual_light(node_id, on, now=None):
         if ls.get("command_target") == desired:
             ls["command_target"] = prev_target
             ls["command_sent_at"] = prev_sent_at
+            ls["_command_sent_mono"] = prev_sent_mono
     return False
 
 
@@ -300,33 +321,47 @@ def _handle_reported_state(
     rebooted=False,
     is_pulse=False,
     is_autonomous=False,
+    use_mono=False,
+    mono=None,
 ):
     """根据插座上报的新状态同步 ls['status']，并在确认为物理按键操作时进入手动覆盖。"""
     sync_needed = False
     override_now = None
+    cur_mono = (time.monotonic() if mono is None else mono) if use_mono else None
     with _light_lock:
         ls = light_state(node_id)
-        _note_reported(ls, status, ts)
+        _note_reported(ls, status, ts, mono=cur_mono)
+
+        if use_mono and ls.get("_ignore_feedback_until_mono", 0) > 0:
+            in_ignore_window = cur_mono <= ls["_ignore_feedback_until_mono"]
+        else:
+            in_ignore_window = ts <= ls.get("ignore_feedback_until", 0)
 
         # 1. 显式物理按键事件（自研固件 v1.0.7+ 非 retained 回报）：
         #    不受拍照补光余波窗口、初始未知状态、重连稳定窗口或未确认指令限制。
         if source == "button" and not retained:
             override_now = _apply_manual_override(node_id, status, now=now, origin="插座手动切灯")
             sync_needed = True
-        elif ts <= ls.get("ignore_feedback_until", 0) or is_pulse:
+        elif in_ignore_window or is_pulse:
             # 拍照补光期间（含关灯后的回声窗口）不改写面向用户的状态，更不能误判为手动切灯
             return
         else:
             prev_status = ls["status"]
             cmd_target = ls.get("command_target")
             cmd_sent_at = ls.get("command_sent_at")
+            cmd_sent_mono = ls.get("_command_sent_mono")
 
             if cmd_target is not None:
                 if status == cmd_target:
                     ls["command_target"] = None
                     ls["command_sent_at"] = None
+                    ls["_command_sent_mono"] = None
                     ls["status"] = status
-                elif cmd_sent_at is not None and (ts - cmd_sent_at) < LIGHT_COMMAND_SETTLE_SEC:
+                elif (
+                    (use_mono and cmd_sent_mono is not None and (cur_mono - cmd_sent_mono) < LIGHT_COMMAND_SETTLE_SEC)
+                    or (not (use_mono and cmd_sent_mono is not None)
+                        and cmd_sent_at is not None and (ts - cmd_sent_at) < LIGHT_COMMAND_SETTLE_SEC)
+                ):
                     # 指令刚发出、在途旧心跳或旧查询先到：保持预期状态，不误判为物理按键
                     return
                 else:
@@ -335,25 +370,32 @@ def _handle_reported_state(
                     if not ls["manual_override"]:
                         ls["command_target"] = None
                         ls["command_sent_at"] = None
+                        ls["_command_sent_mono"] = None
                         ls["status"] = status
                     return
-            elif (
-                source is None
-                and not retained
-                and not was_offline
-                and not rebooted
-                and not is_autonomous
-                and ts > ls.get("reconnect_settle_until", 0)
-                and not state.camera_in_progress
-                and prev_status in ("ON", "OFF")
-                and status != prev_status
-            ):
-                # 兼容旧版自研固件（<=1.0.6）与第三方插座：在在线稳定状态下
-                # 插座主动翻转到与已知状态相反的值，视为物理按键手动开关。
-                override_now = _apply_manual_override(node_id, status, now=now, origin="插座手动切灯")
-                sync_needed = True
             else:
-                ls["status"] = status
+                if use_mono and ls.get("_reconnect_settle_until_mono", 0) > 0:
+                    past_reconnect_settle = cur_mono > ls["_reconnect_settle_until_mono"]
+                else:
+                    past_reconnect_settle = ts > ls.get("reconnect_settle_until", 0)
+
+                if (
+                    source is None
+                    and not retained
+                    and not was_offline
+                    and not rebooted
+                    and not is_autonomous
+                    and past_reconnect_settle
+                    and not state.camera_in_progress
+                    and prev_status in ("ON", "OFF")
+                    and status != prev_status
+                ):
+                    # 兼容旧版自研固件（<=1.0.6）与第三方插座：在在线稳定状态下
+                    # 插座主动翻转到与已知状态相反的值，视为物理按键手动开关。
+                    override_now = _apply_manual_override(node_id, status, now=now, origin="插座手动切灯")
+                    sync_needed = True
+                else:
+                    ls["status"] = status
 
     if sync_needed and is_mqtt_connected():
         # 同步更新 broker 上的 retained 指令与日程，防止插座弱网重连时被旧 retained 指令弹回
@@ -361,18 +403,28 @@ def _handle_reported_state(
         publish_light_schedule(node_id, now=override_now)
 
 
+def _is_pending_expired(ls, ts, use_mono, mono):
+    pending_since = ls.get("pending_since")
+    pending_mono = ls.get("_pending_since_mono")
+    if use_mono and pending_mono is not None:
+        return (mono - pending_mono) >= LIGHT_ACK_TIMEOUT_SEC
+    return pending_since is not None and (ts - pending_since) >= LIGHT_ACK_TIMEOUT_SEC
+
+
 def record_light_feedback(node_id, status, now_ts=None, source=None, retained=False, now=None):
     """记录插座的真实状态回报，刷新在线时间并在非忽略窗口内更新开关态。"""
-    ts = time.time() if now_ts is None else now_ts
+    use_mono = now_ts is None
+    ts = time.time() if use_mono else now_ts
+    mono = time.monotonic() if use_mono else None
     with _light_lock:
         ls = light_state(node_id)
-        pending_since = ls.get("pending_since")
         was_offline = (
             ls.get("lwt_online") is False
-            or (pending_since is not None and (ts - pending_since) >= LIGHT_ACK_TIMEOUT_SEC)
+            or _is_pending_expired(ls, ts, use_mono, mono)
         )
         ls["last_feedback_at"] = ts
         ls["pending_since"] = None
+        ls["_pending_since_mono"] = None
         ls["_feedback_seq"] = ls.get("_feedback_seq", 0) + 1
         if ls.get("lwt_online") is False:
             ls["lwt_online"] = True
@@ -380,6 +432,10 @@ def record_light_feedback(node_id, status, now_ts=None, source=None, retained=Fa
             ls["reconnect_settle_until"] = max(
                 ls.get("reconnect_settle_until", 0), ts + LIGHT_RECONNECT_SETTLE_SEC
             )
+            if use_mono:
+                ls["_reconnect_settle_until_mono"] = max(
+                    ls.get("_reconnect_settle_until_mono", 0), mono + LIGHT_RECONNECT_SETTLE_SEC
+                )
     _cancel_lwt_offline_log(node_id)
     log_recovery(logger, f"light:offline:{node_id}", "✅ 节点 %s 补光灯插座已恢复在线", node_id)
     if status:
@@ -391,6 +447,8 @@ def record_light_feedback(node_id, status, now_ts=None, source=None, retained=Fa
             source=source,
             retained=retained,
             was_offline=was_offline,
+            use_mono=use_mono,
+            mono=mono,
         )
 
 
@@ -398,7 +456,9 @@ def record_light_status(node_id, data, now_ts=None, retained=False, now=None):
     """处理自研插座发来的 <topic>/status（含 MQTT LWT 遗嘱与轻量遥测）。"""
     if not isinstance(data, dict):
         return
-    ts = time.time() if now_ts is None else now_ts
+    use_mono = now_ts is None
+    ts = time.time() if use_mono else now_ts
+    mono = time.monotonic() if use_mono else None
     online = data.get("online")
     if online is False:
         with _light_lock:
@@ -409,10 +469,9 @@ def record_light_status(node_id, data, now_ts=None, retained=False, now=None):
     if online is True:
         with _light_lock:
             ls = light_state(node_id)
-            pending_since = ls.get("pending_since")
             was_offline = (
                 ls.get("lwt_online") is False
-                or (pending_since is not None and (ts - pending_since) >= LIGHT_ACK_TIMEOUT_SEC)
+                or _is_pending_expired(ls, ts, use_mono, mono)
             )
             prev_uptime = ls.get("plug_meta", {}).get("uptime_s")
             new_uptime = data.get("uptime_s")
@@ -426,11 +485,16 @@ def record_light_status(node_id, data, now_ts=None, retained=False, now=None):
             ls["lwt_online"] = True
             ls["last_feedback_at"] = ts
             ls["pending_since"] = None
+            ls["_pending_since_mono"] = None
             ls["_feedback_seq"] = ls.get("_feedback_seq", 0) + 1
             if was_offline or rebooted:
                 ls["reconnect_settle_until"] = max(
                     ls.get("reconnect_settle_until", 0), ts + LIGHT_RECONNECT_SETTLE_SEC
                 )
+                if use_mono:
+                    ls["_reconnect_settle_until_mono"] = max(
+                        ls.get("_reconnect_settle_until_mono", 0), mono + LIGHT_RECONNECT_SETTLE_SEC
+                    )
             meta = {}
             for k in ("rssi", "ip", "mode", "fw", "build", "time_valid", "schedule_valid", "uptime_s"):
                 if k in data:
@@ -451,6 +515,8 @@ def record_light_status(node_id, data, now_ts=None, retained=False, now=None):
                 rebooted=rebooted,
                 is_pulse=bool(data.get("pulse")),
                 is_autonomous=(data.get("mode") == "autonomous"),
+                use_mono=use_mono,
+                mono=mono,
             )
 
 
@@ -463,12 +529,13 @@ def light_health(node_id, now_ts=None):
       - None:  服务刚启动尚未完成首次探测
     """
     ls = light_state(node_id)
-    ts = time.time() if now_ts is None else now_ts
-    pending_since = ls.get("pending_since")
+    use_mono = now_ts is None
+    ts = time.time() if use_mono else now_ts
+    mono = time.monotonic() if use_mono else None
     last_feedback_at = ls.get("last_feedback_at")
     if ls.get("lwt_online") is False:
         online = False
-    elif pending_since is not None and (ts - pending_since) >= LIGHT_ACK_TIMEOUT_SEC:
+    elif _is_pending_expired(ls, ts, use_mono, mono):
         online = False
     elif last_feedback_at is not None:
         online = True
@@ -663,14 +730,17 @@ def set_light(node_id, on, retain=True, expect_ack=True):
     uses_mqtt = light_uses_mqtt(node_id)
     desired = "ON" if on else "OFF"
     sent_at = time.time()
+    sent_mono = time.monotonic()
     with _light_lock:
         ls = light_state(node_id)
         prev_seq = ls.get("_feedback_seq", 0)
         prev_target = ls.get("command_target")
         prev_sent_at = ls.get("command_sent_at")
+        prev_sent_mono = ls.get("_command_sent_mono")
         if uses_mqtt and ls.get("reported") != desired:
             ls["command_target"] = desired
             ls["command_sent_at"] = sent_at
+            ls["_command_sent_mono"] = sent_mono
     ok = state.hardware_manager.trigger_actuator(
         node_id, cfg.get("actuator_id", "light"),
         mqtt_client=state.global_mqtt_client, state=on, retain=retain
@@ -681,13 +751,18 @@ def set_light(node_id, on, retain=True, expect_ack=True):
             if not uses_mqtt:
                 ls["last_feedback_at"] = sent_at
                 ls["pending_since"] = None
+                ls["_pending_since_mono"] = None
                 ls["command_target"] = None
                 ls["command_sent_at"] = None
+                ls["_command_sent_mono"] = None
             elif expect_ack and ls.get("_feedback_seq", 0) == prev_seq:
-                mark_light_command_sent(node_id, now_ts=sent_at)
+                if ls.get("pending_since") is None:
+                    ls["pending_since"] = sent_at
+                    ls["_pending_since_mono"] = sent_mono
         elif ls.get("command_sent_at") == sent_at:
             ls["command_target"] = prev_target
             ls["command_sent_at"] = prev_sent_at
+            ls["_command_sent_mono"] = prev_sent_mono
     return ok
 
 
@@ -699,6 +774,7 @@ class _FillLight:
         self._actuator_id = actuator_id
         self._state = light_state(node_id)
         self._sent_at = None
+        self._sent_mono = None
         self._uses_mqtt = light_uses_mqtt(node_id)
         self.lit_confirmed = False
 
@@ -720,17 +796,21 @@ class _FillLight:
     def on(self, failsafe=FLASH_FAILSAFE_SEC):
         """点亮，最多亮 failsafe 秒（插座自己计时兜底）。可重复调用。"""
         now = time.time()
-        # 灯拍完就灭，期间插座回报的 "ON" 不代表用户开了灯
+        mono = time.monotonic()
+        # 灯拍完就灭，期间插座回报的 "ON" 不代表用户开了灯（同时记录 monotonic 防校时跳变）
         self._state["ignore_feedback_until"] = now + failsafe + FILL_LIGHT_ECHO_SEC
+        self._state["_ignore_feedback_until_mono"] = mono + failsafe + FILL_LIGHT_ECHO_SEC
         # 本地非 MQTT 继电器用 state=True 常开并在 off() 中关闭，避免 duration 阻塞拍照线程
         trigger_kwargs = {"duration": failsafe} if self._uses_mqtt else {"state": True}
         if self._trigger(**trigger_kwargs):
             self._sent_at = self._sent_at or now
+            self._sent_mono = self._sent_mono or mono
             if not self._uses_mqtt:
                 self.lit_confirmed = True
             return True
         if self._sent_at is None:
             self._state["ignore_feedback_until"] = 0
+            self._state["_ignore_feedback_until_mono"] = 0
         return False
 
     def off(self):
@@ -738,11 +818,13 @@ class _FillLight:
         if self._sent_at is None:
             return
         self._sent_at = None
+        self._sent_mono = None
         # 只在确知灯原本是关着的时候主动关。拍摄期间定时器把灯切成常亮（status
         # 变 ON）就留着；状态未知（"--"）时交给插座到时自行恢复原状（本地继电器直接关断）。
         should_turn_off = (self._state["status"] == "OFF") or (not self._uses_mqtt and self._state["status"] != "ON")
         if should_turn_off and self._trigger(state=False):
             self._state["ignore_feedback_until"] = time.time() + FILL_LIGHT_ECHO_SEC
+            self._state["_ignore_feedback_until_mono"] = time.monotonic() + FILL_LIGHT_ECHO_SEC
 
     def on_and_wait(self):
         """点亮并等插座回报"已亮"，给不会自己看画面的相机用。"""
@@ -753,7 +835,7 @@ class _FillLight:
             self.lit_confirmed = True
             time.sleep(FILL_LIGHT_SETTLE_SEC)
             return
-        sent_at, ls = self._sent_at, self._state
+        sent_at, sent_mono, ls = self._sent_at, self._sent_mono, self._state
         if self.offline:
             return
         if ls.get("last_feedback_at") is None:
@@ -762,7 +844,12 @@ class _FillLight:
             return
 
         def lit():
-            return ls.get("reported") == "ON" and ls.get("reported_at", 0) >= sent_at
+            if ls.get("reported") != "ON":
+                return False
+            rep_mono = ls.get("_reported_mono")
+            if rep_mono is not None and sent_mono is not None:
+                return rep_mono >= sent_mono
+            return ls.get("reported_at", 0) >= sent_at
 
         for attempt in range(FILL_LIGHT_ATTEMPTS):
             if attempt:
@@ -785,9 +872,8 @@ def fill_light_ready():
     返回 False 表示：需要补光但 MQTT 断开或插座已知离线。
     """
     node_id = capture_light_node()
-    cfg = light_config(node_id)
     enabled = config.global_config.get("camera", {}).get("fill_light", True)
-    if not enabled or cfg is None:
+    if not enabled or not has_loaded_light(node_id):
         return True
     if light_state(node_id)["status"] == "ON":
         return True
@@ -816,7 +902,7 @@ def fill_light_for_capture():
     node_id = capture_light_node()
     cfg = light_config(node_id)
     enabled = config.global_config.get("camera", {}).get("fill_light", True)
-    if not enabled or cfg is None or light_state(node_id)["status"] == "ON":
+    if not enabled or not has_loaded_light(node_id) or light_state(node_id)["status"] == "ON":
         yield None
         return
     if light_uses_mqtt(node_id) and not is_mqtt_connected():

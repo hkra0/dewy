@@ -106,6 +106,11 @@ import vm from 'node:vm';
     assert.equal(staticHead.status, 200);
     assert.equal(await staticHead.text(), '');
     assert.equal(staticHead.headers.get('ETag'), '"ver-42"');
+
+    // Cycle 3 Worker hardening: /api/photos/export/download always forces Cache-Control: no-store
+    const exportDlRes = await worker.fetch(new Request('https://w.test/api/photos/export/download', { headers: { 'X-Viewer-Key': 'viewer-secret' } }), env, {});
+    assert.equal(exportDlRes.status, 200);
+    assert.equal(exportDlRes.headers.get('Cache-Control'), 'no-store');
 }
 
 // 2. Frontend XSS escaping, read-only light card, silent guest history, settings start_hour=0 & load-failure guard, parseURL generalization
@@ -265,21 +270,70 @@ import vm from 'node:vm';
     apiGetCalls = 0;
     vm.runInContext("switchHistType('24h')", ctx);
     assert.equal(apiGetCalls, 0, 'switchHistType off history tab must not fetch /api/history');
+
+    // 2i. Cycle 3: renderDynamicCards(undefined, globals) still renders light card and hides prior node's camera/water blocks
+    makeEl('camera-block').classList.remove('hidden');
+    makeEl('water-block').classList.remove('hidden');
+    ctx.nodeCaps = () => ({ light: true, camera: false, pump: false, daily_photo: false });
+    ctx.globals = { lights: { greenhouse: 'ON' } };
+    vm.runInContext('renderDynamicCards(undefined, globals)', ctx);
+    assert.ok(makeEl('dynamic-cards').innerHTML.includes('id="light-card"'), 'light card must render even before sensor telemetry arrives');
+    assert.ok(makeEl('camera-block').classList.contains('hidden'), 'camera-block must be hidden when switching to camera-less node with no telemetry');
+    assert.ok(makeEl('water-block').classList.contains('hidden'), 'water-block must be hidden when switching to pump-less node with no telemetry');
+
+    // 2j. Cycle 3: togglePumpEmergencyStop ignores stale response after device switch
+    ctx.state.currentDevice = 'plant_a';
+    vm.runInContext('wateringSafety = { manual_stop: false };', ctx);
+    let resolveStop;
+    ctx.apiWaterPost = () => new Promise(r => { resolveStop = r; });
+    const stopPromise = vm.runInContext('togglePumpEmergencyStop()', ctx);
+    ctx.state.currentDevice = 'plant_b';
+    vm.runInContext('wateringSafety = { manual_stop: false };', ctx);
+    resolveStop({ ok: true, json: async () => ({ watering_safety: { manual_stop: true } }) });
+    await stopPromise;
+    assert.equal(vm.runInContext('wateringSafety.manual_stop', ctx), false, 'stale emergency-stop response from plant_a must not flip plant_b safety state');
 }
 
-// 3. Cycle 2: timeline fetchThumb deduplicates in-flight preload instead of skipping frame
+// 3. Cycle 2 + Cycle 3: timeline fetchThumb dedup & openExportModal stale-failed toast suppression
 {
     let thumbFetchCount = 0;
     let releaseThumb;
+    let toastCount = 0;
+    let exportStatusMode = 'failed';
+    const tlEls = new Map();
+    const getTlEl = (id) => {
+        if (!tlEls.has(id)) {
+            tlEls.set(id, {
+                value: '', innerText: '', alt: '', src: '', disabled: false,
+                getAttribute() { return ''; },
+                classList: {
+                    _s: new Set(['hidden']),
+                    add(c) { this._s.add(c); },
+                    remove(c) { this._s.delete(c); },
+                    toggle(c, f) { f === undefined ? (this._s.has(c) ? this._s.delete(c) : this._s.add(c)) : (f ? this._s.add(c) : this._s.delete(c)); },
+                    contains(c) { return this._s.has(c); },
+                },
+                style: {},
+            });
+        }
+        return tlEls.get(id);
+    };
     const tlCtx = vm.createContext({
         console, URL: { createObjectURL: () => 'blob:ok', revokeObjectURL() {} },
         setTimeout() {}, clearTimeout() {}, setInterval() {}, clearInterval() {},
-        document: { getElementById: () => ({ value: '', innerText: '', alt: '', src: '', getAttribute() { return ''; }, classList: { add() {}, remove() {}, toggle() {} }, style: {} }) },
+        document: { getElementById: getTlEl },
+        state: { hdModalGen: 0 },
         t: (k) => k,
-        showToast() {},
+        showToast() { toastCount++; },
         getViewerKey: () => 'v',
         nodeCaps: () => ({ daily_photo: true }),
-        apiGet: () => {
+        apiGet: (url) => {
+            if (url === '/api/photos/export/status') {
+                return Promise.resolve({
+                    ok: true,
+                    json: async () => ({ status: exportStatusMode, error: 'old boom' }),
+                });
+            }
             thumbFetchCount++;
             return new Promise(resolve => {
                 releaseThumb = () => resolve({ ok: true, blob: async () => ({}) });
@@ -302,6 +356,52 @@ import vm from 'node:vm';
     releaseThumb();
     await Promise.all([p1, p2]);
     assert.equal(vm.runInContext("tlThumbCache.get('2026-12-27')", tlCtx), 'blob:ok');
+
+    // Opening export modal with historical 'failed' job must NOT re-toast old error
+    toastCount = 0;
+    await vm.runInContext('openExportModal()', tlCtx);
+    assert.equal(toastCount, 0, 'openExportModal must not toast stale historical failed export');
 }
 
-console.log('PASS: hardening_frontend (Worker ETag/auth/502/504/HEAD/405, XSS escaping, guest history, settings 0h/poll-cancel, timeline dedup)');
+// 4. Cycle 3: plug_debug refreshPlugDebug disables buttons, clears GPIO grid, and blocks offline pin writes
+{
+    const plugEls = new Map();
+    const onlineBtns = [{ disabled: false }, { disabled: false }];
+    const getPlugEl = (id) => {
+        if (!plugEls.has(id)) {
+            plugEls.set(id, {
+                value: '12', checked: false, disabled: false, textContent: '', innerHTML: '<div>old</div>',
+                classList: { toggle() {}, add() {}, remove() {} },
+            });
+        }
+        return plugEls.get(id);
+    };
+    let postCalls = 0;
+    const plugCtx = vm.createContext({
+        console, setTimeout() {}, clearTimeout() {},
+        document: {
+            getElementById: getPlugEl,
+            querySelectorAll: () => onlineBtns,
+        },
+        state: { currentDevice: 'node_b', currentTab: 'settings' },
+        nodeCaps: () => ({ plug_maintenance: true }),
+        getWaterKey: () => 'water-secret',
+        t: (k) => k,
+        showToast() {},
+        escapeHtml: (s) => String(s),
+        apiWater: async () => ({ ok: true, status: 404, json: async () => ({}) }),
+        apiWaterPost: async () => { postCalls++; return { ok: true, json: async () => ({}) }; },
+    });
+    const plugSrc = fs.readFileSync(new URL('../js/plug_debug.js', import.meta.url), 'utf8')
+        .replace(/^import .*;\r?$/gm, '').replace(/\bexport /g, '');
+    vm.runInContext(plugSrc, plugCtx, { filename: 'js/plug_debug.js' });
+    getPlugEl('plug-firmware-upload').disabled = false;
+    vm.runInContext('refreshPlugDebug()', plugCtx);
+    assert.equal(getPlugEl('plug-firmware-upload').disabled, true, 'refreshPlugDebug must disable upload button');
+    assert.ok(onlineBtns.every(b => b.disabled), 'refreshPlugDebug must disable all [data-plug-online-only] buttons');
+    assert.equal(getPlugEl('plug-gpio-grid').innerHTML, '', 'refreshPlugDebug must clear previous node GPIO grid');
+    await vm.runInContext('plugSavePins()', plugCtx);
+    assert.equal(postCalls, 0, 'plugSavePins must not POST while plug is offline');
+}
+
+console.log('PASS: hardening_frontend (Worker + SPA Cycle 1-3 regressions)');

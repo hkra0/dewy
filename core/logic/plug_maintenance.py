@@ -10,6 +10,7 @@ from collections import deque
 import hashlib
 import hmac
 import json
+import logging
 import re
 import secrets
 import threading
@@ -18,6 +19,8 @@ import time
 import core.state as state
 from core.memory import trim_memory
 from core.logic.light import light_config, publish_light_schedule
+
+logger = logging.getLogger(__name__)
 
 MAX_FIRMWARE = 1024 * 1024  # ESP8266 4m1m layout single OTA slot ceiling
 _SCAN_CHUNK_SIZE = 65536
@@ -423,11 +426,24 @@ def _transfer(node_id, image, device, job, size=None, md5_hex=None):
                         and (time.monotonic() - last_end_sent) >= 4.0):
                     resend_end = True
             if resend_end:
-                _send(node_id, end_cmd)
-                last_end_sent = time.monotonic()
+                try:
+                    _send(node_id, end_cmd)
+                    last_end_sent = time.monotonic()
+                except RuntimeError as exc:
+                    logger.warning("插座 OTA end 重发失败（节点 %s，将在验证期内重试）: %s", node_id, exc)
+        with _condition:
+            report = _nodes.get(node_id, {}).get("report", {})
+            if job["status"] in ("succeeded", "failed"):
+                return
+            if report.get("boot") != device["boot"] and report.get("build") == job["build"]:
+                job.update(status="succeeded", error=None, finished_at=time.time())
+                return
         raise TimeoutError(f"New firmware boot was not confirmed within {confirm_timeout}s")
     except Exception as exc:
+        after_commit = False
         with _condition:
+            if job["status"] in ("succeeded", "failed"):
+                return
             after_commit = job["status"] == "rebooting"
             job.update(status="failed", error=str(exc), finished_at=time.time())
         if not after_commit:

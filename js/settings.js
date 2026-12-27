@@ -195,6 +195,7 @@ function renderWateringSafety(status = {}) {
 
 export async function togglePumpEmergencyStop() {
     if (!getWaterKey()) return;
+    const reqDev = state.currentDevice;
     const btn = document.getElementById('pump-emergency-btn');
     const bannerAction = document.getElementById('pump-safety-banner-action');
     const active = wateringSafety.manual_stop !== true;
@@ -203,11 +204,13 @@ export async function togglePumpEmergencyStop() {
     try {
         const res = await apiWaterPost('/api/water/emergency-stop', {
             active,
-            node_id: state.currentDevice,
+            node_id: reqDev,
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
-        renderWateringSafety(data.watering_safety || {});
+        if (state.currentDevice === reqDev) {
+            renderWateringSafety(data.watering_safety || {});
+        }
         if (active && data.watering_safety?.pump_off_sent === false) {
             showToast(t('pump_off_fail'), 'error');
         } else {
@@ -215,8 +218,10 @@ export async function togglePumpEmergencyStop() {
         }
     } catch (e) {
         console.error(e);
-        if (btn) btn.disabled = false;
-        if (bannerAction) bannerAction.disabled = false;
+        if (state.currentDevice === reqDev) {
+            if (btn) btn.disabled = false;
+            if (bannerAction) bannerAction.disabled = false;
+        }
         showToast(t('pump_stop_fail'), 'error');
     }
 }

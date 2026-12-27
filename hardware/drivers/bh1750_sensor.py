@@ -28,11 +28,13 @@ class Driver:
         addr_config = kwargs.get("address", "0x23")
         self.address = int(addr_config.strip(), 0) if isinstance(addr_config, str) else int(addr_config)
 
-        self.bus = smbus2.SMBus(self.port)
-
         # 0x20: One-Time High Resolution Mode (1 lx resolution, typ 120ms / max 180ms)
-        self.measure_cmd = int(kwargs.get("measure_cmd", 0x20))
+        # 在打开 /dev/i2c 之前先解析全部参数，防止非法配置抛出 ValueError 时泄漏 I2C FD
+        cmd_cfg = kwargs.get("measure_cmd", 0x20)
+        self.measure_cmd = int(cmd_cfg.strip(), 0) if isinstance(cmd_cfg, str) else int(cmd_cfg)
         self.wait_sec = float(kwargs.get("wait_sec", 0.18))
+
+        self.bus = smbus2.SMBus(self.port)
 
     def read(self):
         key = f"bh1750:read:{self.port}:{self.address}"

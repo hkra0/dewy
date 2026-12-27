@@ -1,7 +1,7 @@
 // 照片时间轴播放器与延时导出。
 import { t } from './i18n.js';
 import { showToast } from './ui.js';
-import { getViewerKey, nodeCaps } from './state.js';
+import { state, getViewerKey, nodeCaps } from './state.js';
 import { apiGet, apiViewerPost, bust } from './api.js';
 
 let tlPhotos = [];
@@ -13,7 +13,6 @@ const tlThumbCache = new Map();
 const tlFetching = new Map();
 let tlLastFetchTime = 0;
 let fullPhotoBlobUrl = null;
-let fullPhotoReqGen = 0;
 let tlVisBound = false;
 
 export function stopTimelinePlay() {
@@ -254,6 +253,7 @@ const GIF_MAX_FRAMES = 120;
 let exportPollTimer = null;
 let exportPollGen = 0;
 let exportPollErrors = 0;
+let exportModalGen = 0;
 let currentExportStatus = null;
 
 function formatFileSize(bytes) {
@@ -320,7 +320,8 @@ function updateExportCompletedUI(statusData) {
     }
 }
 
-export async function pollExportStatus() {
+export async function pollExportStatus({ fromPoll = false } = {}) {
+    const modalGen = exportModalGen;
     try {
         const res = await apiGet('/api/photos/export/status');
         if (!res.ok) return null;
@@ -330,18 +331,19 @@ export async function pollExportStatus() {
 
         const modal = document.getElementById('export-modal');
         const isModalOpen = modal && !modal.classList.contains('hidden');
+        const modalUnchanged = (modalGen === exportModalGen);
 
         if (data.status === 'running') {
-            if (isModalOpen) {
+            if (isModalOpen && modalUnchanged) {
                 showExportView('progress');
                 updateExportProgressUI(data);
             }
         } else if (data.status === 'completed') {
-            stopExportPolling();
-            if (isModalOpen) {
+            if (fromPoll) stopExportPolling();
+            if (isModalOpen && modalUnchanged) {
                 showExportView('completed');
                 updateExportCompletedUI(data);
-            } else {
+            } else if (fromPoll) {
                 showToast(t('export_completed_toast'), 'success');
                 if ('Notification' in window && Notification.permission === 'granted') {
                     new Notification(t('export_notif_title'), {
@@ -350,15 +352,18 @@ export async function pollExportStatus() {
                 }
             }
         } else if (data.status === 'failed') {
-            stopExportPolling();
-            if (isModalOpen) {
+            if (fromPoll) stopExportPolling();
+            if (isModalOpen && modalUnchanged) {
                 showExportView('form');
             }
-            showToast(t('export_fail', { msg: data.error || 'Unknown error' }), 'error');
+            // 仅在轮询观察到本次任务失败时弹错，避免每次打开导出弹窗都重复弹历史旧错误
+            if (fromPoll) {
+                showToast(t('export_fail', { msg: data.error || 'Unknown error' }), 'error');
+            }
         } else {
             // idle
-            stopExportPolling();
-            if (isModalOpen) {
+            if (fromPoll) stopExportPolling();
+            if (isModalOpen && modalUnchanged) {
                 showExportView('form');
             }
         }
@@ -378,7 +383,7 @@ export function startExportPolling() {
         if (gen !== exportPollGen) return;
         exportPollTimer = setTimeout(async () => {
             if (gen !== exportPollGen) return;
-            const data = await pollExportStatus();
+            const data = await pollExportStatus({ fromPoll: true });
             if (gen !== exportPollGen) return;
             if (!data) {
                 exportPollErrors++;
@@ -412,19 +417,21 @@ export async function openExportModal() {
     const modal = document.getElementById('export-modal');
     if (!modal) return;
 
+    const myGen = ++exportModalGen;
     modal.classList.remove('hidden');
 
-    // 若浏览器支持通知且尚未决定，静默请求授权
-    if ('Notification' in window && Notification.permission === 'default') {
-        Notification.requestPermission().catch(() => {});
+    // 若浏览器支持通知且尚未决定，静默请求授权（兼容旧版 Safari 回调式 API 返回 undefined）
+    if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'default') {
+        try { Promise.resolve(Notification.requestPermission()).catch(() => {}); } catch {}
     }
 
     // 默认速度重置为 4 FPS
     const speedSelect = document.getElementById('export-speed-select');
     if (speedSelect && !speedSelect.value) speedSelect.value = "4";
 
-    // 检查当前后端任务状态
-    const statusData = await pollExportStatus();
+    // 检查当前后端任务状态（不带 fromPoll，防止重放历史错误提示或误发后台完成通知）
+    const statusData = await pollExportStatus({ fromPoll: false });
+    if (myGen !== exportModalGen || modal.classList.contains('hidden')) return;
     if (statusData && statusData.status === 'running') {
         showExportView('progress');
         updateExportProgressUI(statusData);
@@ -438,6 +445,7 @@ export async function openExportModal() {
 }
 
 export function closeExportModal() {
+    exportModalGen++;
     const modal = document.getElementById('export-modal');
     if (modal) modal.classList.add('hidden');
 }
@@ -448,6 +456,7 @@ export function onExportFormatChange() {
 
 export async function submitExport() {
     if (!tlPhotos || tlPhotos.length === 0) return;
+    exportModalGen++;
 
     const format = document.querySelector('input[name="export-format"]:checked')?.value || 'mp4';
     const quality = document.querySelector('input[name="export-quality"]:checked')?.value || 'hd';
@@ -561,6 +570,7 @@ export async function downloadLatestExport() {
 }
 
 export function resetExportForm() {
+    exportModalGen++;
     showExportView('form');
 }
 
@@ -585,7 +595,7 @@ export const exportTimelineGIF = openExportModal;
 export async function viewFullPhoto() {
     if (!tlPhotos || tlPhotos.length === 0 || tlCurrentIdx < 0 || tlCurrentIdx >= tlPhotos.length) return;
     const photo = tlPhotos[tlCurrentIdx];
-    const reqGen = ++fullPhotoReqGen;
+    const reqGen = ++state.hdModalGen;
     const modal = document.getElementById('hd-modal');
     const loader = document.getElementById('hd-loader');
     const statusText = document.getElementById('hd-status');
@@ -594,6 +604,8 @@ export async function viewFullPhoto() {
 
     if (tlPlaying) toggleTimelinePlay();
 
+    hdImg.onload = null;
+    hdImg.onerror = null;
     modal.style.display = 'flex';
     hdImg.style.display = 'none';
     hdTs.classList.add('hidden');
@@ -605,12 +617,12 @@ export async function viewFullPhoto() {
     try {
         const ver = getPhotoVersion(photo);
         const res = await apiGet(`/api/photos/${photo.date}?thumb=0${ver ? '&v=' + ver : ''}`);
-        if (reqGen !== fullPhotoReqGen || modal.style.display !== 'flex') return;
+        if (reqGen !== state.hdModalGen || modal.style.display !== 'flex') return;
         if (!res.ok) throw new Error('failed to load full photo');
         const blob = await res.blob();
-        if (reqGen !== fullPhotoReqGen || modal.style.display !== 'flex') return;
+        if (reqGen !== state.hdModalGen || modal.style.display !== 'flex') return;
         hdImg.onload = () => {
-            if (reqGen !== fullPhotoReqGen || modal.style.display !== 'flex') return;
+            if (reqGen !== state.hdModalGen || modal.style.display !== 'flex') return;
             statusText.style.display = 'none';
             loader.style.display = 'none';
             hdImg.style.display = 'block';
@@ -618,7 +630,7 @@ export async function viewFullPhoto() {
             hdTs.classList.remove('hidden');
         };
         hdImg.onerror = () => {
-            if (reqGen !== fullPhotoReqGen || modal.style.display !== 'flex') return;
+            if (reqGen !== state.hdModalGen || modal.style.display !== 'flex') return;
             loader.style.display = 'none';
             statusText.style.display = 'block';
             statusText.innerText = t('fail_hd');
@@ -628,7 +640,7 @@ export async function viewFullPhoto() {
         fullPhotoBlobUrl = URL.createObjectURL(blob);
         hdImg.src = fullPhotoBlobUrl;
     } catch (e) {
-        if (reqGen !== fullPhotoReqGen || modal.style.display !== 'flex') return;
+        if (reqGen !== state.hdModalGen || modal.style.display !== 'flex') return;
         loader.style.display = 'none';
         statusText.style.display = 'block';
         statusText.innerText = t('fail_hd');

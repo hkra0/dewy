@@ -43,27 +43,42 @@
 #endif
 
 #include "temperature_alarm.h"
+#include <atomic>
 #include <errno.h>
 #include <esp_netif.h>
+#include <esp_sntp.h>
 #include <esp_task_wdt.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
+#include <freertos/semphr.h>
 #include <freertos/task.h>
-#include <lwip/apps/sntp.h>
 #include <lwip/dns.h>
+#include <lwip/priv/tcpip_priv.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 class BudgetWiFiClient : public WiFiClient {
 public:
     int connect(IPAddress ip,uint16_t port) override { return WiFiClient::connect(ip,port,250); }
+    // PubSubClient::connect()/readByte() 会在无数据时自旋等待；在 ESP32 上 yield() 不让出给低优先级 IDLE0，
+    // 这里在无可读字节时喂狗并让出 1 tick，彻底避免 Core 0 IDLE0 看门狗复位。
+    int available() override {
+        int n=WiFiClient::available();
+        if(n==0) {
+            esp_task_wdt_reset();
+            vTaskDelay(1);
+        }
+        return n;
+    }
     // 默认 WiFiClient::write() 最多阻塞 10s（10x1s select），超过默认 5s 任务看门狗。
-    // 这里把单次发送总预算钳在 1s 内并按 200ms 步进，保证弱网/半开连接绝不触发看门狗复位。
+    // 这里把单次发送总预算钳在 1s 内并按 200ms 步进；若未写完立即 stop() 关闭半截流，
+    // 防止 PubSubClient::connect()/loop() 忽略返回值把残缺 MQTT 控制包留在打开的连接上。
     size_t write(const uint8_t* buf,size_t size) override {
         const int sfd=fd();
-        if(!_connected || sfd<0 || !buf || size==0) return 0;
+        if(!_connected || sfd<0 || sfd>=FD_SETSIZE || !buf || size==0) return 0;
         size_t sent=0;
         const uint32_t deadline=millis()+1000UL;
         while(sent<size) {
+            esp_task_wdt_reset();
             int32_t rem=int32_t(deadline-millis());
             if(rem<=0) break;
             fd_set wset;
@@ -78,66 +93,87 @@ public:
             ssize_t n=send(sfd,buf+sent,size-sent,MSG_DONTWAIT);
             if(n>0) {
                 sent+=size_t(n);
-            } else if(n<0 && errno!=EAGAIN && errno!=EWOULDBLOCK) {
+            } else if(n==0 || errno==EAGAIN || errno==EWOULDBLOCK) {
+                vTaskDelay(pdMS_TO_TICKS(5));
+            } else {
                 stop();
                 break;
             }
         }
+        if(sent<size) stop();
         return sent;
     }
     using WiFiClient::write;
 };
 struct BoundedDnsState {
-    volatile uint32_t addr=0;
-    volatile bool done=true;
-    volatile bool in_flight=false;
+    SemaphoreHandle_t sem=nullptr;
+    std::atomic<uint32_t> addr{0};
+    std::atomic<bool> in_flight{false}; // 仅在 lwIP tcpip_thread (tiT) 串行读写
 };
 static BoundedDnsState g_dns{};
+struct DnsApiCall {
+    struct tcpip_api_call_data call;
+    const char* host;
+    uint32_t immediate_addr;
+    bool wait_needed;
+};
 static void bounded_dns_cb(const char*,const ip_addr_t* ipaddr,void* arg) {
     auto* st=static_cast<BoundedDnsState*>(arg);
-    st->addr=(ipaddr && IP_IS_V4(ipaddr)) ? ip_2_ip4(ipaddr)->addr : 0u;
-    st->done=true;
-    st->in_flight=false;
+    uint32_t ip4=(ipaddr && IP_IS_V4(ipaddr)) ? ip_2_ip4(ipaddr)->addr : 0u;
+    st->addr.store(ip4,std::memory_order_release);
+    st->in_flight.store(false,std::memory_order_release);
+    if(st->sem) xSemaphoreGive(st->sem);
 }
-// 有界 DNS 解析：WiFi.hostByName 最长阻塞 15s 会触发 5s TWDT 复位；
-// 这里使用静态状态 + 20ms 轮询并在等待期间喂狗，超时上限 1500ms。
-static bool resolve_host_bounded(const char* host,IPAddress& out,uint32_t timeout_ms) {
-    if(!host || !host[0]) return false;
-    if(out.fromString(host)) return out!=IPAddress(0,0,0,0);
-    if(g_dns.in_flight) {
-        uint32_t start=millis();
-        while(g_dns.in_flight && uint32_t(millis()-start)<timeout_ms) {
-            esp_task_wdt_reset();
-            vTaskDelay(pdMS_TO_TICKS(20));
-        }
-        if(g_dns.in_flight) return false;
-        out=IPAddress(g_dns.addr);
-        return out!=IPAddress(0,0,0,0);
+static err_t dns_start_on_tcpip(struct tcpip_api_call_data* raw) {
+    auto* req=reinterpret_cast<DnsApiCall*>(raw);
+    req->immediate_addr=0;
+    req->wait_needed=false;
+    if(g_dns.in_flight.load(std::memory_order_relaxed)) {
+        req->wait_needed=true;
+        return ERR_INPROGRESS;
     }
+    if(g_dns.sem) xSemaphoreTake(g_dns.sem,0);
+    g_dns.addr.store(0u,std::memory_order_relaxed);
     ip_addr_t addr{};
-    g_dns.addr=0;
-    g_dns.done=false;
-    g_dns.in_flight=true;
-    err_t err=dns_gethostbyname_addrtype(host,&addr,&bounded_dns_cb,&g_dns,LWIP_DNS_ADDRTYPE_IPV4);
+    err_t err=dns_gethostbyname_addrtype(req->host,&addr,&bounded_dns_cb,&g_dns,LWIP_DNS_ADDRTYPE_IPV4);
     if(err==ERR_OK) {
-        g_dns.in_flight=false;
-        g_dns.done=true;
-        out=IP_IS_V4(&addr) ? IPAddress(ip_2_ip4(&addr)->addr) : IPAddress(0,0,0,0);
+        req->immediate_addr=IP_IS_V4(&addr) ? ip_2_ip4(&addr)->addr : 0u;
+        return ERR_OK;
+    }
+    if(err==ERR_INPROGRESS) {
+        g_dns.in_flight.store(true,std::memory_order_release);
+        req->wait_needed=true;
+        return ERR_INPROGRESS;
+    }
+    return err;
+}
+// 线程安全的有界 DNS 解析：ESP32 Arduino 未开启 LWIP_TCPIP_CORE_LOCKING，
+// 必须通过 tcpip_api_call() 将 dns_gethostbyname_addrtype 派发到 tcpip_thread (tiT)，
+// 再用二值信号量按 20ms 步进等待并喂狗，单次上限 1500ms。
+static bool resolve_host_bounded(const char* host,IPAddress& out,uint32_t timeout_ms) {
+    if(!host || !host[0] || !g_dns.sem) return false;
+    if(out.fromString(host)) return out!=IPAddress(0,0,0,0);
+    DnsApiCall req{};
+    req.host=host;
+    err_t err=tcpip_api_call(&dns_start_on_tcpip,&req.call);
+    if(err==ERR_OK) {
+        out=IPAddress(req.immediate_addr);
         return out!=IPAddress(0,0,0,0);
     }
-    if(err!=ERR_INPROGRESS) {
-        g_dns.in_flight=false;
-        g_dns.done=true;
-        return false;
-    }
+    if(err!=ERR_INPROGRESS || !req.wait_needed) return false;
     uint32_t start=millis();
-    while(!g_dns.done && uint32_t(millis()-start)<timeout_ms) {
+    while(uint32_t(millis()-start)<timeout_ms) {
         esp_task_wdt_reset();
-        vTaskDelay(pdMS_TO_TICKS(20));
+        if(xSemaphoreTake(g_dns.sem,pdMS_TO_TICKS(20))==pdTRUE) {
+            out=IPAddress(g_dns.addr.load(std::memory_order_acquire));
+            return out!=IPAddress(0,0,0,0);
+        }
+        if(!g_dns.in_flight.load(std::memory_order_acquire)) {
+            out=IPAddress(g_dns.addr.load(std::memory_order_acquire));
+            return out!=IPAddress(0,0,0,0);
+        }
     }
-    if(!g_dns.done) return false;
-    out=IPAddress(g_dns.addr);
-    return out!=IPAddress(0,0,0,0);
+    return false;
 }
 static BudgetWiFiClient espClient;
 static PubSubClient client(espClient);
@@ -212,14 +248,14 @@ static void network_task(void*) {
                 MDNS.end();
                 MDNS.begin(MQTT_CLIENT_ID);
                 if(!ntpConfigured) {
-                    // 仅配置 SNTP，不调用 configTzTime()（后者会在后台核并发改写 TZ 环境变量）；
-                    // TZ 已在 setup() 单线程阶段设置完成。
+                    // 使用线程安全的 esp_sntp_*（经 tcpip_thread 串行化），且不调用 configTzTime()
+                    // 避免并发改写 TZ 环境变量；TZ 已在 setup() 单线程阶段设置完成。
                     esp_netif_init();
-                    if(sntp_enabled()) sntp_stop();
-                    sntp_setoperatingmode(SNTP_OPMODE_POLL);
-                    sntp_setservername(0,const_cast<char*>(DEWY_NTP_SERVER_1));
-                    sntp_setservername(1,const_cast<char*>(DEWY_NTP_SERVER_2));
-                    sntp_init();
+                    if(esp_sntp_enabled()) esp_sntp_stop();
+                    esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
+                    esp_sntp_setservername(0,DEWY_NTP_SERVER_1);
+                    esp_sntp_setservername(1,DEWY_NTP_SERVER_2);
+                    esp_sntp_init();
                     ntpConfigured=true;
                 }
                 wasWifi=true;
@@ -241,10 +277,11 @@ static void network_task(void*) {
                 }
             }
             if(!client.connected() && MQTT_HOST[0]!='\0' && uint32_t(now-retry)>=backoff) {
-                retry=now; IPAddress ip;
+                IPAddress ip;
                 bool found=ip.fromString(MQTT_HOST);
                 if(!found) { ip=MDNS.queryHost(MQTT_HOST,250); found=ip!=IPAddress(0,0,0,0); }
                 if(!found) { found=resolve_host_bounded(MQTT_HOST,ip,1500); }
+                esp_task_wdt_reset();
                 if(found) {
                     client.setServer(ip,MQTT_PORT);
                     if(client.connect(MQTT_CLIENT_ID)) {
@@ -263,18 +300,23 @@ static void network_task(void*) {
                         }
                     } else backoff=std::min(backoff*2,30000u);
                 } else backoff=std::min(backoff*2,30000u);
+                // 在尝试结束后刷新 retry，防止 DNS/connect 耗尽整个初始退避窗口
+                retry=millis();
             }
             if(client.connected()) {
+                esp_task_wdt_reset();
                 client.loop();
                 if(configPending && publish(MQTT_CONFIG_TOPIC "/state",cfg.text,true)) configPending=false;
                 if(dataPending && publish(MQTT_DATA_TOPIC,latest.text)) dataPending=false;
             }
         }
+        esp_task_wdt_reset();
         maintenance_tick(client.connected());
         vTaskDelay(pdMS_TO_TICKS(10));
     }
 }
 void network_init() {
+    g_dns.sem=xSemaphoreCreateBinary();
     maintenance_set_transport([](const char* topic,const char* text,bool retain) {
         return publish(topic,text,retain);
     });

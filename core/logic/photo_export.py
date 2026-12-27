@@ -426,6 +426,9 @@ def start_async_export(
         if os.path.exists(output_path) and os.path.getsize(output_path) > 0:
             file_size = os.path.getsize(output_path)
             with _task_lock:
+                # 规划期间可能已有并发请求启动了后台导出，必须二次复查，避免覆写 running 破坏单 ffmpeg 互斥
+                if _export_state["status"] == "running":
+                    return None
                 _export_state["status"] = "completed"
                 _export_state["file_path"] = output_path
                 _export_state["filename"] = output_filename

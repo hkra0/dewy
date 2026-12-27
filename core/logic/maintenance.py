@@ -9,6 +9,7 @@ from collections import deque
 import hashlib
 import hmac
 import json
+import logging
 import re
 import secrets
 import threading
@@ -16,6 +17,8 @@ import time
 
 import core.state as state
 from core.memory import trim_memory
+
+logger = logging.getLogger(__name__)
 
 MAX_FIRMWARE = 4 * 1024 * 1024
 _SCAN_CHUNK_SIZE = 65536
@@ -289,11 +292,15 @@ def _transfer(node, image, device, job, size=None, md5_hex=None):
         # End ACK can be lost as the node restarts; a verified new boot is decisive.
         with _condition:
             job["status"] = "rebooting"
-        _send(node, {**common, "op": "end", "build": job["build"]})
+        end_cmd = {**common, "op": "end", "build": job["build"]}
+        _send(node, end_cmd)
+        last_end_sent = time.monotonic()
         deadline = time.monotonic() + BOOT_CONFIRM_TIMEOUT
         while time.monotonic() < deadline:
             cmd_to_send = None
             with _condition:
+                if job["status"] in ("succeeded", "failed"):
+                    return
                 report = _nodes[node]["report"]
                 if _reconcile_result(job, report):
                     return
@@ -305,20 +312,40 @@ def _transfer(node, image, device, job, size=None, md5_hex=None):
                 if report.get("session") == job["id"] and report.get("error"):
                     raise RuntimeError(report["error"])
             if cmd_to_send is not None:
-                # 在释放 _condition 后发送 MQTT，避免阻塞同锁上的心跳/状态读取
-                _send(node, cmd_to_send)
+                # 在释放 _condition 后发送 MQTT，避免阻塞同锁上的心跳/状态读取；
+                # 提交后遇到瞬时 MQTT 断连不能中止验证循环，否则健康新固件会因收不到 confirm 而回滚。
+                try:
+                    _send(node, cmd_to_send)
+                except RuntimeError as exc:
+                    logger.warning("OTA confirm 发送失败（节点 %s，将在验证期内重试）: %s", node, exc)
                 with _condition:
-                    if _reconcile_result(job, _nodes[node]["report"]):
+                    if job["status"] in ("succeeded", "failed") or _reconcile_result(job, _nodes[node]["report"]):
                         return
-            # Retry commit if its MQTT delivery was lost.
+            # Retry commit if its MQTT delivery was lost (throttled to >= 3s so serial logs don't flood).
             with _condition:
                 _condition.wait(3)
-                should_retry_end = (_nodes[node]["report"].get("boot") == device["boot"])
+                if job["status"] in ("succeeded", "failed") or _reconcile_result(job, _nodes[node]["report"]):
+                    return
+                should_retry_end = (
+                    job["status"] == "rebooting"
+                    and _nodes[node]["report"].get("boot") == device["boot"]
+                    and (time.monotonic() - last_end_sent) >= 3.0
+                )
             if should_retry_end:
-                _send(node, {**common, "op": "end", "build": job["build"]})
+                try:
+                    _send(node, end_cmd)
+                    last_end_sent = time.monotonic()
+                except RuntimeError as exc:
+                    logger.warning("OTA end 重发失败（节点 %s，将在验证期内重试）: %s", node, exc)
+        with _condition:
+            if job["status"] in ("succeeded", "failed") or _reconcile_result(job, _nodes[node]["report"]):
+                return
         raise TimeoutError("Boot/rollback outcome is unconfirmed; inspect current build and connectivity before retrying")
     except Exception as exc:
+        after_commit = False
         with _condition:
+            if job["status"] in ("succeeded", "failed"):
+                return
             after_commit = job["status"] in ("rebooting", "verifying")
             job["status"] = "failed"
             job["error"] = str(exc)

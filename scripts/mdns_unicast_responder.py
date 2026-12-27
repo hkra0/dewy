@@ -175,7 +175,8 @@ def main():
 
     sock.bind(("", MDNS_PORT))
     sock.settimeout(15.0)
-    joined_ip = _join_multicast(sock, pi_ip)
+    joined_ip = _join_multicast(sock, pi_ip) if pi_ip else None
+    join_failed_logged = False
 
     logger.info(
         "Dewy mDNS Unicast Helper started on %s:%d for %s.local -> %s",
@@ -189,11 +190,23 @@ def main():
     while True:
         try:
             now = time.monotonic()
-            if now - last_refresh >= 60.0 or not pi_ip or joined_ip is None:
+            # 省电模式或断网无 IP 时按 15s 周期重试，避免被本机 lo 包唤醒后高频轮询与刷盘警告日志
+            refresh_sec = 60.0 if (pi_ip and joined_ip) else 15.0
+            if now - last_refresh >= refresh_sec:
                 new_ip = _get_iface_ip(TARGET_IFACE)
-                if new_ip != pi_ip or joined_ip is None:
+                if new_ip != pi_ip or (new_ip is not None and joined_ip is None):
                     _drop_multicast(sock, joined_ip)
-                    joined_ip = _join_multicast(sock, new_ip)
+                    if new_ip is not None:
+                        joined_ip = _join_multicast(sock, new_ip)
+                        if joined_ip is None:
+                            if not join_failed_logged:
+                                logger.warning("mDNS multicast join unavailable for %s; will retry silently", new_ip)
+                                join_failed_logged = True
+                        else:
+                            join_failed_logged = False
+                    else:
+                        joined_ip = None
+                        join_failed_logged = False
                     if new_ip != pi_ip:
                         logger.info("mDNS IP updated: %s -> %s", pi_ip or "none", new_ip or "none")
                     pi_ip = new_ip

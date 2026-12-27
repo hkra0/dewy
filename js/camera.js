@@ -93,6 +93,7 @@ export async function fetchImage(forceLive = false) {
 export async function fetchHDImage() {
     if (!getViewerKey() || state.isHDSyncing) return;
 
+    const reqGen = ++state.hdModalGen;
     const modal = document.getElementById('hd-modal');
     const hdImg = document.getElementById('hd-img');
     const statusText = document.getElementById('hd-status');
@@ -142,13 +143,16 @@ export async function fetchHDImage() {
 
     try {
         const res = await apiGet(bust('/api/image?live=true&hq=true'));
+        if (reqGen !== state.hdModalGen || modal.style.display !== 'flex') return;
 
         if (!res.ok) throw new Error('capture failed');
 
         const timestamp = res.headers.get('X-Image-Timestamp');
         const liveBlob = await res.blob();
+        if (reqGen !== state.hdModalGen || modal.style.display !== 'flex') return;
 
         hdImg.onload = () => {
+            if (reqGen !== state.hdModalGen || modal.style.display !== 'flex') return;
             statusText.style.display = 'none';
             loader.style.display = 'none';
             hdImg.style.display = 'block';
@@ -161,6 +165,7 @@ export async function fetchHDImage() {
             }
         };
         hdImg.onerror = () => {
+            if (reqGen !== state.hdModalGen || modal.style.display !== 'flex') return;
             loader.style.display = 'none';
             statusText.style.display = 'block';
             statusText.innerText = t('fail_hd');
@@ -172,6 +177,7 @@ export async function fetchHDImage() {
         hdImg.src = sessionHDSrc;
 
     } catch (e) {
+        if (reqGen !== state.hdModalGen || modal.style.display !== 'flex') return;
         loader.style.display = 'none';
         statusText.style.display = 'block';
         statusText.innerText = t('fail_hd');
@@ -181,7 +187,16 @@ export async function fetchHDImage() {
     }
 }
 
-export function closeHD() { document.getElementById('hd-modal').style.display = 'none'; }
+export function closeHD() {
+    state.hdModalGen++;
+    const hdImg = document.getElementById('hd-img');
+    if (hdImg) {
+        hdImg.onload = null;
+        hdImg.onerror = null;
+    }
+    const modal = document.getElementById('hd-modal');
+    if (modal) modal.style.display = 'none';
+}
 
 /** 弹窗的 Esc 与点击背景关闭。
  *
