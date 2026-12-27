@@ -51,7 +51,9 @@ def get_conn():
     """获取一个受锁保护、自动提交/回滚/关闭的可重入连接。
 
     - 单层调用：打开连接并设置内存与 WAL 友好的 PRAGMA（cache_size=-512、
-      mmap_size=0、synchronous=NORMAL、busy_timeout=5000），退出时提交并关闭。
+      mmap_size=0、temp_store=MEMORY、synchronous=NORMAL、busy_timeout=5000），退出时提交并关闭。
+      显式设置 temp_store=MEMORY 可避免 Debian/RPi OS 默认 TEMP_STORE=1 将 GROUP BY/ORDER BY
+      临时 B-tree 写到 SD 卡的 /var/tmp（ext4），消除只读查询产生的磁盘元数据磨损并显著提速。
     - 嵌套调用（同一锁内、同一 DB_FILE）：复用外层连接与事务，减少 /api/history
       等组合查询重复建连与解析 schema 的开销。
     """
@@ -70,6 +72,7 @@ def get_conn():
         try:
             conn.execute("PRAGMA cache_size = -512")
             conn.execute("PRAGMA mmap_size = 0")
+            conn.execute("PRAGMA temp_store = MEMORY")
             conn.execute("PRAGMA synchronous = NORMAL")
             conn.execute("PRAGMA busy_timeout = 5000")
             _active_conn, _active_depth, _active_db_file = conn, 1, state.DB_FILE
@@ -138,6 +141,9 @@ def init_db():
             )
         ''')
         conn.execute('CREATE INDEX IF NOT EXISTS idx_node_data_query ON node_data (node_id, is_anomaly, timestamp)')
+        # (node_id, timestamp) 索引支撑含 (is_anomaly=0 OR is_anomaly IS NULL) 的时间窗范围扫描，
+        # 避免 SQLite 退化为扫描该节点全部历史行。
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_node_data_node_ts ON node_data (node_id, timestamp)')
         conn.execute('CREATE INDEX IF NOT EXISTS idx_watering_log_node ON watering_log (node_id, timestamp)')
         # 水泵安全状态必须跨服务重启保留。人工急停和传感器联锁分开存：
         # 自动恢复只能清后者，绝不能替用户解除人工急停。
@@ -175,6 +181,8 @@ def init_db():
             )
         ''')
         conn.execute('CREATE INDEX IF NOT EXISTS idx_node_metrics_query ON node_metrics (node_id, key, timestamp)')
+        # (node_id, timestamp) 索引支撑不带 key 条件的 24h/7d/daily 指标时间窗范围扫描。
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_node_metrics_node_ts ON node_metrics (node_id, timestamp)')
 
         # ---- 轻量级 schema 迁移 ----
         # CREATE TABLE IF NOT EXISTS 不会给已存在的表加新列。

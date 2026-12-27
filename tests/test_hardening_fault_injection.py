@@ -1111,5 +1111,46 @@ class Cycle3RegressionFaultTest(unittest.TestCase):
             plug_maintenance._jobs.clear()
 
 
+class DatabaseTempStoreAndRangeIndexTest(unittest.TestCase):
+    """验证 SQLite temp_store=MEMORY（消除 /var/tmp SD 写入）与时间窗范围扫描索引。"""
+
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.orig_db = state_stub.DB_FILE
+        state_stub.DB_FILE = os.path.join(self.tmpdir.name, "test_perf.db")
+        real_db.init_db()
+
+    def tearDown(self):
+        state_stub.DB_FILE = self.orig_db
+        self.tmpdir.cleanup()
+
+    def test_get_conn_uses_memory_temp_store_and_time_range_indexes(self):
+        with real_db.get_conn() as conn:
+            self.assertEqual(conn.execute("PRAGMA temp_store").fetchone()[0], 2)
+            indexes = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+            self.assertIn("idx_node_data_node_ts", indexes)
+            self.assertIn("idx_node_metrics_node_ts", indexes)
+
+            plan_nd = " ".join(
+                r[3] for r in conn.execute(
+                    "EXPLAIN QUERY PLAN SELECT timestamp, temperature FROM node_data "
+                    "WHERE node_id='main' AND (is_anomaly = 0 OR is_anomaly IS NULL) "
+                    "AND timestamp >= datetime('now', '-24 hours') ORDER BY timestamp ASC"
+                )
+            )
+            self.assertIn("idx_node_data_node_ts", plan_nd)
+            self.assertIn("timestamp>", plan_nd)
+
+            plan_nm = " ".join(
+                r[3] for r in conn.execute(
+                    "EXPLAIN QUERY PLAN SELECT timestamp, key, value FROM node_metrics "
+                    "WHERE node_id='aqua' AND timestamp >= datetime('now', '-24 hours') ORDER BY timestamp ASC"
+                )
+            )
+            self.assertIn("idx_node_metrics_node_ts", plan_nm)
+            self.assertIn("timestamp>", plan_nm)
+            self.assertNotIn("USE TEMP B-TREE FOR ORDER BY", plan_nm)
+
+
 if __name__ == "__main__":
     unittest.main()
