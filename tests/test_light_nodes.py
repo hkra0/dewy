@@ -682,6 +682,51 @@ class PhysicalPlugManualOverrideTest(unittest.TestCase):
         self.assertFalse(light.light_state("main")["manual_override"])
         self.assertEqual(light.light_state("main")["status"], "OFF")
 
+    def test_offline_photo_window_sent_only_to_camera_node_and_refreshed_on_connect(self):
+        self.hm.has_any_camera.return_value = True
+        self.hm.camera_node_id.return_value = "main"
+        config.global_config["auto_light"]["main"]["enabled"] = False
+        config.global_config["camera"] = {"fill_light": True}
+        config.global_config["daily_photo"] = {"enabled": True, "hour": 10}
+
+        # main（相机节点）即使关闭日常定时补光，仍收到 09:56–10:04 离线拍照补光窗口
+        self.mqtt.publish.reset_mock()
+        self.assertTrue(light.publish_light_schedule("main"))
+        main_topic, main_raw = self.mqtt.publish.call_args.args[:2]
+        self.assertEqual(main_topic, "main_t/schedule")
+        main_sched = json.loads(main_raw)
+        self.assertFalse(main_sched["enabled"])
+        self.assertTrue(main_sched["photo_enabled"])
+        self.assertEqual((main_sched["photo_on_min"], main_sched["photo_off_min"]), (596, 604))
+
+        # aqua（非相机节点）绝不收到离线拍照补光窗口
+        self.mqtt.publish.reset_mock()
+        self.assertTrue(light.publish_light_schedule("aqua"))
+        aqua_sched = json.loads(self.mqtt.publish.call_args.args[1])
+        self.assertFalse(aqua_sched["photo_enabled"])
+
+        # 午夜 0 点跨日窗口：23:56–00:04
+        config.global_config["daily_photo"]["hour"] = 0
+        self.assertEqual(light.offline_photo_light_window("main"), (1436, 4))
+
+        # 关闭每日照片或关闭拍照补光或无相机时不启用离线拍照窗口
+        config.global_config["daily_photo"]["enabled"] = False
+        self.assertIsNone(light.offline_photo_light_window("main"))
+        config.global_config["daily_photo"]["enabled"] = True
+        config.global_config["camera"]["fill_light"] = False
+        self.assertIsNone(light.offline_photo_light_window("main"))
+        config.global_config["camera"]["fill_light"] = True
+        self.hm.has_any_camera.return_value = False
+        self.assertIsNone(light.offline_photo_light_window("main"))
+        self.hm.has_any_camera.return_value = True
+
+        # 插座重连回报 source="connect" 时立刻补推带最新 epoch 的 schedule
+        self.mqtt.publish.reset_mock()
+        self._send_msg("main_t", {"information": "f1", "source": "connect"})
+        sched_calls = [c for c in self.mqtt.publish.call_args_list if c.args[0] == "main_t/schedule"]
+        self.assertEqual(len(sched_calls), 1)
+        self.assertTrue(sched_calls[0].kwargs.get("retain"))
+
 
 if __name__ == "__main__":
     unittest.main()

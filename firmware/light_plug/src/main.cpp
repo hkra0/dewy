@@ -50,8 +50,8 @@ void setup() {
         if (crash_streak >= plug::kBootLoopThreshold) {
             g_safe_mode = true;
         } else {
-            // 软重启恢复原继电器状态与连续时钟，既不闪灯也不丢离线定时
-            g_ctrl.restore_from_rtc(rtc, millis(), 2);
+            // 软重启恢复原继电器状态与连续时钟（实测单次软重启漏计 ~0.7–0.8s，取 1s 最准）
+            g_ctrl.restore_from_rtc(rtc, millis(), 1);
         }
     } else {
         // 物理冷启动：默认关灯（OFF），清空旧 RTC 状态

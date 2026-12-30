@@ -238,6 +238,11 @@ static bool publish_config_report(const PlugTelemetry& tel,
         sc["on_min"] = tel.schedule.on_min;
         sc["off_min"] = tel.schedule.off_min;
         sc["tz_offset"] = tel.schedule.tz_offset;
+        if (tel.schedule.photo_enabled) {
+            sc["photo_en"] = true;
+            sc["photo_on"] = tel.schedule.photo_on_min;
+            sc["photo_off"] = tel.schedule.photo_off_min;
+        }
     }
     JsonObject pins = doc["pins"].to<JsonObject>();
     pins["relay_pin"] = tel.pins.relay_pin;

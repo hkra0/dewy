@@ -165,6 +165,17 @@ void storage_load_schedule(plug::ScheduleConfig& sched) {
     sched.on_min = on_min;
     sched.off_min = off_min;
     sched.tz_offset = doc["tz_offset"] | 28800;
+
+    bool photo_en = doc["photo_enabled"] | false;
+    uint16_t photo_on = doc["photo_on_min"] | 716;
+    uint16_t photo_off = doc["photo_off_min"] | 724;
+    if (photo_en && photo_on < 1440 && photo_off < 1440 && photo_on != photo_off) {
+        sched.photo_enabled = true;
+        sched.photo_on_min = photo_on;
+        sched.photo_off_min = photo_off;
+    } else {
+        sched.photo_enabled = false;
+    }
 }
 
 bool storage_save_schedule(const plug::ScheduleConfig& sched) {
@@ -174,6 +185,9 @@ bool storage_save_schedule(const plug::ScheduleConfig& sched) {
     doc["on_min"] = sched.on_min;
     doc["off_min"] = sched.off_min;
     doc["tz_offset"] = sched.tz_offset;
+    doc["photo_enabled"] = sched.photo_enabled;
+    doc["photo_on_min"] = sched.photo_on_min;
+    doc["photo_off_min"] = sched.photo_off_min;
     return write_json_atomic(kSchedulePath, doc);
 }
 

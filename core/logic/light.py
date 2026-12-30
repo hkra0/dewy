@@ -45,6 +45,12 @@ FILL_LIGHT_ATTEMPTS = 2
 FILL_LIGHT_SETTLE_SEC = 0.3         # 收到回报后留给灯具达到稳定亮度的时间
 FILL_LIGHT_BLIND_WAIT_SEC = 1.0     # 从不回报状态的第三方继电器：只能固定等一会儿
 
+# 离线自治每日拍照补光窗口：围绕 daily_photo.hour 整点前后留足余量，
+# 前 4 分钟严格大于 3 分钟离线接管宽限（无论看门狗哪一秒重启都在整点前亮灯），
+# 后 4 分钟覆盖实测 ~0.6 分钟/天的软时钟漂移、拍照与常规浇水延迟（共 8 分钟）。
+OFFLINE_PHOTO_LEAD_MIN = 4
+OFFLINE_PHOTO_TRAIL_MIN = 4
+
 _light_lock = threading.RLock()
 _lwt_log_lock = threading.Lock()
 _reported_cond = threading.Condition()
@@ -464,6 +470,10 @@ def record_light_feedback(node_id, status, now_ts=None, source=None, retained=Fa
             use_mono=use_mono,
             mono=mono,
         )
+    # 插座重连上报 source="connect" 时立刻补推带最新 epoch 的日程，
+    # 避免插座仅拿到 broker 上数分钟前的旧 retained schedule 导致校时滞后。
+    if source == "connect" and is_mqtt_connected():
+        publish_light_schedule(node_id, now=now)
 
 
 def record_light_status(node_id, data, now_ts=None, retained=False, now=None):
@@ -571,8 +581,33 @@ def light_health(node_id, now_ts=None):
     return result
 
 
+def offline_photo_light_window(node_id):
+    """计算离线自治期间供每日拍照使用的补光窗口 (on_min, off_min)；不需要时返回 None。
+
+    只给相机所在节点的补光灯下发（绝不给鱼缸等其它节点），且要求启用了每日照片
+    与拍照补光、硬件配置声明了相机；即使该节点的日常定时补光被关闭（如落叶休眠），
+    插座离线时也会在这个短窗口内亮灯，保证每日照片拍到明亮画面。
+    """
+    if node_id != capture_light_node():
+        return None
+    has_cam = getattr(state.hardware_manager, "has_any_camera", None)
+    if callable(has_cam) and not has_cam():
+        return None
+    cam_cfg = config.global_config.get("camera")
+    if isinstance(cam_cfg, dict) and not cam_cfg.get("fill_light", True):
+        return None
+    photo_cfg = config.global_config.get("daily_photo")
+    if not isinstance(photo_cfg, dict) or not photo_cfg.get("enabled", True):
+        return None
+    hour = photo_cfg.get("hour")
+    if isinstance(hour, bool) or not isinstance(hour, int) or not (0 <= hour <= 23):
+        return None
+    center = hour * 60
+    return (center - OFFLINE_PHOTO_LEAD_MIN) % 1440, (center + OFFLINE_PHOTO_TRAIL_MIN) % 1440
+
+
 def publish_light_schedule(node_id, now=None):
-    """向自研插座下发当天生效的定时与校时信息到 <topic>/schedule (retained)。
+    """向自研插座下发当天生效的定时、校时与离线拍照补光窗口到 <topic>/schedule (retained)。
 
     旧版卖家固件不订阅子主题，发送对旧插座零副作用。
     """
@@ -597,6 +632,7 @@ def publish_light_schedule(node_id, now=None):
         except (OSError, OverflowError, ValueError):
             manual_until = 0
 
+    photo_window = offline_photo_light_window(node_id)
     payload = {
         "v": 1,
         "enabled": bool(cfg.get("enabled", True)),
@@ -606,6 +642,9 @@ def publish_light_schedule(node_id, now=None):
         "epoch": int(time.time()),
         "manual_until": manual_until,
         "desired": ls.get("status", "OFF"),
+        "photo_enabled": photo_window is not None,
+        "photo_on_min": photo_window[0] if photo_window is not None else 0,
+        "photo_off_min": photo_window[1] if photo_window is not None else 0,
     }
     try:
         info = client.publish(f"{topic}/schedule", json.dumps(payload, separators=(",", ":")), retain=True)

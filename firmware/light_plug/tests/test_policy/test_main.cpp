@@ -381,6 +381,120 @@ void test_long_uptime_beyond_25_days_and_duplicate_pin_rejection() {
     TEST_ASSERT_FALSE(dup_red_btn.valid());
 }
 
+void test_offline_photo_fill_light_window_and_rtc_persistence() {
+    PlugController ctrl;
+    // 日常补光定时关闭，但启用了每日 10:00 的离线拍照补光窗口（09:56–10:04）
+    ScheduleConfig sc{};
+    sc.valid = true;
+    sc.enabled = false;
+    sc.on_min = 480;
+    sc.off_min = 1080;
+    sc.tz_offset = 28800;
+    sc.photo_enabled = true;
+    sc.photo_on_min = 596;   // 09:56
+    sc.photo_off_min = 604;  // 10:04
+
+    TEST_ASSERT_TRUE(ctrl.apply_schedule(sc, cst_epoch(9, 50), 0, false, 0));
+    // 相同配置不重复触发 Flash 写入；修改拍照窗口触发写入
+    TEST_ASSERT_FALSE(ctrl.apply_schedule(sc, cst_epoch(9, 50, 10), 0, false, 10000));
+    ScheduleConfig sc2 = sc;
+    sc2.photo_off_min = 605;
+    TEST_ASSERT_TRUE(ctrl.apply_schedule(sc2, cst_epoch(9, 50, 20), 0, false, 20000));
+    TEST_ASSERT_TRUE(ctrl.apply_schedule(sc, cst_epoch(9, 50, 30), 0, false, 30000));
+
+    // 09:50:30 断网；3 分钟后（09:53:30）进入离线自治，此时在拍照窗外保持关灯
+    ctrl.tick(30000, false);
+    TEST_ASSERT_FALSE(ctrl.tick(210000, false));
+    TEST_ASSERT_TRUE(ctrl.autonomous_mode());
+    TEST_ASSERT_FALSE(ctrl.relay_on());
+
+    // 09:56:00 进入离线拍照补光窗口 -> 自动亮灯
+    TEST_ASSERT_TRUE(ctrl.tick(360000, false));
+    TEST_ASSERT_TRUE(ctrl.relay_on());
+    TEST_ASSERT_TRUE(ctrl.photo_auto_active());
+
+    // 10:01:00 窗口内发生看门狗软重启：通过 RTC（默认 boot_drift_sec=1）无闪烁恢复亮灯与 photo_auto 标记
+    auto snap = ctrl.capture_rtc(660000, 0, 1);
+    TEST_ASSERT_TRUE(snap.verify());
+    TEST_ASSERT_TRUE((snap.flags & kRtcFlagPhotoAutoActive) != 0);
+    TEST_ASSERT_TRUE((snap.flags & kRtcFlagPhotoRestoreOn) == 0);
+
+    PlugController after;
+    after.schedule = sc;
+    after.restore_from_rtc(snap, 0);
+    TEST_ASSERT_TRUE(after.relay_on());
+    TEST_ASSERT_TRUE(after.photo_auto_active());
+    TEST_ASSERT_EQUAL_INT64(cst_epoch(10, 1, 1), after.clock.now_epoch(0));
+
+    // 10:04:00 窗口到期（即使仍未满 3 分钟重连宽限，或此时刚好已重连 MQTT 无 retained 指令），都必须熄灯恢复原态
+    TEST_ASSERT_TRUE(after.tick(180000, true));
+    TEST_ASSERT_FALSE(after.relay_on());
+    TEST_ASSERT_FALSE(after.photo_auto_active());
+
+    // 若窗内重连后收到 Pi 的 c1=10 脉冲指令，脉冲到期应恢复到拍照窗前的原态（OFF）而非误判常亮
+    PlugController pulse_ctrl;
+    pulse_ctrl.schedule = sc;
+    pulse_ctrl.restore_from_rtc(snap, 0);
+    auto pr = pulse_ctrl.handle_command("c1=10", 5000);
+    TEST_ASSERT_EQUAL(CommandAction::Pulse, pr.action);
+    TEST_ASSERT_FALSE(pulse_ctrl.photo_auto_active());
+    TEST_ASSERT_TRUE(pulse_ctrl.tick(15000, true));
+    TEST_ASSERT_FALSE(pulse_ctrl.relay_on());
+
+    // 日常定时关闭时，离线窗外手动按键开灯不能被 tick() 误灭；窗内手动按键关灯不与用户对抗
+    PlugController btn_ctrl;
+    btn_ctrl.apply_schedule(sc, cst_epoch(14, 0), 0, false, 0);
+    btn_ctrl.tick(0, false);
+    btn_ctrl.tick(kOfflineTakeoverMs, false);
+    btn_ctrl.handle_button_toggle(kOfflineTakeoverMs + 1000, false);
+    TEST_ASSERT_TRUE(btn_ctrl.relay_on());
+    TEST_ASSERT_FALSE(btn_ctrl.tick(kOfflineTakeoverMs + 5000, false));
+    TEST_ASSERT_TRUE(btn_ctrl.relay_on());
+
+    PlugController mute_ctrl;
+    mute_ctrl.apply_schedule(sc, cst_epoch(9, 53), 0, false, 0);
+    mute_ctrl.tick(0, false);
+    TEST_ASSERT_TRUE(mute_ctrl.tick(kOfflineTakeoverMs + 1000, false)); // 09:56:01 亮灯
+    mute_ctrl.handle_button_toggle(kOfflineTakeoverMs + 5000, false);  // 用户手动按关
+    TEST_ASSERT_FALSE(mute_ctrl.relay_on());
+    TEST_ASSERT_FALSE(mute_ctrl.tick(kOfflineTakeoverMs + 60000, false)); // 09:57 仍保持关灯
+    TEST_ASSERT_FALSE(mute_ctrl.relay_on());
+
+    // 午夜跨日窗口 23:56–00:04
+    ScheduleConfig mid = sc;
+    mid.photo_on_min = 1436;
+    mid.photo_off_min = 4;
+    PlugController mid_ctrl;
+    mid_ctrl.apply_schedule(mid, cst_epoch(23, 52), 0, false, 0);
+    mid_ctrl.tick(0, false);
+    TEST_ASSERT_FALSE(mid_ctrl.tick(180000, false)); // 23:55
+    TEST_ASSERT_TRUE(mid_ctrl.tick(240000, false));  // 23:56 开灯
+    TEST_ASSERT_FALSE(mid_ctrl.tick(480000, false)); // 00:00 保持亮灯
+    TEST_ASSERT_TRUE(mid_ctrl.relay_on());
+    TEST_ASSERT_TRUE(mid_ctrl.tick(720000, false));  // 00:04 熄灯
+    TEST_ASSERT_FALSE(mid_ctrl.relay_on());
+}
+
+void test_reconnect_guard_blocks_stale_retained_schedule_clock_rewind() {
+    PlugController ctrl;
+    ScheduleConfig sc{true, true, 420, 1080, 28800};
+    // 软重启后已有准确的 RTC 时钟 20:31:10
+    ctrl.clock.sync(cst_epoch(20, 31, 10), 1000);
+    ctrl.begin_reconnect_sync(5000);
+
+    // 订阅瞬间收到 broker 残留的 8 分钟前 retained schedule (20:23:00)：绝不能倒拨时钟
+    ctrl.apply_schedule(sc, cst_epoch(20, 23, 0), 0, false, 5050);
+    TEST_ASSERT_EQUAL_INT64(cst_epoch(20, 31, 14), ctrl.clock.now_epoch(5050));
+
+    // 树莓派收到 source="connect" 后立即推来新鲜 schedule (20:31:15)：立刻采纳
+    ctrl.apply_schedule(sc, cst_epoch(20, 31, 15), 0, false, 5150);
+    TEST_ASSERT_EQUAL_INT64(cst_epoch(20, 31, 15), ctrl.clock.now_epoch(5150));
+
+    // 重连保护窗过期后，在线正常校时仍允许双向修正
+    ctrl.apply_schedule(sc, cst_epoch(20, 31, 17), 0, false, 5000 + kReconnectSyncGuardMs + 1000);
+    TEST_ASSERT_EQUAL_INT64(cst_epoch(20, 31, 17), ctrl.clock.now_epoch(5000 + kReconnectSyncGuardMs + 1000));
+}
+
 int main() {
     UNITY_BEGIN();
     RUN_TEST(test_safe_pin_whitelist);
@@ -398,5 +512,7 @@ int main() {
     RUN_TEST(test_elapsed_since_prevents_underflow_and_handles_wrap);
     RUN_TEST(test_portal_language_detection);
     RUN_TEST(test_long_uptime_beyond_25_days_and_duplicate_pin_rejection);
+    RUN_TEST(test_offline_photo_fill_light_window_and_rtc_persistence);
+    RUN_TEST(test_reconnect_guard_blocks_stale_retained_schedule_clock_rewind);
     return UNITY_END();
 }

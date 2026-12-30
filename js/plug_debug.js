@@ -86,9 +86,13 @@ function renderStatus(data, node) {
         lines.push(`${t(online ? 'plug_online' : 'plug_offline')} · ${dev.fw || '—'} · ${dev.board || '—'} · ${(dev.build || '—').slice(0, 8)}`);
         if (online) {
             const sched = dev.schedule || {};
-            const schedTxt = sched.valid
-                ? `${sched.enabled ? t('state_on') : t('state_off')} ${fmtMin(sched.on_min)}–${fmtMin(sched.off_min)}`
-                : '--';
+            let schedTxt = '--';
+            if (sched.valid) {
+                schedTxt = `${sched.enabled ? t('state_on') : t('state_off')} ${fmtMin(sched.on_min)}–${fmtMin(sched.off_min)}`;
+                if (sched.photo_en) {
+                    schedTxt += ` (${t('plug_photo_window')} ${fmtMin(sched.photo_on)}–${fmtMin(sched.photo_off)})`;
+                }
+            }
             lines.push(
                 `RSSI ${dev.rssi ?? '--'} dBm · IP ${dev.ip || '--'} · ${dev.mode || '--'} · ` +
                 `${t('plug_uptime')} ${fmtUptime(dev.uptime)} · Heap ${dev.free_heap ?? '--'} B`

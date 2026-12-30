@@ -24,6 +24,8 @@ constexpr uint32_t kReconnectSyncGuardMs = 1500u;          // 离线按键重连
 constexpr uint32_t kRtcMagic = 0x44455759u;                // "DEWY"
 constexpr uint16_t kRtcVersion = 1u;
 constexpr uint32_t kRtcFlagButtonUnsynced = 1u;
+constexpr uint32_t kRtcFlagPhotoAutoActive = 2u;
+constexpr uint32_t kRtcFlagPhotoRestoreOn = 4u;
 
 // 仅开放 ESP-12F 安全可用引脚：严格排除 Flash (6..11) 与串口 (1, 3)。
 constexpr int8_t kSafePins[] = {0, 2, 4, 5, 12, 13, 14, 15, 16};
@@ -116,13 +118,22 @@ struct ScheduleConfig {
     uint16_t on_min = 450;   // 07:30
     uint16_t off_min = 1290; // 21:30
     int32_t tz_offset = 28800;
+    bool photo_enabled = false;
+    uint16_t photo_on_min = 716;  // 11:56
+    uint16_t photo_off_min = 724; // 12:04
+
+    bool has_autonomous_task() const {
+        return valid && (enabled || photo_enabled);
+    }
 
     bool equals_persistent(const ScheduleConfig& o) const {
         return valid == o.valid &&
                enabled == o.enabled &&
                on_min == o.on_min &&
                off_min == o.off_min &&
-               tz_offset == o.tz_offset;
+               tz_offset == o.tz_offset &&
+               photo_enabled == o.photo_enabled &&
+               (!photo_enabled || (photo_on_min == o.photo_on_min && photo_off_min == o.photo_off_min));
     }
 };
 
@@ -283,6 +294,7 @@ public:
     bool relay_on() const { return relay_on_; }
     bool autonomous_mode() const { return autonomous_mode_; }
     bool pulse_active() const { return pulse_active_; }
+    bool photo_auto_active() const { return photo_auto_active_; }
     bool button_override_unsynced() const { return button_override_unsynced_; }
 
     void mark_button_synced() {
@@ -291,6 +303,8 @@ public:
     }
 
     void begin_reconnect_sync(uint32_t now_ms) {
+        mqtt_connect_epoch_guard_ = true;
+        mqtt_connect_ms_ = now_ms;
         if (manual.active && clock.valid() && clock.now_epoch(now_ms) >= manual.until_epoch) {
             manual.active = false;
             manual.until_epoch = 0;
@@ -304,7 +318,7 @@ public:
         }
     }
 
-    void restore_from_rtc(const RtcSnapshot& snap, uint32_t now_ms, int64_t boot_drift_sec = 2) {
+    void restore_from_rtc(const RtcSnapshot& snap, uint32_t now_ms, int64_t boot_drift_sec = 1) {
         relay_on_ = snap.relay_on != 0;
         if (snap.time_valid && snap.saved_epoch >= 1700000000LL) {
             clock.sync(snap.saved_epoch + boot_drift_sec, now_ms);
@@ -318,6 +332,10 @@ public:
             button_override_unsynced_ = true;
             button_epoch_ = snap.time_valid ? snap.saved_epoch : 0;
         }
+        if (snap.flags & kRtcFlagPhotoAutoActive) {
+            photo_auto_active_ = true;
+            photo_auto_restore_on_ = (snap.flags & kRtcFlagPhotoRestoreOn) != 0;
+        }
     }
 
     RtcSnapshot capture_rtc(uint32_t now_ms, uint8_t crash_streak, uint8_t watchdog_reboots) {
@@ -330,7 +348,9 @@ public:
         snap.manual_until = manual.until_epoch;
         snap.crash_streak = crash_streak;
         snap.watchdog_reboots = watchdog_reboots;
-        snap.flags = button_override_unsynced_ ? kRtcFlagButtonUnsynced : 0u;
+        snap.flags = (button_override_unsynced_ ? kRtcFlagButtonUnsynced : 0u) |
+                     (photo_auto_active_ ? kRtcFlagPhotoAutoActive : 0u) |
+                     (photo_auto_restore_on_ ? kRtcFlagPhotoRestoreOn : 0u);
         snap.finalize();
         return snap;
     }
@@ -347,6 +367,8 @@ public:
             res.action = CommandAction::SetOn;
             res.should_report = true;
             pulse_active_ = false;
+            photo_auto_active_ = false;
+            photo_auto_restore_on_ = false;
             if (!relay_on_) {
                 relay_on_ = true;
                 res.relay_changed = true;
@@ -361,6 +383,8 @@ public:
             res.action = CommandAction::SetOff;
             res.should_report = true;
             pulse_active_ = false;
+            photo_auto_active_ = false;
+            photo_auto_restore_on_ = false;
             if (relay_on_) {
                 relay_on_ = false;
                 res.relay_changed = true;
@@ -384,10 +408,13 @@ public:
             res.action = CommandAction::Pulse;
             res.pulse_sec = sec;
             res.should_report = true;
-            // 若灯原本就亮着，拍照补光结束后保持原状，不误灭
+            // 若灯原本就亮着，拍照补光结束后保持原状，不误灭；
+            // 若刚因离线拍照窗口临时点亮，脉冲结束后应恢复到临时点亮前的原态。
             if (!pulse_active_) {
-                pulse_restore_on_ = relay_on_;
+                pulse_restore_on_ = photo_auto_active_ ? photo_auto_restore_on_ : relay_on_;
             }
+            photo_auto_active_ = false;
+            photo_auto_restore_on_ = false;
             pulse_active_ = true;
             pulse_end_ms_ = now_ms + sec * 1000u;
             if (!relay_on_) {
@@ -403,8 +430,25 @@ public:
     bool apply_schedule(const ScheduleConfig& incoming, int64_t epoch_utc,
                         int64_t manual_until, bool manual_desired, uint32_t now_ms) {
         bool guard = reconnect_guard_active(now_ms);
+        bool connect_guard = false;
+        if (mqtt_connect_epoch_guard_) {
+            if (elapsed_since(now_ms, mqtt_connect_ms_) < kReconnectSyncGuardMs) {
+                connect_guard = true;
+            } else {
+                mqtt_connect_epoch_guard_ = false;
+            }
+        }
         if (epoch_utc >= 1700000000LL) {
-            if (!guard || !clock.valid() || button_epoch_ <= 0 || epoch_utc >= button_epoch_) {
+            bool allow_clock_sync = true;
+            if (guard && clock.valid() && button_epoch_ > 0 && epoch_utc < button_epoch_) {
+                allow_clock_sync = false;
+            }
+            // 刚订阅时 broker 推送的 retained schedule 可能滞后数分钟；
+            // 已有有效 RTC/NTP 时钟时绝不用更旧的 epoch 将时钟倒拨。
+            if (allow_clock_sync && connect_guard && clock.valid() && epoch_utc < clock.now_epoch(now_ms)) {
+                allow_clock_sync = false;
+            }
+            if (allow_clock_sync) {
                 clock.sync(epoch_utc, now_ms);
             }
         }
@@ -434,8 +478,17 @@ public:
     // 物理按键短按：立刻翻转继电器；无论在线或离线，有有效日程与时钟时均进入本地手动覆盖至下一边界
     bool handle_button_toggle(uint32_t now_ms, bool mqtt_connected) {
         (void)mqtt_connected;
+        bool was_photo_auto = photo_auto_active_;
         pulse_active_ = false;
+        photo_auto_active_ = false;
+        photo_auto_restore_on_ = false;
         relay_on_ = !relay_on_;
+        // 若用户在离线拍照补光窗内手动按键关灯，本次窗口内不再自动拉回亮灯
+        if (was_photo_auto && !relay_on_) {
+            photo_button_muted_ = true;
+        } else if (relay_on_) {
+            photo_button_muted_ = false;
+        }
         button_override_unsynced_ = true;
         reconnect_sync_active_ = false;
         button_epoch_ = clock.valid() ? clock.now_epoch(now_ms) : 0;
@@ -460,10 +513,32 @@ public:
             }
         }
 
+        // 若离线拍照补光已开启（含跨软重启恢复或窗内重连），窗外或被禁用时务必归还原开关态，
+        // 避免日常定时关闭时因窗内重连导致补光灯常亮不灭。
+        if (photo_auto_active_ && !pulse_active_) {
+            bool still_in_photo = false;
+            if (schedule.valid && schedule.photo_enabled && clock.valid()) {
+                uint16_t cur_min = local_minute_of_day(clock.now_epoch(now_ms), schedule.tz_offset);
+                still_in_photo = is_in_light_window(cur_min, schedule.photo_on_min, schedule.photo_off_min);
+            }
+            if (!still_in_photo) {
+                photo_auto_active_ = false;
+                bool restore = photo_auto_restore_on_;
+                photo_auto_restore_on_ = false;
+                if (mqtt_connected || !schedule.enabled) {
+                    if (relay_on_ != restore) {
+                        relay_on_ = restore;
+                        changed = true;
+                    }
+                }
+            }
+        }
+
         if (mqtt_connected) {
             disconnected_tracked_ = false;
             offline_takeover_reached_ = false;
             autonomous_mode_ = false;
+            photo_button_muted_ = false;
             reconnect_guard_active(now_ms);
             return changed;
         }
@@ -485,7 +560,7 @@ public:
             return changed;
         }
 
-        if (!schedule.valid || !schedule.enabled || !clock.valid()) {
+        if (!schedule.has_autonomous_task() || !clock.valid()) {
             autonomous_mode_ = false;
             return changed;
         }
@@ -498,13 +573,38 @@ public:
             button_override_unsynced_ = false;
         }
 
-        bool desired = manual.active
-            ? manual.desired_on
-            : is_in_light_window(local_minute_of_day(now_ep, schedule.tz_offset),
-                                 schedule.on_min, schedule.off_min);
-        if (relay_on_ != desired) {
-            relay_on_ = desired;
-            changed = true;
+        uint16_t cur_min = local_minute_of_day(now_ep, schedule.tz_offset);
+        bool raw_photo_window = schedule.photo_enabled &&
+            is_in_light_window(cur_min, schedule.photo_on_min, schedule.photo_off_min);
+        if (!raw_photo_window) {
+            photo_button_muted_ = false;
+        }
+        bool in_photo_window = raw_photo_window && !photo_button_muted_;
+
+        if (in_photo_window) {
+            if (!photo_auto_active_) {
+                photo_auto_active_ = true;
+                photo_auto_restore_on_ = schedule.enabled
+                    ? (manual.active
+                        ? manual.desired_on
+                        : is_in_light_window(cur_min, schedule.on_min, schedule.off_min))
+                    : relay_on_;
+            }
+            if (!relay_on_) {
+                relay_on_ = true;
+                changed = true;
+            }
+            return changed;
+        }
+
+        if (schedule.enabled) {
+            bool desired = manual.active
+                ? manual.desired_on
+                : is_in_light_window(cur_min, schedule.on_min, schedule.off_min);
+            if (relay_on_ != desired) {
+                relay_on_ = desired;
+                changed = true;
+            }
         }
         return changed;
     }
@@ -539,6 +639,9 @@ private:
     bool pulse_active_ = false;
     bool pulse_restore_on_ = false;
     uint32_t pulse_end_ms_ = 0;
+    bool photo_auto_active_ = false;
+    bool photo_auto_restore_on_ = false;
+    bool photo_button_muted_ = false;
     bool disconnected_tracked_ = false;
     bool offline_takeover_reached_ = false;
     uint32_t disconnected_since_ms_ = 0;
@@ -547,6 +650,8 @@ private:
     int64_t button_epoch_ = 0;
     bool reconnect_sync_active_ = false;
     uint32_t reconnect_sync_start_ms_ = 0;
+    bool mqtt_connect_epoch_guard_ = false;
+    uint32_t mqtt_connect_ms_ = 0;
 };
 
 class ReconnectPolicy {

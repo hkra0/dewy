@@ -173,6 +173,15 @@ static void on_mqtt_callback(char* topic, byte* payload, unsigned int length) {
         incoming.off_min = off_min;
         incoming.tz_offset = doc["tz_offset"] | 28800;
 
+        bool photo_en = doc["photo_enabled"] | false;
+        uint16_t photo_on = doc["photo_on_min"] | 0;
+        uint16_t photo_off = doc["photo_off_min"] | 0;
+        if (photo_en && photo_on < 1440 && photo_off < 1440 && photo_on != photo_off) {
+            incoming.photo_enabled = true;
+            incoming.photo_on_min = photo_on;
+            incoming.photo_off_min = photo_off;
+        }
+
         int64_t epoch = doc["epoch"] | 0LL;
         int64_t manual_until = doc["manual_until"] | 0LL;
         const char* desired = doc["desired"] | "";
@@ -182,10 +191,19 @@ static void on_mqtt_callback(char* topic, byte* payload, unsigned int length) {
         if (changed) {
             storage_save_schedule(g_ctrl->schedule);
             plug_maint_notify_schedule_changed();
-            plug_log.logf("Schedule updated: en=%d %02u:%02u-%02u:%02u",
-                          incoming.enabled ? 1 : 0,
-                          incoming.on_min / 60, incoming.on_min % 60,
-                          incoming.off_min / 60, incoming.off_min % 60);
+            if (incoming.photo_enabled) {
+                plug_log.logf("Schedule updated: en=%d %02u:%02u-%02u:%02u photo=%02u:%02u-%02u:%02u",
+                              incoming.enabled ? 1 : 0,
+                              incoming.on_min / 60, incoming.on_min % 60,
+                              incoming.off_min / 60, incoming.off_min % 60,
+                              incoming.photo_on_min / 60, incoming.photo_on_min % 60,
+                              incoming.photo_off_min / 60, incoming.photo_off_min % 60);
+            } else {
+                plug_log.logf("Schedule updated: en=%d %02u:%02u-%02u:%02u",
+                              incoming.enabled ? 1 : 0,
+                              incoming.on_min / 60, incoming.on_min % 60,
+                              incoming.off_min / 60, incoming.off_min % 60);
+            }
         }
         return;
     }

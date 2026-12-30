@@ -483,6 +483,25 @@ import vm from 'node:vm';
     assert.equal(getPlugEl('plug-gpio-grid').innerHTML, '', 'refreshPlugDebug must clear previous node GPIO grid');
     await vm.runInContext('plugSavePins()', plugCtx);
     assert.equal(postCalls, 0, 'plugSavePins must not POST while plug is offline');
+
+    // Offline photo fill-light window shown only when photo_en is true
+    plugCtx.onlineData = {
+        online: true,
+        device: {
+            fw: 'dewy-plug-1.0.7', board: 'esp12e', build: 'b414b84a12345678',
+            rssi: -78, ip: '192.168.1.3', mode: 'online', uptime: 120, free_heap: 35000,
+            time_valid: true, reset_reason: 'Software/System restart',
+            schedule: { valid: true, enabled: false, on_min: 480, off_min: 1080, photo_en: true, photo_on: 596, photo_off: 604 },
+        },
+        safe_pins: [4, 12, 13],
+    };
+    vm.runInContext("renderStatus(onlineData, 'node_b')", plugCtx);
+    assert.ok(getPlugEl('plug-debug-status').textContent.includes('plug_photo_window 09:56–10:04'),
+        'plug debug status should display cached offline photo window when enabled');
+    plugCtx.onlineData.device.schedule = { valid: true, enabled: true, on_min: 420, off_min: 1080 };
+    vm.runInContext("renderStatus(onlineData, 'node_b')", plugCtx);
+    assert.ok(!getPlugEl('plug-debug-status').textContent.includes('plug_photo_window'),
+        'plug debug status must omit offline photo window when not enabled');
 }
 
 console.log('PASS: hardening_frontend (Worker + SPA Cycle 1-3 regressions)');
