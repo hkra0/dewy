@@ -423,6 +423,10 @@ def _is_pending_expired(ls, ts, use_mono, mono):
 
 def record_light_feedback(node_id, status, now_ts=None, source=None, retained=False, now=None):
     """记录插座的真实状态回报，刷新在线时间并在非忽略窗口内更新开关态。"""
+    # Broker 订阅时推送的 retained 报文属于历史快照（含停电前残留），
+    # 不能作为当前在线证明或清除在途探测计时器。
+    if retained:
+        return
     use_mono = now_ts is None
     ts = time.time() if use_mono else now_ts
     mono = time.monotonic() if use_mono else None
@@ -477,6 +481,12 @@ def record_light_status(node_id, data, now_ts=None, retained=False, now=None):
         _schedule_lwt_offline_log(node_id, ts, mono=mono)
         return
     if online is True:
+        # MQTT 3.1.1 中 broker 仅在 SUBSCRIBE 时对历史保留消息置 retain=True；
+        # 实时上报（即使发布时带 retain=True）转发给已订阅客户端时 retain=False。
+        # broker 异常掉电重启后可能残留掉电前的 retained online=True，绝不能据此
+        # 清除 on_mqtt_connect 发出的 q1 探测、刷新在线时间或误报“已恢复在线”。
+        if retained:
+            return
         with _light_lock:
             ls = light_state(node_id)
             was_offline = (

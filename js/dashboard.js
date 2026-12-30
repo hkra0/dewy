@@ -269,13 +269,13 @@ export function renderDynamicCards(nodeData, globalData) {
     // 仍应渲染补光灯卡片并按当前节点能力同步 camera/water 区域显隐。
     if (caps.light) {
         const serverStatus = globals.lights?.[state.currentDevice];
-        const status = effectiveLightStatus(state.currentDevice, serverStatus);
         const health = globals.light_health?.[state.currentDevice];
         const isOffline = health?.online === false;
-        const hasOptimistic = !!optimisticLights[state.currentDevice];
+        if (isOffline) clearOptimisticLight(state.currentDevice);
+        const status = effectiveLightStatus(state.currentDevice, serverStatus);
         if (status || isOffline) {
             let color, statusText, subtitle = '';
-            if (isOffline && !hasOptimistic) {
+            if (isOffline) {
                 color = 'var(--danger)';
                 statusText = t('light_offline');
                 if (health.last_feedback_at) {
@@ -289,12 +289,13 @@ export function renderDynamicCards(nodeData, globalData) {
                 color = status === 'ON' ? 'var(--metric-light-on)' : 'var(--text-muted)';
                 statusText = status === 'ON' ? t('state_on') : (status === 'OFF' ? t('state_off') : status);
             }
-            // 仅持有 water key 时才把补光灯卡片标记为可交互按钮，避免访客看到空点无反应的可点击手势
-            const canToggleLight = !!getWaterKey();
+            // 仅持有 water key 且插座未离线时才把补光灯卡片标记为可交互按钮，
+            // 避免访客看到空点无反应的手势，也避免离线状态下误点触发假切换。
+            const canToggleLight = !!getWaterKey() && !isOffline;
             const lightAttrs = canToggleLight
                 ? `class="card card-interactive" id="light-card" role="button" tabindex="0" onclick="toggleLight()"`
                 : `class="card" id="light-card"`;
-            html += `<div ${lightAttrs}><div class="card-title">${escapeHtml(t('light_title'))}</div><div class="card-value" id="light-status" data-status="${escapeHtml(status || '')}" style="color: ${color};">${escapeHtml(statusText)}</div>${subtitle}</div>`;
+            html += `<div ${lightAttrs}><div class="card-title">${escapeHtml(t('light_title'))}</div><div class="card-value" id="light-status" data-status="${escapeHtml(status || '')}" data-offline="${isOffline ? '1' : '0'}" style="color: ${color};">${escapeHtml(statusText)}</div>${subtitle}</div>`;
         }
     }
 
@@ -442,6 +443,10 @@ export async function toggleLight() {
     if (!getWaterKey()) return;
     const statusEl = document.getElementById('light-status');
     if (!statusEl) return;
+    if (statusEl.dataset.offline === '1') {
+        showToast(t('light_plug_offline'), 'error');
+        return;
+    }
 
     lightToggleInProgress = true;
     // 记下点击时的节点：请求返回前用户可能已经切到别的设备
@@ -454,19 +459,23 @@ export async function toggleLight() {
     const isCurrentlyOn = prevStatus === 'ON';
     const newStatus = isCurrentlyOn ? 'OFF' : 'ON';
 
-    // 乐观更新：只用来填补"指令已发出、服务端还没回报"的空窗期
+    // 乐观更新：只用来填补"指令已发出、服务端还没回报"的空窗期；
+    // 成功提示等后端确认受理后再弹，避免 503 离线或 409 拍照冲突时先弹假绿提示。
     optimisticLights[nodeId] = { status: newStatus, until: Date.now() + OPTIMISTIC_LIGHT_TTL_MS };
     statusEl.dataset.status = newStatus;
     statusEl.innerText = newStatus === 'ON' ? t('state_on') : t('state_off');
     statusEl.style.color = newStatus === 'ON' ? 'var(--metric-light-on)' : 'var(--text-muted)';
-    showToast(newStatus === 'ON' ? t('light_on') : t('light_off'), 'success');
 
     try {
         const res = await apiWaterPost('/api/light', { node_id: nodeId });
         if (!res.ok) {
+            let detail = '';
+            try { detail = (await res.json())?.detail || ''; } catch {}
+            if (res.status === 503 || (res.status === 409 && /offline/i.test(detail))) throw new Error('offline');
             if (res.status === 409) throw new Error('camera');
             throw new Error('fail');
         }
+        showToast(newStatus === 'ON' ? t('light_on') : t('light_off'), 'success');
     } catch (e) {
         // 指令没发出去，服务端状态没变过——直接丢掉乐观值回到服务端真相，
         // 顺手把 DOM 恢复成点击前的样子（下一次轮询会重新渲染这张卡片）。
@@ -482,7 +491,11 @@ export async function toggleLight() {
                 liveStatusEl.style.color = prevColor;
             }
         }
-        showToast(e.message === 'camera' ? t('cam_capturing') : t('light_fail'), 'error');
+        const toastKey = e.message === 'camera'
+            ? 'cam_capturing'
+            : (e.message === 'offline' ? 'light_plug_offline' : 'light_fail');
+        showToast(t(toastKey), 'error');
+        if (e.message === 'offline') fetchAllData(false);
     }
 
     // 1s debounce

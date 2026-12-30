@@ -124,6 +124,55 @@ class MqttConnectionStateTest(unittest.TestCase):
         self.assertFalse(light.light_state("main")["manual_override"])
         self.assertEqual(light.light_state("main")["status"], "--")
 
+    def test_toggle_manual_light_rejects_offline_mqtt_plug_without_retained_mutation(self):
+        connected = MagicMock()
+        connected.is_connected.return_value = True
+        connected.publish.return_value = SimpleNamespace(rc=0)
+        relay = MagicMock()
+        relay.topic = "aqua_light"
+        relay.query.return_value = True
+        hm = MagicMock()
+        hm.actuators = {"main": {"light": relay}}
+        hm.trigger_actuator.return_value = True
+        hm.camera_node_id.return_value = "main"
+        state.hardware_manager = hm
+        state.global_mqtt_client = connected
+        state.lights = {}
+        state.camera_in_progress = False
+        config.global_config = {
+            "auto_light": {
+                "main": {
+                    "enabled": True,
+                    "mode": "fixed",
+                    "on_time": "07:00",
+                    "off_time": "21:00",
+                    "actuator_id": "light",
+                }
+            }
+        }
+
+        # 标记插座已知离线（LWT 或超时）
+        light.light_state("main").update(status="OFF", lwt_online=False)
+        req = MagicMock()
+        req.json.return_value = {"node_id": "main"}
+        with self.assertRaises(HTTPException) as ctx:
+            routers.toggle_manual_light(req)
+        self.assertEqual(ctx.exception.status_code, 503)
+        self.assertIn("offline", ctx.exception.detail.lower())
+        # 绝不修改状态、不设手动覆盖、不下发 retained 开关指令，仅触发一次只读探测
+        self.assertEqual(light.light_state("main")["status"], "OFF")
+        self.assertFalse(light.light_state("main")["manual_override"])
+        hm.trigger_actuator.assert_not_called()
+        relay.query.assert_called_once_with(connected)
+
+        # 插座在线后恢复正常切灯
+        light.record_light_feedback("main", "OFF")
+        res = routers.toggle_manual_light(req)
+        self.assertEqual(res, {"status": "success"})
+        self.assertEqual(light.light_state("main")["status"], "ON")
+        self.assertTrue(light.light_state("main")["manual_override"])
+        hm.trigger_actuator.assert_called_once()
+
     def test_feeding_rejects_disconnected_client_and_nonzero_rc(self):
         hm = MagicMock()
         hm.mqtt_nodes = {"aqua": {"config_topic": "device/aqua/config", "metrics": ["fed"]}}

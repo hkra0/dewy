@@ -313,21 +313,24 @@ void network_loop(uint32_t now_ms) {
                         sub_ok = g_mqtt.subscribe((g_cfg->topic + "/plug/set").c_str(), 0);
                     }
                 }
+                bool report_ok = true;
+                if (link_ok && sub_ok && !unsynced_btn) {
+                    // 须在首次 connect/status 上报成功且 TCP 仍存活后再清零退避与看门狗计数，
+                    // 否则弱网下首次上报短写断连会反复重置 120s Wi-Fi 重建与 300s 看门狗计时器。
+                    report_ok = network_report_relay_state("connect") && g_mqtt.connected();
+                }
                 now_ms = millis();
-                if (!link_ok || !sub_ok) {
-                    plug_log.logf("MQTT post-connect setup failed (link=%d sub=%d), resetting session",
-                                  link_ok ? 1 : 0, sub_ok ? 1 : 0);
+                if (!link_ok || !sub_ok || !report_ok || !g_mqtt.connected()) {
+                    plug_log.logf("MQTT post-connect setup failed (link=%d sub=%d rep=%d), resetting session",
+                                  link_ok ? 1 : 0, sub_ok ? 1 : 0, report_ok ? 1 : 0);
                     g_wifi_client.stop();
                     g_reconnect.on_mqtt_attempt_failed(now_ms);
                     mqtt_ok = false;
                 } else {
                     g_reconnect.on_mqtt_connected(now_ms);
                     g_watchdog_reboots = 0;
-                    if (!unsynced_btn) {
-                        network_report_relay_state("connect");
-                    }
                     plug_maint_on_connected();
-                    mqtt_ok = g_mqtt.connected();
+                    mqtt_ok = true;
                 }
             } else {
                 g_reconnect.on_mqtt_attempt_failed(now_ms);

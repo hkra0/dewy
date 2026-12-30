@@ -40,6 +40,7 @@ from core.logic import (
     light_state,
     light_health,
     light_uses_mqtt,
+    query_light,
     publish_light_schedule,
     capture_photo,
     daily_photo_capture,
@@ -568,8 +569,14 @@ def toggle_manual_light(request: Request):
     node_id = parse_str_field(data.get("node_id", _default_node_id("main", light_nodes())), "node_id")
     if node_id not in light_nodes():
         raise HTTPException(status_code=404, detail="No light on this node")
-    if light_uses_mqtt(node_id) and not is_mqtt_connected():
-        raise HTTPException(status_code=500, detail="MQTT not connected")
+    if light_uses_mqtt(node_id):
+        if not is_mqtt_connected():
+            raise HTTPException(status_code=500, detail="MQTT not connected")
+        if light_health(node_id)["online"] is False:
+            # 插座已知离线时不改写开关态、不置 manual_override、也不向 broker 写 retained a1/b1
+            # （避免恢复连网后按旧点击意外开灯），只发一次只读探测便于刚恢复的插座尽快上线。
+            query_light(node_id)
+            raise HTTPException(status_code=503, detail="Light plug is offline")
     # 只挡正在给相机补光的那盏灯：主节点拍照时切 aqua 的灯不影响曝光
     if state.camera_in_progress and node_id == capture_light_node():
         raise HTTPException(status_code=409, detail="Camera capture in progress")

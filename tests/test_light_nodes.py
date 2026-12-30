@@ -352,6 +352,54 @@ class LightOfflineDetectionTest(unittest.TestCase):
             self.assertEqual(mock_log.call_count, 2)
             self.assertIn("已恢复在线", mock_log.call_args_list[1].args[1])
 
+    def test_retained_online_status_and_feedback_do_not_spoof_liveness(self):
+        # 模拟 broker 掉电重启后残留掉电前的 retained online=True：
+        # on_mqtt_connect 下发 q1 探测后紧接着收到 retained 状态，绝不能清掉 pending_since 或误报已恢复。
+        light.mark_light_command_sent("main", now_ts=1000.0)
+        with patch("core.logic.light.log_recovery") as mock_rec:
+            msg_retained_online = MagicMock(
+                topic="main_t/status",
+                payload=json.dumps({"online": True, "state": "ON", "uptime_s": 180446}).encode(),
+                retain=True,
+            )
+            mqtt_handler.on_mqtt_message(None, None, msg_retained_online)
+            msg_retained_fb = MagicMock(
+                topic="main_t",
+                payload=json.dumps({"information": "n1"}).encode(),
+                retain=True,
+            )
+            mqtt_handler.on_mqtt_message(None, None, msg_retained_fb)
+            mock_rec.assert_not_called()
+
+        ls = light.light_state("main")
+        self.assertEqual(ls["pending_since"], 1000.0)
+        self.assertIsNone(ls["last_feedback_at"])
+        self.assertIsNone(ls["lwt_online"])
+        self.assertEqual(ls["status"], "--")
+        # 超过 ACK 超时后必须准确判离线
+        self.assertFalse(light.light_health("main", now_ts=1000.0 + light.LIGHT_ACK_TIMEOUT_SEC)["online"])
+
+        # 相反，retained 的 LWT online=False 属于有效断连记录，必须立即判离线
+        msg_retained_lwt = MagicMock(
+            topic="main_t/status",
+            payload=json.dumps({"online": False}).encode(),
+            retain=True,
+        )
+        mqtt_handler.on_mqtt_message(None, None, msg_retained_lwt)
+        self.assertFalse(light.light_health("main", now_ts=1005.0)["online"])
+
+        # 只有非 retained 的实时上报才真正恢复在线
+        msg_live = MagicMock(
+            topic="main_t/status",
+            payload=json.dumps({"online": True, "state": "OFF", "uptime_s": 12}).encode(),
+            retain=False,
+        )
+        mqtt_handler.on_mqtt_message(None, None, msg_live)
+        h = light.light_health("main")
+        self.assertTrue(h["online"])
+        self.assertIsNotNone(h["last_feedback_at"])
+        self.assertEqual(light.light_state("main")["status"], "OFF")
+
 
 class PhysicalPlugManualOverrideTest(unittest.TestCase):
     """插座物理按键手动开关：与网页手动切灯一致进入 manual_override，同时排除误判场景。"""

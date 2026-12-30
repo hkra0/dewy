@@ -337,6 +337,37 @@ import vm from 'node:vm';
     assert.equal(fetchImageCalls, 0, 'skipFetch=true must not call fetchImage');
     vm.runInContext("switchTab('environment', false, false)", ctx);
     assert.equal(fetchImageCalls, 1, 'switching to Environment tab on a camera node must call fetchImage(false)');
+
+    // 2m. Offline light card disables interactive click & 503 offline toggle rolls back without false success toast
+    ctx.state.currentDevice = 'greenhouse';
+    ctx.getWaterKey = () => 'water-secret';
+    ctx.nodeCaps = () => ({ light: true, camera: false, pump: false, daily_photo: false });
+    ctx.globals = {
+        lights: { greenhouse: 'OFF' },
+        light_health: { greenhouse: { online: false, last_feedback_at: null } },
+    };
+    vm.runInContext('renderDynamicCards({}, globals)', ctx);
+    const offlineCardHtml = makeEl('dynamic-cards').innerHTML;
+    assert.ok(!offlineCardHtml.includes('onclick="toggleLight()"'), 'offline light card must not expose interactive click');
+    assert.ok(offlineCardHtml.includes('data-offline="1"'), 'offline light status should mark data-offline="1"');
+
+    const lightToasts = [];
+    let fetchAllCalls = 0;
+    ctx.showToast = (msg, type) => lightToasts.push({ msg, type });
+    ctx.fetchAllData = () => { fetchAllCalls++; };
+    const statusEl = makeEl('light-status');
+    statusEl.dataset = { status: 'OFF', offline: '0' };
+    statusEl.innerText = 'OFF';
+    statusEl.style = { color: 'var(--text-muted)' };
+    ctx.apiWaterPost = async () => ({ ok: false, status: 503, json: async () => ({ detail: 'Light plug is offline' }) });
+    await vm.runInContext('toggleLight()', ctx);
+    assert.equal(statusEl.dataset.status, 'OFF', '503 offline response must roll back optimistic status');
+    assert.equal(statusEl.innerText, 'OFF', '503 offline response must roll back optimistic text');
+    assert.equal(lightToasts.length, 1, 'failed toggle must not emit a premature green success toast');
+    assert.equal(lightToasts[0].type, 'error');
+    assert.equal(lightToasts[0].msg, 'light plug is offline');
+    assert.equal(fetchAllCalls, 1, '503 offline toggle should trigger fetchAllData refresh');
+    ctx.showToast = () => {};
 }
 
 // 3. Cycle 2 + Cycle 3: timeline fetchThumb dedup & openExportModal stale-failed toast suppression
